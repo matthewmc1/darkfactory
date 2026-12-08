@@ -1,0 +1,13 @@
+[Unit]
+Description=darkfactory Per-Engineer Isolated Agent Broker (dfd-user)
+After=herdr-core.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/df broker --config /etc/darkfactory/config.yaml --uid {{ item.uid }} --username {{ item.username }} --login {{ item.tailscale_login }} --socket /run/user/{{ item.uid }}/darkfactory/broker.sock --herdr-socket /run/user/{{ item.uid }}/darkfactory/herdr.sock --tmux-socket /run/user/{{ item.uid }}/darkfactory/tmux.sock --workdir /home/{{ item.username }}/darkfactory
+Restart=always
+RestartSec=3
+Environment=XDG_RUNTIME_DIR=/run/user/{{ item.uid }}
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=Herdr Persistent AI Agent Multiplexer Daemon (herdr-core)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/herdr-core --socket /run/user/{{ item.uid }}/darkfactory/herdr.sock
+Restart=always
+RestartSec=3
+Environment=XDG_RUNTIME_DIR=/run/user/{{ item.uid }}
+
+[Install]
+WantedBy=default.target

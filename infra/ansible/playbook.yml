@@ -1,0 +1,17 @@
+---
+# darkfactory host & engineer provisioning playbook
+# Usage: ansible-playbook -i inventory.ini playbook.yml
+- name: Provision hardened darkfactory remote host
+  hosts: darkfactory_hosts
+  become: true
+  vars:
+    df_binary_src: "{{ playbook_dir }}/../../bin/df-linux-amd64"
+    df_public_base_url: "https://darkfactory.tailnet.ts.net"
+    df_engineers:
+      - username: "eng-one"
+        uid: 2001
+        tailscale_login: "engineer1@example.invalid"
+        role: "admin"
+  roles:
+    - darkfactory_host
+    - darkfactory_engineer

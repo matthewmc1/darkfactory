@@ -1,0 +1,798 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"os/user"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/matthewmc1/darkfactory/internal/auth"
+	"github.com/matthewmc1/darkfactory/internal/broker"
+	"github.com/matthewmc1/darkfactory/internal/config"
+	"github.com/matthewmc1/darkfactory/internal/gateway"
+	"github.com/matthewmc1/darkfactory/internal/gitauth"
+	"github.com/matthewmc1/darkfactory/internal/mux"
+	"github.com/matthewmc1/darkfactory/internal/mux/herdr"
+	"github.com/matthewmc1/darkfactory/internal/mux/tmux"
+	"github.com/matthewmc1/darkfactory/internal/notify"
+	"github.com/matthewmc1/darkfactory/internal/sandbox"
+	"github.com/matthewmc1/darkfactory/internal/services"
+	"github.com/matthewmc1/darkfactory/internal/store"
+	"github.com/matthewmc1/darkfactory/internal/tasks"
+)
+
+const version = "0.3.0"
+
+func main() {
+	if len(os.Args) < 2 {
+		printUsage()
+		os.Exit(1)
+	}
+	sub := os.Args[1]
+	args := os.Args[2:]
+
+	var err error
+	switch sub {
+	case "gateway":
+		err = cmdGateway(args)
+	case "broker":
+		err = cmdBroker(args)
+	case "dev":
+		err = cmdDev(args)
+	case "doctor":
+		err = cmdDoctor(args)
+	case "mcp-tasks":
+		err = cmdMCPTasks(args)
+	case "git-credential":
+		err = cmdGitCredential(args)
+	case "run":
+		err = cmdRun(args)
+	case "ls":
+		err = cmdListRuns(args)
+	case "switch":
+		err = cmdSwitch(args)
+	case "squash":
+		err = cmdSquash(args)
+	case "task":
+		err = cmdTask(args)
+	case "services":
+		err = cmdServices(args)
+	case "version", "--version", "-v":
+		fmt.Printf("darkfactory %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
+	case "help", "-h", "--help":
+		printUsage()
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", sub)
+		printUsage()
+		os.Exit(1)
+	}
+
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func printUsage() {
+	fmt.Print(`darkfactory (df) — Zero-Trust Remote Agent Platform & AI-Native Task Engine
+
+Daemons & Local Desktop Mode:
+  df gateway --config /etc/darkfactory/config.yaml   Run Tailscale WhoIs control plane (dfd)
+  df broker  --uid <uid> --socket <path>             Run per-engineer isolated broker (dfd-user)
+  df dev     [--listen 127.0.0.1:8443] [--seed]      Run zero-root local desktop mode on macOS/Linux
+
+Diagnostics & Agent Bridges:
+  df doctor  [--local] [--remote <url>]              Verify desktop & remote host prerequisites
+  df mcp-tasks --db <path> --run-id <id>             Run authenticated darkfactory-tasks stdio MCP server
+  df git-credential                                  Git credential helper (mints 1h branch-scoped tokens)
+
+Engineer CLI (local or --remote https://<host>.<tailnet>.ts.net):
+  df run     --repo <org/repo> --title <t> [--task <id>] [--runner claude-max|gemini-ultra]
+  df ls                                              List your active runs
+  df switch  --run <id> [--to claude-max|gemini-ultra]
+  df squash  --run <id> --message "<commit msg>"
+  df task    list | ready | create | claim | done
+  df services                                        Show live Rootless Compose previews & staging health
+`)
+}
+
+func cmdGateway(args []string) error {
+	fs := flag.NewFlagSet("gateway", flag.ExitOnError)
+	cfgPath := fs.String("config", "/etc/darkfactory/config.yaml", "path to host config.yaml")
+	_ = fs.Parse(args)
+
+	cfg, err := config.LoadHostConfig(*cfgPath)
+	if err != nil {
+		return err
+	}
+	st, err := store.Open(cfg.StateDBPath, cfg.AuditLogPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	taskEng := tasks.NewEngine(st, time.Duration(cfg.Limits.DefaultTaskLeaseMin)*time.Minute)
+	vapid, err := notify.LoadOrCreateVAPIDKeys(cfg.Notify.VAPIDKeysPath, cfg.Notify.VAPIDSubject)
+	if err != nil {
+		return fmt.Errorf("init vapid keys: %w", err)
+	}
+	dispatcher := &notify.Dispatcher{
+		Store: st,
+		VAPID: vapid,
+		Slack: notify.NewSlackNotifier(cfg.Notify.SlackWebhookURL, cfg.Notify.PublicBaseURL),
+	}
+
+	var minter *gitauth.TokenMinter
+	if cfg.GitHubApp.PrivateKeyPath != "" {
+		if m, err := gitauth.NewTokenMinter(cfg.GitHubApp, st); err == nil {
+			minter = m
+		}
+	}
+
+	srv := &gateway.Server{
+		Config: cfg,
+		Store:  st,
+		Tasks:  taskEng,
+		Auth:   auth.NewTailscaleAuth(cfg, st),
+		ResolveBroker: func(p auth.Principal) (broker.Broker, error) {
+			if p.BrokerSocket == "" {
+				return nil, fmt.Errorf("no broker socket configured for uid %d", p.UID)
+			}
+			return broker.NewUnixClient(p.BrokerSocket), nil
+		},
+		Services:  services.NewCollector(st, cfg.StagingServices),
+		Notify:    dispatcher,
+		GitMinter: minter,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	// Background stale-lease sweeper (respecting approval_hold leases).
+	go func() {
+		ticker := time.NewTicker(60 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if stale, err := taskEng.SweepStaleLeases(ctx); err == nil {
+					for _, tk := range stale {
+						if tk.ClaimedByUID != nil {
+							_ = dispatcher.NotifyUser(ctx, *tk.ClaimedByUID,
+								fmt.Sprintf("Stale lease · %s", tk.ID),
+								fmt.Sprintf("Task %s lease expired; branch preserved", tk.ID),
+								"stale-"+tk.ID,
+								"/tasks",
+							)
+						}
+					}
+				}
+			}
+		}
+	}()
+
+	httpSrv := &http.Server{Handler: srv.Handler()}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutdownCtx)
+	}()
+
+	if cfg.ListenUnixSocket != "" {
+		_ = os.MkdirAll(filepath.Dir(cfg.ListenUnixSocket), 0o750)
+		_ = os.Remove(cfg.ListenUnixSocket)
+		ln, err := net.Listen("unix", cfg.ListenUnixSocket)
+		if err != nil {
+			return err
+		}
+		_ = os.Chmod(cfg.ListenUnixSocket, 0o660)
+		fmt.Printf("darkfactory gateway listening on unix://%s\n", cfg.ListenUnixSocket)
+		if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			return err
+		}
+		return nil
+	}
+
+	fmt.Printf("darkfactory gateway listening on http://%s (serve privately via tailscale serve)\n", cfg.ListenAddr)
+	httpSrv.Addr = cfg.ListenAddr
+	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		return err
+	}
+	return nil
+}
+
+func cmdBroker(args []string) error {
+	fs := flag.NewFlagSet("broker", flag.ExitOnError)
+	cfgPath := fs.String("config", "/etc/darkfactory/config.yaml", "path to host config.yaml")
+	uid := fs.Int("uid", os.Getuid(), "engineer linux UID")
+	login := fs.String("login", "", "engineer Tailscale login")
+	username := fs.String("username", "", "engineer linux username")
+	socketPath := fs.String("socket", "", "unix socket path (default /run/user/<uid>/darkfactory/broker.sock)")
+	herdrSocket := fs.String("herdr-socket", "", "herdr-core OpenRPC socket path")
+	tmuxSocket := fs.String("tmux-socket", "", "tmux socket path")
+	workdir := fs.String("workdir", "", "base worktree directory")
+	_ = fs.Parse(args)
+
+	if *username == "" {
+		if u, err := user.Current(); err == nil {
+			*username = u.Username
+		}
+	}
+	if *login == "" {
+		*login = *username + "@local"
+	}
+	if *socketPath == "" {
+		*socketPath = fmt.Sprintf("/run/user/%d/darkfactory/broker.sock", *uid)
+	}
+	if *herdrSocket == "" {
+		*herdrSocket = fmt.Sprintf("/run/user/%d/darkfactory/herdr.sock", *uid)
+	}
+	if *tmuxSocket == "" {
+		*tmuxSocket = fmt.Sprintf("/run/user/%d/darkfactory/tmux.sock", *uid)
+	}
+
+	cfg := config.DefaultHostConfig()
+	if loaded, err := config.LoadHostConfig(*cfgPath); err == nil {
+		cfg = loaded
+	}
+	if *workdir == "" {
+		home, _ := os.UserHomeDir()
+		*workdir = filepath.Join(home, "darkfactory")
+	}
+
+	st, err := store.Open(cfg.StateDBPath, cfg.AuditLogPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	taskEng := tasks.NewEngine(st, time.Duration(cfg.Limits.DefaultTaskLeaseMin)*time.Minute)
+
+	dfBin, _ := os.Executable()
+	backends := map[string]mux.SessionBackend{
+		"herdr": herdr.NewClient(*herdrSocket),
+		"tmux":  &tmux.Adapter{SocketPath: *tmuxSocket},
+	}
+
+	brk := broker.NewLocalBroker(
+		*uid, *login, *username, *workdir, dfBin, *socketPath, cfg.Notify.PublicBaseURL,
+		st, taskEng, backends, nil, runtime.GOOS == "linux",
+	)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	fmt.Printf("darkfactory broker (uid=%d) listening on unix://%s\n", *uid, *socketPath)
+	return brk.ServeUnix(ctx, *socketPath)
+}
+
+func cmdDev(args []string) error {
+	fs := flag.NewFlagSet("dev", flag.ExitOnError)
+	listen := fs.String("listen", "127.0.0.1:8443", "loopback listen address")
+	dataDir := fs.String("data-dir", ".darkfactory-dev", "local state directory")
+	seed := fs.Bool("seed", true, "seed sample tasks & demo approval on empty DB")
+	_ = fs.Parse(args)
+
+	if !strings.HasPrefix(*listen, "127.0.0.1:") && !strings.HasPrefix(*listen, "localhost:") && !strings.HasPrefix(*listen, "[::1]:") {
+		return fmt.Errorf("refusing non-loopback address %q in `df dev` mode (use `df gateway` + Tailscale for remote access)", *listen)
+	}
+
+	absData, err := filepath.Abs(*dataDir)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(absData, 0o750); err != nil {
+		return err
+	}
+
+	st, err := store.Open(filepath.Join(absData, "state.db"), filepath.Join(absData, "audit.jsonl"))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	taskEng := tasks.NewEngine(st, 15*time.Minute)
+	vapid, err := notify.LoadOrCreateVAPIDKeys(filepath.Join(absData, "vapid-keys.json"), "mailto:dev@darkfactory.invalid")
+	if err != nil {
+		return err
+	}
+	dispatcher := &notify.Dispatcher{Store: st, VAPID: vapid}
+
+	uid := os.Getuid()
+	username := "engineer"
+	if u, err := user.Current(); err == nil {
+		username = u.Username
+	}
+	login := username + "@local.dev"
+
+	cfg := config.DefaultHostConfig()
+	cfg.ListenAddr = *listen
+	cfg.BaseWorkdir = absData
+	cfg.Notify.PublicBaseURL = "http://" + *listen
+	cfg.StagingServices = []config.StagingServiceConfig{
+		{
+			ID:             "stg-api-gateway",
+			Name:           "api-gateway (staging)",
+			ComposeProject: "staging-api-gateway",
+			HealthURL:      "http://" + *listen + "/healthz",
+			PreviewURL:     "http://" + *listen + "/healthz",
+		},
+	}
+
+	dfBin, _ := os.Executable()
+	tmuxSock := filepath.Join("/tmp", fmt.Sprintf("df_dev_tmux_%d.sock", uid))
+	backends := map[string]mux.SessionBackend{
+		"tmux": &tmux.Adapter{SocketPath: tmuxSock},
+	}
+	if herdrSock := os.Getenv("HERDR_SOCKET_PATH"); herdrSock != "" {
+		backends["herdr"] = herdr.NewClient(herdrSock)
+	}
+
+	localBrk := broker.NewLocalBroker(
+		uid, login, username, absData, dfBin, "", cfg.Notify.PublicBaseURL,
+		st, taskEng, backends,
+		func(ctx context.Context, ownerUID int, runID, title, body, url string) {
+			_ = dispatcher.NotifyUser(ctx, ownerUID, title, body, "fo-"+runID, url)
+		},
+		false,
+	)
+
+	if *seed {
+		seedDevState(context.Background(), st, taskEng, uid, login, absData)
+	}
+
+	srv := &gateway.Server{
+		Config: cfg,
+		Store:  st,
+		Tasks:  taskEng,
+		Auth: &auth.DevLoopbackAuth{
+			Principal: auth.Principal{
+				UID:            uid,
+				Username:       username,
+				TailscaleLogin: login,
+				Role:           "admin",
+			},
+			Store: st,
+		},
+		ResolveBroker: func(_ auth.Principal) (broker.Broker, error) {
+			return localBrk, nil
+		},
+		Services: services.NewCollector(st, cfg.StagingServices),
+		Notify:   dispatcher,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	httpSrv := &http.Server{Addr: *listen, Handler: srv.Handler()}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutdownCtx)
+	}()
+
+	fmt.Printf("darkfactory desktop dev server running at http://%s\n", *listen)
+	fmt.Printf("state directory: %s (loopback-only auth for %s)\n", absData, login)
+	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		return err
+	}
+	return nil
+}
+
+func seedDevState(ctx context.Context, st *store.Store, taskEng *tasks.Engine, uid int, login, baseDir string) {
+	existing, _ := taskEng.ListTasks(ctx, "", "", "")
+	if len(existing) > 0 {
+		return
+	}
+	caller := tasks.Caller{UID: uid, Login: login, IsHuman: true, IsAdmin: true}
+	t1, _ := taskEng.CreateTask(ctx, caller, tasks.CreateTaskReq{
+		ID:           "DF-101",
+		Repo:         "org/billing-api",
+		Title:        "Add idempotency key middleware on checkout",
+		SpecMarkdown: "Enforce Idempotency-Key header on POST /v1/checkout with Postgres replay table and unit tests.",
+		Priority:     1,
+		Labels:       []string{"backend", "p1"},
+		ScopePaths:   []string{"internal/payments/**"},
+	})
+	_, _ = taskEng.CreateTask(ctx, caller, tasks.CreateTaskReq{
+		ID:           "DF-102",
+		Repo:         "org/billing-api",
+		Title:        "Tune Stripe webhook retry backoff",
+		SpecMarkdown: "Add jittered exponential backoff for 429 webhook replays (overlaps internal/payments/**).",
+		Priority:     1,
+		Labels:       []string{"backend"},
+		ScopePaths:   []string{"internal/payments/stripe.go"},
+	})
+	_, _ = taskEng.CreateTask(ctx, caller, tasks.CreateTaskReq{
+		ID:           "DF-103",
+		Repo:         "org/billing-api",
+		Title:        "Add end-to-end checkout resilience suite",
+		SpecMarkdown: "Verify duplicate checkout requests return identical receipt IDs.",
+		Priority:     2,
+		Labels:       []string{"qa"},
+		ScopePaths:   []string{"tests/e2e/**"},
+		DependsOn:    []string{t1.ID},
+	})
+	_, _ = taskEng.CreateTask(ctx, caller, tasks.CreateTaskReq{
+		ID:           "DF-104",
+		Repo:         "org/web-portal",
+		Title:        "Mobile-first darkfactory status header",
+		SpecMarkdown: "Add compact live service status indicator and single-thumb filter bar.",
+		Priority:     2,
+		Labels:       []string{"frontend"},
+		ScopePaths:   []string{"src/components/**"},
+	})
+
+	demoRun := &store.Run{
+		ID:               "run_demo01",
+		TaskID:           t1.ID,
+		OwnerUID:         uid,
+		OwnerLogin:       login,
+		Repo:             "org/billing-api",
+		Branch:           "df/idempotency-keys-demo01",
+		WorktreePath:     filepath.Join(baseDir, "worktrees", "demo01"),
+		Title:            t1.Title,
+		Prompt:           t1.SpecMarkdown,
+		Backend:          "tmux",
+		BackendSessionID: "run_demo01",
+		ActiveRunner:     "claude-max",
+		ActiveModel:      "claude-opus",
+		State:            "blocked_approval",
+		ComposeProject:   "df-demo-billing",
+		PreviewURL:       "/preview/run_demo01/",
+	}
+	_ = os.MkdirAll(demoRun.WorktreePath, 0o750)
+	_ = st.CreateRun(ctx, demoRun)
+	_, _ = taskEng.ClaimTask(ctx, tasks.Caller{UID: uid, Login: login, RunID: demoRun.ID, Runner: "claude-max"}, t1.ID, 15*time.Minute, demoRun.Branch)
+	_ = taskEng.SetApprovalHold(ctx, demoRun.ID, true)
+	_ = st.CreateApproval(ctx, &store.Approval{
+		RunID:          demoRun.ID,
+		OwnerUID:       uid,
+		Kind:           "destructive_cmd",
+		Summary:        "Apply checkout idempotency DB migration on preview stack",
+		CommandPreview: "docker compose exec -T db psql -f migrations/004_idempotency.sql",
+		DiffStat:       " internal/payments/idempotency.go | 84 +++++++++++\n migrations/004_idempotency.sql   | 19 +++\n 2 files changed, 103 insertions(+)",
+	})
+}
+
+func cmdDoctor(args []string) error {
+	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
+	localOnly := fs.Bool("local", false, "check local desktop workstation prerequisites")
+	remoteURL := fs.String("remote", os.Getenv("DARKFACTORY_URL"), "optional remote darkfactory gateway URL")
+	_ = fs.Parse(args)
+
+	fmt.Printf("darkfactory doctor (%s/%s)\n", runtime.GOOS, runtime.GOARCH)
+	fmt.Println("----------------------------------------")
+	checkBin := func(name, note string, required bool) {
+		if p, err := exec.LookPath(name); err == nil {
+			fmt.Printf("[OK]   %-10s %s (%s)\n", name, p, note)
+		} else if required {
+			fmt.Printf("[MISS] %-10s required: %s\n", name, note)
+		} else {
+			fmt.Printf("[INFO] %-10s optional: %s\n", name, note)
+		}
+	}
+
+	checkBin("git", "worktrees & WIP checkpoints", true)
+	checkBin("tmux", "secondary multiplexer & desktop dev backend", true)
+	checkBin("herdr", "primary AI agent multiplexer (herdr.dev)", false)
+	checkBin("tailscale", "zero-trust WireGuard mesh & Tailscale SSH", !*localOnly)
+	checkBin("mosh", "cellular-resilient mobile SSH fallback", false)
+	checkBin("claude", "Claude Pro Max official CLI runner", false)
+	checkBin("agy", "Google AI Ultra official Antigravity CLI runner", false)
+	checkBin("docker", "Rootless Docker Compose preview stacks", false)
+	if runtime.GOOS == "linux" {
+		checkBin("bwrap", "Bubblewrap command filesystem sandbox", true)
+	}
+
+	if gb, err := sandbox.DiskFreeGB("."); err == nil {
+		tag := "OK"
+		if gb < 15 {
+			tag = "WARN"
+		}
+		fmt.Printf("[%s]   %-10s %.1f GB free (warn threshold: 15 GB)\n", tag, "disk", gb)
+	}
+
+	if *remoteURL != "" && !*localOnly {
+		client := &http.Client{Timeout: 4 * time.Second}
+		resp, err := client.Get(strings.TrimRight(*remoteURL, "/") + "/healthz")
+		if err != nil {
+			fmt.Printf("[WARN] remote     cannot reach %s: %v\n", *remoteURL, err)
+		} else {
+			_ = resp.Body.Close()
+			fmt.Printf("[OK]   remote     %s healthy (HTTP %d)\n", *remoteURL, resp.StatusCode)
+		}
+	}
+	return nil
+}
+
+func cmdMCPTasks(args []string) error {
+	fs := flag.NewFlagSet("mcp-tasks", flag.ExitOnError)
+	dbPath := fs.String("db", ".darkfactory-dev/state.db", "path to SQLite state.db")
+	runID := fs.String("run-id", os.Getenv("DARKFACTORY_RUN_ID"), "authenticated run ID")
+	runner := fs.String("runner", os.Getenv("DARKFACTORY_RUNNER"), "active runner ID")
+	_ = fs.String("broker-socket", "", "optional dfd-user broker socket path")
+	_ = fs.Parse(args)
+
+	if *runID == "" {
+		*runID = "run_mcp_local"
+	}
+	st, err := store.Open(*dbPath, "")
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	username := "engineer"
+	if u, err := user.Current(); err == nil {
+		username = u.Username
+	}
+	eng := tasks.NewEngine(st, 15*time.Minute)
+	srv := tasks.NewMCPServer(&tasks.LocalMCPBackend{
+		Engine: eng,
+		Caller: tasks.Caller{
+			UID:    os.Getuid(),
+			Login:  username + "@host",
+			RunID:  *runID,
+			Runner: *runner,
+		},
+	})
+	return srv.Serve(context.Background(), os.Stdin, os.Stdout)
+}
+
+func cmdGitCredential(args []string) error {
+	if len(args) > 0 && args[0] != "get" {
+		return nil
+	}
+	in := map[string]string{}
+	sc := bufio.NewScanner(os.Stdin)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			break
+		}
+		if k, v, ok := strings.Cut(line, "="); ok {
+			in[k] = v
+		}
+	}
+	if in["host"] != "github.com" {
+		return nil
+	}
+	repo := strings.TrimSuffix(strings.TrimPrefix(in["path"], "/"), ".git")
+	branch := os.Getenv("DARKFACTORY_BRANCH")
+	if branch == "" {
+		if out, err := exec.Command("git", "rev-parse", "--abbrev-ref", "HEAD").Output(); err == nil {
+			branch = strings.TrimSpace(string(out))
+		}
+	}
+	baseURL := apiBaseURL("")
+	raw, _ := json.Marshal(map[string]string{"repo": repo, "branch": branch})
+	resp, err := http.Post(baseURL+"/api/v1/git/mint-token", "application/json", bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("mint-token refused (%d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	var tok gitauth.MintedToken
+	if err := json.NewDecoder(resp.Body).Decode(&tok); err != nil {
+		return err
+	}
+	fmt.Printf("protocol=https\nhost=github.com\nusername=x-access-token\npassword=%s\n\n", tok.Token)
+	return nil
+}
+
+func apiBaseURL(flagVal string) string {
+	if flagVal != "" {
+		return strings.TrimRight(flagVal, "/")
+	}
+	if env := os.Getenv("DARKFACTORY_URL"); env != "" {
+		return strings.TrimRight(env, "/")
+	}
+	return "http://127.0.0.1:8443"
+}
+
+func apiCall(method, url string, body any) ([]byte, int, error) {
+	var r io.Reader
+	if body != nil {
+		raw, _ := json.Marshal(body)
+		r = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequest(method, url, r)
+	if err != nil {
+		return nil, 0, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	out, err := io.ReadAll(resp.Body)
+	return out, resp.StatusCode, err
+}
+
+func cmdRun(args []string) error {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	remote := fs.String("remote", "", "darkfactory gateway URL")
+	repo := fs.String("repo", "", "repository (org/name)")
+	repoPath := fs.String("repo-path", "", "local repository checkout path")
+	title := fs.String("title", "", "short run title")
+	prompt := fs.String("prompt", "", "task instructions")
+	taskID := fs.String("task", "", "optional shared task ID to claim")
+	runner := fs.String("runner", "claude-max", "runner: claude-max | gemini-ultra")
+	backend := fs.String("backend", "", "backend: herdr | tmux")
+	_ = fs.Parse(args)
+
+	out, code, err := apiCall(http.MethodPost, apiBaseURL(*remote)+"/api/v1/runs", broker.SpawnRunReq{
+		TaskID:   *taskID,
+		Repo:     *repo,
+		RepoPath: *repoPath,
+		Title:    *title,
+		Prompt:   *prompt,
+		Runner:   *runner,
+		Backend:  *backend,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(out))
+	if code >= 300 {
+		return fmt.Errorf("request failed with HTTP %d", code)
+	}
+	return nil
+}
+
+func cmdListRuns(args []string) error {
+	fs := flag.NewFlagSet("ls", flag.ExitOnError)
+	remote := fs.String("remote", "", "darkfactory gateway URL")
+	_ = fs.Parse(args)
+	out, code, err := apiCall(http.MethodGet, apiBaseURL(*remote)+"/api/v1/runs", nil)
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(out))
+	if code >= 300 {
+		return fmt.Errorf("HTTP %d", code)
+	}
+	return nil
+}
+
+func cmdSwitch(args []string) error {
+	fs := flag.NewFlagSet("switch", flag.ExitOnError)
+	remote := fs.String("remote", "", "darkfactory gateway URL")
+	runID := fs.String("run", "", "run ID")
+	to := fs.String("to", "", "target runner (claude-max | gemini-ultra)")
+	reason := fs.String("reason", "manual switch via CLI", "reason")
+	_ = fs.Parse(args)
+	out, code, err := apiCall(http.MethodPost, apiBaseURL(*remote)+"/api/v1/runs/"+*runID+"/switch-model", map[string]any{
+		"target_runner": *to,
+		"reason":        *reason,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(out))
+	if code >= 300 {
+		return fmt.Errorf("HTTP %d", code)
+	}
+	return nil
+}
+
+func cmdSquash(args []string) error {
+	fs := flag.NewFlagSet("squash", flag.ExitOnError)
+	remote := fs.String("remote", "", "darkfactory gateway URL")
+	runID := fs.String("run", "", "run ID")
+	msg := fs.String("message", "", "clean commit message")
+	_ = fs.Parse(args)
+	out, code, err := apiCall(http.MethodPost, apiBaseURL(*remote)+"/api/v1/runs/"+*runID+"/squash", map[string]string{
+		"final_message": *msg,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(out))
+	if code >= 300 {
+		return fmt.Errorf("HTTP %d", code)
+	}
+	return nil
+}
+
+func cmdTask(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: df task list|ready|create|claim|done")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("task "+sub, flag.ExitOnError)
+	remote := fs.String("remote", "", "darkfactory gateway URL")
+	id := fs.String("id", "", "task ID")
+	repo := fs.String("repo", "", "repo")
+	title := fs.String("title", "", "title")
+	spec := fs.String("spec", "", "spec markdown")
+	scopes := fs.String("scopes", "", "comma-separated scope globs")
+	deps := fs.String("depends-on", "", "comma-separated dependency task IDs")
+	prio := fs.Int("priority", 2, "priority 0..4")
+	_ = fs.Parse(args[1:])
+
+	base := apiBaseURL(*remote)
+	var out []byte
+	var code int
+	var err error
+
+	switch sub {
+	case "list":
+		out, code, err = apiCall(http.MethodGet, base+"/api/v1/tasks", nil)
+	case "ready":
+		out, code, err = apiCall(http.MethodGet, base+"/api/v1/tasks/ready", nil)
+	case "create":
+		req := tasks.CreateTaskReq{
+			ID:           *id,
+			Repo:         *repo,
+			Title:        *title,
+			SpecMarkdown: *spec,
+			Priority:     *prio,
+		}
+		if *scopes != "" {
+			req.ScopePaths = strings.Split(*scopes, ",")
+		}
+		if *deps != "" {
+			req.DependsOn = strings.Split(*deps, ",")
+		}
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/tasks", req)
+	case "claim":
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/tasks/"+*id+"/claim", map[string]string{})
+	case "done":
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/tasks/"+*id+"/transition", map[string]string{
+			"status":  "done",
+			"summary": "Marked done via df task CLI",
+		})
+	default:
+		return fmt.Errorf("unknown task subcommand %q (expected list|ready|create|claim|done)", sub)
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(out))
+	if code >= 300 {
+		return fmt.Errorf("HTTP %d", code)
+	}
+	return nil
+}
+
+func cmdServices(args []string) error {
+	fs := flag.NewFlagSet("services", flag.ExitOnError)
+	remote := fs.String("remote", "", "darkfactory gateway URL")
+	_ = fs.Parse(args)
+	out, code, err := apiCall(http.MethodGet, apiBaseURL(*remote)+"/api/v1/services", nil)
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(out))
+	if code >= 300 {
+		return fmt.Errorf("HTTP %d", code)
+	}
+	return nil
+}
+
+var _ = strconv.Itoa

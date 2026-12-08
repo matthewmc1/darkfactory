@@ -1,0 +1,174 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/matthewmc1/darkfactory/internal/auth"
+	"github.com/matthewmc1/darkfactory/internal/broker"
+	"github.com/matthewmc1/darkfactory/internal/config"
+	"github.com/matthewmc1/darkfactory/internal/mux"
+	"github.com/matthewmc1/darkfactory/internal/notify"
+	"github.com/matthewmc1/darkfactory/internal/services"
+	"github.com/matthewmc1/darkfactory/internal/store"
+	"github.com/matthewmc1/darkfactory/internal/tasks"
+)
+
+func TestGatewayEndToEndTasksRunsApprovalsAndOwnerIsolation(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "state.db"), filepath.Join(dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	taskEng := tasks.NewEngine(st, 15*time.Minute)
+	vapid, err := notify.LoadOrCreateVAPIDKeys(filepath.Join(dir, "vapid.json"), "mailto:ops@darkfactory.invalid")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultHostConfig()
+	cfg.BaseWorkdir = dir
+	cfg.Notify.PublicBaseURL = "https://df.tailnet.ts.net"
+
+	localBrk := broker.NewLocalBroker(
+		1001, "eng1@example.invalid", "eng-one", dir, "df", "", cfg.Notify.PublicBaseURL,
+		st, taskEng, map[string]mux.SessionBackend{}, nil, false,
+	)
+
+	devAuth := &auth.DevLoopbackAuth{
+		Principal: auth.Principal{UID: 1001, Username: "eng-one", TailscaleLogin: "eng1@example.invalid", Role: "admin"},
+		Store:     st,
+	}
+
+	srv := &Server{
+		Config: cfg,
+		Store:  st,
+		Tasks:  taskEng,
+		Auth:   devAuth,
+		ResolveBroker: func(_ auth.Principal) (broker.Broker, error) {
+			return localBrk, nil
+		},
+		Services: services.NewCollector(st, nil),
+		Notify:   &notify.Dispatcher{Store: st, VAPID: vapid},
+	}
+	h := srv.Handler()
+
+	doReq := func(method, target string, body any) *httptest.ResponseRecorder {
+		t.Helper()
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, target, &buf)
+		req.RemoteAddr = "127.0.0.1:50000"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Health check works without auth.
+	if rec := doReq(http.MethodGet, "/healthz", nil); rec.Code != http.StatusOK {
+		t.Fatalf("/healthz returned %d", rec.Code)
+	}
+
+	// 2. Create two overlapping tasks via API.
+	rec1 := doReq(http.MethodPost, "/api/v1/tasks", map[string]any{
+		"id":            "DF-101",
+		"repo":          "org/payments",
+		"title":         "Add retry middleware",
+		"spec_markdown": "Add exponential backoff",
+		"scope_paths":   []string{"internal/retry/**"},
+	})
+	if rec1.Code != http.StatusCreated {
+		t.Fatalf("create task 1 failed: %d %s", rec1.Code, rec1.Body.String())
+	}
+	rec2 := doReq(http.MethodPost, "/api/v1/tasks", map[string]any{
+		"id":            "DF-102",
+		"repo":          "org/payments",
+		"title":         "Tune retry jitter",
+		"spec_markdown": "Add jitter",
+		"scope_paths":   []string{"internal/retry/backoff.go"},
+	})
+	if rec2.Code != http.StatusCreated {
+		t.Fatalf("create task 2 failed: %d", rec2.Code)
+	}
+
+	// 3. Spawn a run bound to DF-101 -> claims DF-101 atomically.
+	spawnRec := doReq(http.MethodPost, "/api/v1/runs", map[string]any{
+		"task_id":       "DF-101",
+		"repo":          "org/payments",
+		"title":         "Add retry middleware",
+		"runner":        "claude-max",
+		"simulate_only": true,
+	})
+	if spawnRec.Code != http.StatusCreated {
+		t.Fatalf("spawn run failed: %d %s", spawnRec.Code, spawnRec.Body.String())
+	}
+	var spawned store.Run
+	_ = json.Unmarshal(spawnRec.Body.Bytes(), &spawned)
+
+	// 4. Attempting to spawn a run bound to overlapping DF-102 MUST return 409 Conflict!
+	conflictRec := doReq(http.MethodPost, "/api/v1/runs", map[string]any{
+		"task_id":       "DF-102",
+		"repo":          "org/payments",
+		"title":         "Tune retry jitter",
+		"runner":        "gemini-ultra",
+		"simulate_only": true,
+	})
+	if conflictRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for overlapping scope task, got %d %s", conflictRec.Code, conflictRec.Body.String())
+	}
+
+	// 5. Create & resolve approval -> task enters approval_hold then resumes active.
+	aprRec := doReq(http.MethodPost, "/api/v1/approvals", map[string]any{
+		"run_id":          spawned.ID,
+		"kind":            "destructive_cmd",
+		"summary":         "Run DB migration",
+		"command_preview": "migrate up",
+	})
+	if aprRec.Code != http.StatusCreated {
+		t.Fatalf("create approval failed: %d %s", aprRec.Code, aprRec.Body.String())
+	}
+	var ap store.Approval
+	_ = json.Unmarshal(aprRec.Body.Bytes(), &ap)
+
+	tkBlocked, _ := taskEng.GetTask(context.Background(), "DF-101")
+	if tkBlocked.LeaseMode != tasks.LeaseApprovalHold {
+		t.Fatalf("expected task lease_mode=approval_hold, got %s", tkBlocked.LeaseMode)
+	}
+
+	resRec := doReq(http.MethodPost, "/api/v1/approvals/"+ap.ID+"/resolve", map[string]any{
+		"decision": "approved",
+		"note":     "looks good from phone",
+	})
+	if resRec.Code != http.StatusOK {
+		t.Fatalf("resolve approval failed: %d %s", resRec.Code, resRec.Body.String())
+	}
+
+	// 6. Mint read-only share link and verify read-only viewer CANNOT call mutating endpoints.
+	shareRec := doReq(http.MethodPost, "/api/v1/runs/"+spawned.ID+"/share", nil)
+	if shareRec.Code != http.StatusCreated {
+		t.Fatalf("create share failed: %d", shareRec.Code)
+	}
+	var shareBody struct{ ShareURL string `json:"share_url"` }
+	_ = json.Unmarshal(shareRec.Body.Bytes(), &shareBody)
+	tokIdx := bytes.Index([]byte(shareBody.ShareURL), []byte("share="))
+	shareTok := shareBody.ShareURL[tokIdx+6:]
+
+	readRec := doReq(http.MethodGet, "/api/v1/runs/"+spawned.ID+"?share="+shareTok, nil)
+	if readRec.Code != http.StatusOK {
+		t.Fatalf("read-only share view failed: %d %s", readRec.Code, readRec.Body.String())
+	}
+	mutRec := doReq(http.MethodPost, "/api/v1/runs/"+spawned.ID+"/stop?share="+shareTok, nil)
+	if mutRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for read-only share mutation, got %d", mutRec.Code)
+	}
+}

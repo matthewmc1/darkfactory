@@ -1,0 +1,37 @@
+# Binaries and build outputs
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# Embedded frontend build artifacts & deps
+/web/node_modules/
+/web/dist/
+/internal/web/dist/*
+!/internal/web/dist/.gitkeep
+
+# Local runtime state & dev scratch
+/.darkfactory-dev/
+*.db
+*.db-shm
+*.db-wal
+audit.jsonl
+
+# Secrets & keys
+*.pem
+*.key
+.env
+.env.local
+.env.darkfactory
+vapid-keys.json
+
+# Terraform local state & caches
+infra/terraform/.terraform/
+infra/terraform/*.tfstate
+infra/terraform/*.tfstate.*
+infra/terraform/*.tfvars
+!infra/terraform/terraform.tfvars.example
+
+# OS files
+.DS_Store

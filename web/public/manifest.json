@@ -1,0 +1,10 @@
+{
+  "name": "darkfactory",
+  "short_name": "darkfactory",
+  "description": "Zero-trust remote agent control plane, shared AI-native task board, and live service status.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0d11",
+  "theme_color": "#0b0d11",
+  "orientation": "portrait-primary"
+}

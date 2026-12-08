@@ -1,0 +1,51 @@
+---
+- name: Provision isolated per-engineer Linux accounts (strict 0700 home, no host docker group)
+  ansible.builtin.user:
+    name: "{{ item.username }}"
+    uid: "{{ item.uid }}"
+    shell: /bin/bash
+    create_home: true
+    state: present
+  loop: "{{ df_engineers }}"
+
+- name: Enforce mode 0700 on engineer home directories to protect ~/.claude and ~/.gemini OAuth tokens
+  ansible.builtin.file:
+    path: "/home/{{ item.username }}"
+    state: directory
+    owner: "{{ item.username }}"
+    group: "{{ item.username }}"
+    mode: "0700"
+  loop: "{{ df_engineers }}"
+
+- name: Enable systemd user linger so herdr-core and dfd-user survive SSH disconnects
+  ansible.builtin.command: "loginctl enable-linger {{ item.username }}"
+  args:
+    creates: "/var/lib/systemd/linger/{{ item.username }}"
+  loop: "{{ df_engineers }}"
+
+- name: Ensure per-engineer systemd user unit directory exists
+  ansible.builtin.file:
+    path: "/home/{{ item.username }}/.config/systemd/user"
+    state: directory
+    owner: "{{ item.username }}"
+    group: "{{ item.username }}"
+    mode: "0700"
+  loop: "{{ df_engineers }}"
+
+- name: Install per-engineer dfd-user systemd user service
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/templates/dfd-user.service.j2"
+    dest: "/home/{{ item.username }}/.config/systemd/user/dfd-user.service"
+    owner: "{{ item.username }}"
+    group: "{{ item.username }}"
+    mode: "0644"
+  loop: "{{ df_engineers }}"
+
+- name: Install per-engineer herdr-core systemd user service
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/templates/herdr-core.service.j2"
+    dest: "/home/{{ item.username }}/.config/systemd/user/herdr-core.service"
+    owner: "{{ item.username }}"
+    group: "{{ item.username }}"
+    mode: "0644"
+  loop: "{{ df_engineers }}"

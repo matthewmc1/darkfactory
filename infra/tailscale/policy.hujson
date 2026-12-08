@@ -1,0 +1,35 @@
+// Reference Tailscale policy for darkfactory (Grants + SSH 12h Check Mode + Enforced tsrecorder)
+// Apply via Tailscale Admin Console or GitOps with your organization's IdP groups.
+{
+  "tagOwners": {
+    "tag:darkfactory-host": ["autogroup:admin"],
+    "tag:tsrecorder": ["autogroup:admin"]
+  },
+  "groups": {
+    "group:engineers": [
+      // Populate with IdP logins, e.g. "engineer@example.invalid"
+    ]
+  },
+  "grants": [
+    {
+      "src": ["group:engineers"],
+      "dst": ["tag:darkfactory-host"],
+      "ip": [
+        "tcp:22",
+        "tcp:443",
+        "udp:60000-61000"
+      ]
+    }
+  ],
+  "ssh": [
+    {
+      "action": "check",
+      "src": ["group:engineers"],
+      "dst": ["tag:darkfactory-host"],
+      "users": ["autogroup:nonroot"],
+      "checkPeriod": "12h",
+      "recorder": ["tag:tsrecorder"],
+      "enforceRecorder": true
+    }
+  ]
+}

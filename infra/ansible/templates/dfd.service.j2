@@ -1,0 +1,19 @@
+[Unit]
+Description=darkfactory Zero-Trust Control Plane Gateway (dfd)
+After=network-online.target tailscaled.service
+Wants=tailscaled.service
+
+[Service]
+Type=simple
+User=svc-dfd
+Group=dfd-gateway
+ExecStart=/usr/local/bin/df gateway --config /etc/darkfactory/config.yaml
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/darkfactory /run/darkfactory /etc/darkfactory
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

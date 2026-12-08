@@ -1,0 +1,29 @@
+@import "tailwindcss";
+@import "@xterm/xterm/css/xterm.css";
+
+:root {
+  color-scheme: dark;
+  --df-bg: #0b0d11;
+  --df-surface: #12161f;
+  --df-elevated: #181d28;
+  --df-border: #242b3a;
+  --df-text: #eceff4;
+  --df-muted: #8c96ab;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  background: var(--df-bg);
+  color: var(--df-text);
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+}
+
+.font-mono-code {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
+}
+
+.safe-pb {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}

@@ -1,0 +1,8 @@
+# Copy to terraform.tfvars (gitignored) and replace placeholder values.
+project_id            = "TODO-your-gcp-project-id"
+region                = "europe-west4"
+zone                  = "europe-west4-a"
+environment           = "ops"
+host_machine_type     = "n2-standard-16"
+host_disk_gb          = 500
+recorder_machine_type = "e2-small"
