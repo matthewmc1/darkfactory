@@ -36,7 +36,7 @@ import (
 	"github.com/matthewmc1/darkfactory/internal/tasks"
 )
 
-const version = "0.3.0"
+var version = "0.3.0"
 
 func main() {
 	if len(os.Args) < 2 {

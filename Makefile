@@ -1,5 +1,7 @@
-.PHONY: web-install web-build web-sync build build-linux install-desktop test test-go test-web dev doctor tf-validate clean
+.PHONY: web-install web-build web-sync build build-go build-linux build-release install-desktop test test-go test-web dev doctor tf-validate clean
 
+VERSION ?= 0.3.0
+LDFLAGS := -s -w -X main.version=$(VERSION)
 BINARY := bin/df
 LINUX_BINARY := bin/df-linux-amd64
 INSTALL_DIR ?= $(HOME)/.local/bin
@@ -22,7 +24,16 @@ build-go:
 
 build-linux: web-build
 	mkdir -p bin
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o $(LINUX_BINARY) ./cmd/df
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="$(LDFLAGS)" -o $(LINUX_BINARY) ./cmd/df
+
+build-release: web-build
+	rm -rf dist
+	mkdir -p dist
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="$(LDFLAGS)" -o dist/df-linux-amd64 ./cmd/df
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="$(LDFLAGS)" -o dist/df-linux-arm64 ./cmd/df
+	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="$(LDFLAGS)" -o dist/df-darwin-amd64 ./cmd/df
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="$(LDFLAGS)" -o dist/df-darwin-arm64 ./cmd/df
+	(cd dist && shasum -a 256 df-* > SHA256SUMS.txt)
 
 install-desktop: build
 	mkdir -p $(INSTALL_DIR)
