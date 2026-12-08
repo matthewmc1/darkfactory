@@ -119,3 +119,66 @@ guardrails:
 		t.Fatalf("unexpected startup duration: %v", loaded.Compose.StartupDuration())
 	}
 }
+
+func TestScaffoldRepoIdempotentAndPreservesExistingMCP(t *testing.T) {
+	dir := t.TempDir()
+	// Pre-populate an unrelated MCP server to verify merge preservation.
+	if err := os.WriteFile(filepath.Join(dir, ".mcp.json"), []byte(`{"mcpServers":{"existing":{"command":"foo"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := ScaffoldRepo(ScaffoldOptions{
+		Dir:           dir,
+		ServiceName:   "billing-api",
+		BaseBranch:    "main",
+		DefaultRunner: "claude-max",
+		ComposeFile:   "docker-compose.dev.yml",
+	})
+	if err != nil {
+		t.Fatalf("ScaffoldRepo failed: %v", err)
+	}
+	if len(res.Created) != 3 {
+		t.Fatalf("expected 3 created files, got %+v", res)
+	}
+
+	loaded, err := LoadPipelineConfig(dir, "org/billing-api")
+	if err != nil {
+		t.Fatalf("LoadPipelineConfig after scaffold failed: %v", err)
+	}
+	if loaded.Service != "billing-api" || loaded.Compose.File != "docker-compose.dev.yml" {
+		t.Fatalf("unexpected scaffolded pipeline: %+v", loaded)
+	}
+
+	mcpRaw, err := os.ReadFile(filepath.Join(dir, ".mcp.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(mcpRaw) == "" || !containsAll(string(mcpRaw), `"existing"`, `"darkfactory-tasks"`, `"mcp-tasks"`) {
+		t.Fatalf("expected merged .mcp.json, got %s", string(mcpRaw))
+	}
+
+	// Second run without --force skips all 3 files cleanly.
+	res2, err := ScaffoldRepo(ScaffoldOptions{Dir: dir, ServiceName: "billing-api"})
+	if err != nil {
+		t.Fatalf("second ScaffoldRepo failed: %v", err)
+	}
+	if len(res2.Created) != 0 || len(res2.Skipped) != 3 {
+		t.Fatalf("expected 0 created & 3 skipped on rerun, got %+v", res2)
+	}
+}
+
+func containsAll(haystack string, needles ...string) bool {
+	for _, n := range needles {
+		found := false
+		for i := 0; i+len(n) <= len(haystack); i++ {
+			if haystack[i:i+len(n)] == n {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}

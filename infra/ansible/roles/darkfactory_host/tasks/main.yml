@@ -70,13 +70,40 @@
     - { path: /var/lib/darkfactory, owner: svc-dfd, group: dfd-gateway, mode: "0750" }
     - { path: /run/darkfactory, owner: svc-dfd, group: dfd-gateway, mode: "0750" }
 
-- name: Install static df Linux binary
+- name: Install static df Linux binary from local controller artifact
+  when: df_binary_src | default('') | length > 0
   ansible.builtin.copy:
     src: "{{ df_binary_src }}"
     dest: /usr/local/bin/df
     owner: root
     group: root
     mode: "0755"
+
+- name: Download and SHA-256 verify df Linux binary from GitHub Release
+  when: df_binary_src | default('') | length == 0
+  block:
+    - name: Resolve architecture suffix for darkfactory release binary
+      ansible.builtin.set_fact:
+        df_arch: "{{ 'arm64' if ansible_architecture in ['aarch64', 'arm64'] else 'amd64' }}"
+    - name: Download release SHA256SUMS.txt
+      ansible.builtin.get_url:
+        url: "https://github.com/{{ df_release_repo }}/releases/download/{{ df_release_tag }}/SHA256SUMS.txt"
+        dest: /tmp/darkfactory-SHA256SUMS.txt
+        mode: "0644"
+    - name: Extract expected SHA-256 digest for df-linux-{{ df_arch }}
+      ansible.builtin.shell: |
+        awk '$2 == "df-linux-{{ df_arch }}" { print $1 }' /tmp/darkfactory-SHA256SUMS.txt
+      register: df_expected_sha256
+      changed_when: false
+      failed_when: df_expected_sha256.stdout | trim | length != 64
+    - name: Download and verify df-linux-{{ df_arch }} binary
+      ansible.builtin.get_url:
+        url: "https://github.com/{{ df_release_repo }}/releases/download/{{ df_release_tag }}/df-linux-{{ df_arch }}"
+        dest: /usr/local/bin/df
+        checksum: "sha256:{{ df_expected_sha256.stdout | trim }}"
+        owner: root
+        group: root
+        mode: "0755"
 
 - name: Render /etc/darkfactory/config.yaml
   ansible.builtin.template:

@@ -185,8 +185,16 @@ describe('darkfactory light-mode PWA', () => {
       expect(screen.getByText('Keep 24h TTL index on replay table.')).toBeInTheDocument();
     });
 
-    // Close drawer, switch to Services tab, verify live healthy telemetry + sparkline.
+    // Close drawer, switch to Sessions tab, verify filterable Sessions workbench.
     fireEvent.click(screen.getByRole('button', { name: /Close task drawer/i }));
+    const sessButtons = screen.getAllByRole('button', { name: /Sessions/i });
+    fireEvent.click(sessButtons[0]!);
+    await waitFor(() => {
+      expect(screen.getByPlaceholderText(/Filter sessions by title/i)).toBeInTheDocument();
+      expect(screen.getByText('Add idempotency middleware')).toBeInTheDocument();
+    });
+
+    // Switch to Services tab, verify live healthy telemetry + sparkline.
     const svcButtons = screen.getAllByRole('button', { name: /Services/i });
     fireEvent.click(svcButtons[0]!);
     await waitFor(() => {

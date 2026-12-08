@@ -56,6 +56,8 @@ func main() {
 		err = cmdDev(args)
 	case "doctor":
 		err = cmdDoctor(args)
+	case "init":
+		err = cmdInit(args)
 	case "mcp-tasks":
 		err = cmdMCPTasks(args)
 	case "git-credential":
@@ -98,6 +100,7 @@ Daemons & Local Desktop Mode:
 
 Diagnostics & Agent Bridges:
   df doctor  [--local] [--remote <url>]              Verify desktop & remote host prerequisites
+  df init    [--dir .] [--service <name>] [--force]  Scaffold .darkfactory/pipeline.yaml, .mcp.json & AGENTS.md
   df mcp-tasks --db <path> --run-id <id>             Run authenticated darkfactory-tasks stdio MCP server
   df git-credential                                  Git credential helper (mints 1h branch-scoped tokens)
 
@@ -830,6 +833,36 @@ func cmdServices(args []string) error {
 	fmt.Println(string(out))
 	if code >= 300 {
 		return fmt.Errorf("HTTP %d", code)
+	}
+	return nil
+}
+
+func cmdInit(args []string) error {
+	fs := flag.NewFlagSet("init", flag.ExitOnError)
+	dir := fs.String("dir", ".", "target repository directory")
+	service := fs.String("service", "", "service name (defaults to directory basename)")
+	baseBranch := fs.String("base-branch", "main", "default worktree base branch")
+	runner := fs.String("runner", "claude-max", "default runner (claude-max|gemini-ultra)")
+	composeFile := fs.String("compose-file", "", "optional docker-compose file for previews")
+	force := fs.Bool("force", false, "overwrite existing darkfactory scaffold files")
+	_ = fs.Parse(args)
+
+	res, err := config.ScaffoldRepo(config.ScaffoldOptions{
+		Dir:           *dir,
+		ServiceName:   *service,
+		BaseBranch:    *baseBranch,
+		DefaultRunner: *runner,
+		ComposeFile:   *composeFile,
+		Force:         *force,
+	})
+	if err != nil {
+		return err
+	}
+	for _, p := range res.Created {
+		fmt.Printf("  [created] %s\n", p)
+	}
+	for _, p := range res.Skipped {
+		fmt.Printf("  [exists]  %s (pass --force to overwrite)\n", p)
 	}
 	return nil
 }

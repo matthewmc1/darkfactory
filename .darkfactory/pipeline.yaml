@@ -1,0 +1,27 @@
+# darkfactory repository pipeline configuration
+# Dogfoods darkfactory's own worktree, failover, and guardrail conventions.
+version: 1
+service: darkfactory
+worktree:
+  default_base_branch: main
+  setup_commands:
+    - npm --prefix web ci
+compose:
+  preview_port_env: DF_PORT_0
+  healthcheck_url: "http://127.0.0.1:${DF_PORT_0}/healthz"
+  startup_timeout: 60s
+models:
+  default: claude-max
+  auto_failover: true
+  max_auto_failovers_per_hour: 2
+  cross_vendor_review: true
+  stage_presets:
+    plan: gemini-ultra
+    implement: claude-max
+    review: gemini-ultra
+guardrails:
+  require_approval_patterns:
+    - 'git\s+push.*(--force|-f)\b'
+    - 'git\s+push.*\bmain\b'
+    - 'terraform\s+(apply|destroy)\b'
+    - 'rm\s+-rf\s+/'

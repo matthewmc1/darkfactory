@@ -28,6 +28,7 @@ import type {
 import { InboxView } from './views/InboxView';
 import { ServicesView } from './views/ServicesView';
 import { SessionDetailView } from './views/SessionDetailView';
+import { SessionsView } from './views/SessionsView';
 import { TasksBoardView } from './views/TasksBoardView';
 
 type TabKey = 'inbox' | 'tasks' | 'sessions' | 'services';
@@ -341,85 +342,13 @@ export function App() {
                 onRefresh={() => void refreshAll()}
               />
             ) : (
-              <div className="space-y-4">
-                <div className="flex flex-wrap items-end justify-between gap-3 border-b border-[#e5e3dc] pb-4">
-                  <div>
-                    <h1 className="text-xl font-semibold tracking-[-0.03em] text-[#111110]">Sessions</h1>
-                    <p className="mt-0.5 text-xs text-[#57554e]">
-                      Persistent herdr-core / tmux worktree runs with automatic Claude Pro Max ↔ Gemini Ultra failover.
-                    </p>
-                  </div>
-                  {!readOnly && (
-                    <button
-                      type="button"
-                      onClick={() => setModalState({ mode: 'run' })}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#111110] px-3 py-1.5 text-xs font-medium text-[#faf9f6] hover:bg-[#2a2a28]"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      New Run
-                    </button>
-                  )}
-                </div>
-
-                <div className="divide-y divide-[#e5e3dc] overflow-hidden rounded-xl border border-[#e5e3dc] bg-white">
-                  {runs.map((run) => (
-                    <button
-                      key={run.id}
-                      type="button"
-                      onClick={() => setSelectedRunId(run.id)}
-                      className="flex w-full flex-col justify-between gap-2 px-4 py-3.5 text-left transition hover:bg-[#faf9f6] sm:flex-row sm:items-center"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span
-                            className={`h-2 w-2 rounded-full ${
-                              run.state === 'working'
-                                ? 'bg-[#10b981]'
-                                : run.state === 'blocked_approval'
-                                  ? 'bg-[#d9481e]'
-                                  : run.state === 'rate_limited_all'
-                                    ? 'bg-[#dc2626]'
-                                    : 'bg-[#a8a59d]'
-                            }`}
-                          />
-                          <span className="truncate text-sm font-semibold text-[#111110]">
-                            {run.title}
-                          </span>
-                          {run.task_id && (
-                            <span className="font-mono-code rounded border border-[#e5e3dc] bg-[#faf9f6] px-1.5 py-0.5 text-[10px] font-medium text-[#57554e]">
-                              {run.task_id}
-                            </span>
-                          )}
-                        </div>
-                        <p className="font-mono-code mt-1 truncate text-xs text-[#8a877f]">
-                          {run.repo} @ {run.branch} · {run.backend} · port {run.port_base}
-                        </p>
-                      </div>
-
-                      <div className="flex shrink-0 items-center gap-2">
-                        <span
-                          className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
-                            run.active_runner === 'claude-max'
-                              ? 'border-[#d4d1c7] bg-[#f3f2ec] text-[#111110]'
-                              : 'border-[#bfdbfe] bg-[#eff6ff] text-[#1d4ed8]'
-                          }`}
-                        >
-                          {run.active_runner}
-                        </span>
-                        <span className="rounded-md border border-[#e5e3dc] bg-[#faf9f6] px-2 py-0.5 text-[11px] text-[#57554e]">
-                          {run.state}
-                        </span>
-                      </div>
-                    </button>
-                  ))}
-
-                  {runs.length === 0 && (
-                    <div className="bg-paper-dots px-6 py-12 text-center text-xs text-[#8a877f]">
-                      No agent sessions yet. Launch a run or spawn one directly from the Tasks tab.
-                    </div>
-                  )}
-                </div>
-              </div>
+              <SessionsView
+                runs={runs}
+                readOnly={Boolean(readOnly)}
+                onSelectRun={setSelectedRunId}
+                onNewRun={() => setModalState({ mode: 'run' })}
+                onRefresh={() => void refreshAll()}
+              />
             ))}
 
           {tab === 'services' && (
