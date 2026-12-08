@@ -569,6 +569,7 @@ func (s *Store) UpdateRun(ctx context.Context, run *Run, eventKind string) error
 
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE runs SET
+			backend = ?,
 			backend_session_id = ?,
 			active_runner = ?,
 			active_model = ?,
@@ -579,7 +580,7 @@ func (s *Store) UpdateRun(ctx context.Context, run *Run, eventKind string) error
 			failover_timestamps_json = ?,
 			updated_at = ?
 		WHERE id = ?`,
-		run.BackendSessionID, run.ActiveRunner, run.ActiveModel,
+		run.Backend, run.BackendSessionID, run.ActiveRunner, run.ActiveModel,
 		string(resumeRaw), string(linkedRaw), run.State,
 		run.PreviewURL, string(failoverRaw), run.UpdatedAt, run.ID,
 	)

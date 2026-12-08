@@ -55,6 +55,52 @@ export interface CommitInfo {
   is_wip: boolean;
 }
 
+export interface IsolationManifest {
+  run_id: string;
+  owner_uid: number;
+  runtime_os: string;
+  sandbox_engine: string;
+  sandboxed: boolean;
+  pid_isolated: boolean;
+  tmpfs_isolated: boolean;
+  network_mode: 'isolated' | 'shared' | string;
+  worktree_path: string;
+  base_branch: string;
+  branch: string;
+  linked_worktrees: string[];
+  read_only_mounts: string[];
+  excluded_secret_paths: string[];
+  port_base: number;
+  port_end: number;
+  compose_project: string;
+  compose_file?: string;
+  rootless_docker_host?: string;
+  scrubbed_env_keys: string[];
+  approval_patterns: string[];
+  scope_drift_files: string[];
+  last_drift_check_at?: string;
+  created_at: string;
+}
+
+export interface PolicyDecision {
+  allowed: boolean;
+  requires_approval: boolean;
+  matched_pattern?: string;
+  reason?: string;
+  checked_at: string;
+}
+
+export interface PolicyCheckResp {
+  decision: PolicyDecision;
+  approval?: Approval;
+}
+
+export interface DriftCheckResp {
+  changed_files: string[];
+  scope_drift_files: string[];
+  checked_at: string;
+}
+
 export interface SessionInspectResp {
   run: Run;
   turns: SemanticTurn[];
@@ -63,6 +109,8 @@ export interface SessionInspectResp {
   commits: CommitInfo[];
   handoff_markdown?: string;
   changed_files: string[];
+  scope_drift_files?: string[];
+  isolation?: IsolationManifest;
   snapshot: string;
 }
 

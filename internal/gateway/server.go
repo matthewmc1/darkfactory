@@ -67,6 +67,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/runs/{id}", s.withWriteAuth(s.handleDeleteRun))
 	mux.HandleFunc("POST /api/v1/runs/{id}/switch-model", s.withWriteAuth(s.handleSwitchModel))
 	mux.HandleFunc("POST /api/v1/runs/{id}/squash", s.withWriteAuth(s.handleSquash))
+	mux.HandleFunc("POST /api/v1/runs/{id}/policy-check", s.withWriteAuth(s.handleRunPolicyCheck))
+	mux.HandleFunc("POST /api/v1/runs/{id}/drift-check", s.withWriteAuth(s.handleRunDriftCheck))
 	mux.HandleFunc("GET /api/v1/runs/{id}/shares", s.withWriteAuth(s.handleListShares))
 	mux.HandleFunc("POST /api/v1/runs/{id}/share", s.withWriteAuth(s.handleCreateShare))
 	mux.HandleFunc("DELETE /api/v1/runs/{id}/shares/{hash}", s.withWriteAuth(s.handleRevokeShare))
@@ -269,6 +271,13 @@ func (s *Server) handleRunInput(w http.ResponseWriter, r *http.Request, p auth.P
 		return
 	}
 	if err := brk.SendInput(r.Context(), id, body.Text); err != nil {
+		if strings.HasPrefix(err.Error(), "approval_required:") {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":             err.Error(),
+				"approval_required": true,
+			})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -395,6 +404,54 @@ func (s *Server) handleSwitchModel(w http.ResponseWriter, r *http.Request, p aut
 	res, err := brk.SwitchModel(r.Context(), req)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleRunPolicyCheck(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	id := r.PathValue("id")
+	run, err := s.Store.GetRun(r.Context(), id)
+	if err != nil || run.OwnerUID != p.UID {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "run not found or forbidden"})
+		return
+	}
+	var req struct {
+		Command     string `json:"command"`
+		EnforceGate bool   `json:"enforce_gate"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Command) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "command is required"})
+		return
+	}
+	brk, err := s.ResolveBroker(p)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+		return
+	}
+	res, err := brk.EvaluateCommand(r.Context(), id, req.Command, req.EnforceGate)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleRunDriftCheck(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	id := r.PathValue("id")
+	run, err := s.Store.GetRun(r.Context(), id)
+	if err != nil || run.OwnerUID != p.UID {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "run not found or forbidden"})
+		return
+	}
+	brk, err := s.ResolveBroker(p)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+		return
+	}
+	res, err := brk.CheckRunDrift(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, res)

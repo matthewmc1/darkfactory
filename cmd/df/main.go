@@ -58,6 +58,8 @@ func main() {
 		err = cmdDoctor(args)
 	case "init":
 		err = cmdInit(args)
+	case "guard":
+		err = cmdGuard(args)
 	case "mcp-tasks":
 		err = cmdMCPTasks(args)
 	case "git-credential":
@@ -101,6 +103,7 @@ Daemons & Local Desktop Mode:
 Diagnostics & Agent Bridges:
   df doctor  [--local] [--remote <url>]              Verify desktop & remote host prerequisites
   df init    [--dir .] [--service <name>] [--force]  Scaffold .darkfactory/pipeline.yaml, .mcp.json & AGENTS.md
+  df guard   --run <id> [--enforce] -- <cmd...>      Evaluate command against workload isolation & approval guardrails
   df mcp-tasks --db <path> --run-id <id>             Run authenticated darkfactory-tasks stdio MCP server
   df git-credential                                  Git credential helper (mints 1h branch-scoped tokens)
 
@@ -278,8 +281,10 @@ func cmdBroker(args []string) error {
 		*uid, *login, *username, *workdir, dfBin, *socketPath, cfg.Notify.PublicBaseURL,
 		st, taskEng, backends, nil, runtime.GOOS == "linux",
 	)
+	brk.GlobalApprovalPatterns = cfg.GlobalApprovalRegexes
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	brk.StartSupervisor(ctx, 15*time.Second)
 
 	fmt.Printf("darkfactory broker (uid=%d) listening on unix://%s\n", *uid, *socketPath)
 	return brk.ServeUnix(ctx, *socketPath)
@@ -362,6 +367,13 @@ func cmdDev(args []string) error {
 		},
 		false,
 	)
+	localBrk.GlobalApprovalPatterns = cfg.GlobalApprovalRegexes
+	if cwd, err := os.Getwd(); err == nil {
+		if _, err := os.Stat(filepath.Join(cwd, ".git")); err == nil {
+			localBrk.RepoMap["matthewmc1/darkfactory"] = cwd
+			localBrk.RepoMap[filepath.Base(cwd)] = cwd
+		}
+	}
 
 	if *seed {
 		seedDevState(context.Background(), st, taskEng, uid, login, absData)
@@ -389,6 +401,7 @@ func cmdDev(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	localBrk.StartSupervisor(ctx, 20*time.Second)
 
 	httpSrv := &http.Server{Addr: *listen, Handler: srv.Handler()}
 	go func() {
@@ -480,6 +493,33 @@ func seedDevState(ctx context.Context, st *store.Store, taskEng *tasks.Engine, u
 		0o600,
 	)
 	_ = st.CreateRun(ctx, demoRun)
+	_, scrubbed := sandbox.ScrubEnv(os.Environ(), nil)
+	_ = sandbox.WriteIsolationManifest(demoRun.WorktreePath, demoRun.ID, sandbox.IsolationManifest{
+		RunID:               demoRun.ID,
+		OwnerUID:            uid,
+		RuntimeOS:           runtime.GOOS,
+		SandboxEngine:       sandbox.SandboxEngineName(runtime.GOOS == "linux"),
+		Sandboxed:           runtime.GOOS == "linux",
+		PIDIsolated:         runtime.GOOS == "linux",
+		TmpfsIsolated:       runtime.GOOS == "linux",
+		NetworkMode:         "shared",
+		WorktreePath:        demoRun.WorktreePath,
+		BaseBranch:          "main",
+		Branch:              demoRun.Branch,
+		LinkedWorktrees:     []string{},
+		ReadOnlyMounts:      []string{"/usr", "/bin", "/lib", "/etc/ssl"},
+		ExcludedSecretPaths: append([]string{}, sandbox.DefaultExcludedSecretPaths...),
+		PortBase:            demoRun.PortBase,
+		PortEnd:             demoRun.PortBase + 9,
+		ComposeProject:      demoRun.ComposeProject,
+		ComposeFile:         "docker-compose.dev.yml",
+		RootlessDockerHost:  sandbox.DetectRootlessDockerHost(uid),
+		ScrubbedEnvKeys:     scrubbed,
+		ApprovalPatterns:    append([]string{}, config.DefaultHostConfig().GlobalApprovalRegexes...),
+		ScopeDriftFiles:     []string{},
+		LastDriftCheckAt:    store.NowUTC(),
+		CreatedAt:           store.NowUTC(),
+	})
 	_, _ = taskEng.ClaimTask(ctx, tasks.Caller{UID: uid, Login: login, RunID: demoRun.ID, Runner: "claude-max"}, t1.ID, 15*time.Minute, demoRun.Branch)
 	_ = taskEng.SetApprovalHold(ctx, demoRun.ID, true)
 	_, _ = taskEng.AddComment(ctx, caller, t1.ID, "Ensure replay table uses a 24-hour TTL index and returns identical HTTP status codes on duplicate keys.")
@@ -863,6 +903,40 @@ func cmdInit(args []string) error {
 	}
 	for _, p := range res.Skipped {
 		fmt.Printf("  [exists]  %s (pass --force to overwrite)\n", p)
+	}
+	return nil
+}
+
+func cmdGuard(args []string) error {
+	fs := flag.NewFlagSet("guard", flag.ExitOnError)
+	remote := fs.String("remote", "", "darkfactory gateway URL")
+	runID := fs.String("run", os.Getenv("DARKFACTORY_RUN_ID"), "active darkfactory run ID")
+	enforce := fs.Bool("enforce", true, "pause run into blocked_approval when guardrail matches")
+	_ = fs.Parse(args)
+	command := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if *runID == "" || command == "" {
+		return fmt.Errorf("usage: df guard --run <run_id> [--enforce=true] -- <command...>")
+	}
+	out, code, err := apiCall(http.MethodPost, apiBaseURL(*remote)+"/api/v1/runs/"+*runID+"/policy-check", map[string]any{
+		"command":      command,
+		"enforce_gate": *enforce,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(out))
+	if code >= 300 {
+		return fmt.Errorf("HTTP %d", code)
+	}
+	var parsed struct {
+		Decision struct {
+			Allowed          bool   `json:"allowed"`
+			RequiresApproval bool   `json:"requires_approval"`
+			Reason           string `json:"reason"`
+		} `json:"decision"`
+	}
+	if err := json.Unmarshal(out, &parsed); err == nil && parsed.Decision.RequiresApproval {
+		return fmt.Errorf("command blocked by darkfactory approval gate: %s", parsed.Decision.Reason)
 	}
 	return nil
 }

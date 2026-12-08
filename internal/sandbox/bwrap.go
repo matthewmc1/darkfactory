@@ -10,11 +10,12 @@ import (
 
 // BwrapConfig configures the Bubblewrap command sandbox isolating agent tool commands on Linux.
 type BwrapConfig struct {
-	WorktreePath    string
-	LinkedWorktrees []string
-	ExtraReadOnly   []string
-	ShareNetwork    bool
-	EnforceLinux    bool // if true, returns error when bwrap is missing on Linux
+	WorktreePath       string
+	LinkedWorktrees    []string
+	ExtraReadOnly      []string
+	RootlessSocketPath string // optional UID-scoped rootless Podman/Docker socket (/run/user/<uid>/...)
+	ShareNetwork       bool
+	EnforceLinux       bool // if true, returns error when bwrap is missing on Linux
 }
 
 // BuildBwrapArgs produces strict Bubblewrap arguments:
@@ -33,6 +34,9 @@ func BuildBwrapArgs(cfg BwrapConfig, command []string) ([]string, error) {
 	absWT, err := filepath.Abs(cfg.WorktreePath)
 	if err != nil {
 		return nil, err
+	}
+	if isForbiddenSecretPath(absWT) {
+		return nil, fmt.Errorf("refused to use sensitive path %q as worktree", absWT)
 	}
 
 	args := []string{
@@ -79,6 +83,14 @@ func BuildBwrapArgs(cfg BwrapConfig, command []string) ([]string, error) {
 			return nil, fmt.Errorf("refused to mount sensitive path %q inside sandbox", ro)
 		}
 		args = append(args, "--ro-bind-try", ro, ro)
+	}
+
+	if sock := strings.TrimSpace(cfg.RootlessSocketPath); sock != "" {
+		cleanSock := filepath.ToSlash(filepath.Clean(sock))
+		if isForbiddenSecretPath(cleanSock) || !strings.HasPrefix(cleanSock, "/run/user/") {
+			return nil, fmt.Errorf("refused to bind non-rootless container socket %q inside sandbox", sock)
+		}
+		args = append(args, "--bind-try", cleanSock, cleanSock)
 	}
 
 	args = append(args, "--")

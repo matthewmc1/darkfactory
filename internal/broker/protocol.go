@@ -22,9 +22,10 @@ type SpawnRunReq struct {
 	Title        string   `json:"title"`
 	Prompt       string   `json:"prompt"`
 	Runner       string   `json:"runner,omitempty"`  // claude-max | gemini-ultra
-	Backend      string   `json:"backend,omitempty"` // herdr | tmux
-	ScopePaths   []string `json:"scope_paths,omitempty"`
-	SimulateOnly bool     `json:"simulate_only,omitempty"` // launches safe shell in --dev mode when claude/agy aren't needed
+	Backend        string   `json:"backend,omitempty"` // herdr | tmux
+	ScopePaths     []string `json:"scope_paths,omitempty"`
+	IsolateNetwork bool     `json:"isolate_network,omitempty"` // disable outbound network inside bwrap (--unshare-net)
+	SimulateOnly   bool     `json:"simulate_only,omitempty"`   // launches safe shell in --dev mode when claude/agy aren't needed
 }
 
 // SwitchModelReq requests a manual or automatic model switch on an existing run.
@@ -42,16 +43,31 @@ type SquashReq struct {
 	FinalMessage string `json:"final_message"`
 }
 
-// SessionInspectResp returns semantic turns, commits, unified diff, handoff bundle, snapshot, and changed files.
+// PolicyCheckResp reports whether a command is permitted or paused behind an approval gate.
+type PolicyCheckResp struct {
+	Decision sandbox.PolicyDecision `json:"decision"`
+	Approval *store.Approval        `json:"approval,omitempty"`
+}
+
+// DriftCheckResp reports live git changed files and any conflicting scope-drift paths.
+type DriftCheckResp struct {
+	ChangedFiles    []string `json:"changed_files"`
+	ScopeDriftFiles []string `json:"scope_drift_files"`
+	CheckedAt       string   `json:"checked_at"`
+}
+
+// SessionInspectResp returns semantic turns, commits, unified diff, handoff bundle, isolation posture, snapshot, and changed files.
 type SessionInspectResp struct {
-	Run             store.Run              `json:"run"`
-	Turns           []harness.SemanticTurn `json:"turns"`
-	DiffStat        string                 `json:"diff_stat"`
-	UnifiedDiff     string                 `json:"unified_diff"`
-	Commits         []sandbox.CommitInfo   `json:"commits"`
-	HandoffMarkdown string                 `json:"handoff_markdown,omitempty"`
-	ChangedFiles    []string               `json:"changed_files"`
-	Snapshot        string                 `json:"snapshot"`
+	Run             store.Run                  `json:"run"`
+	Turns           []harness.SemanticTurn     `json:"turns"`
+	DiffStat        string                     `json:"diff_stat"`
+	UnifiedDiff     string                     `json:"unified_diff"`
+	Commits         []sandbox.CommitInfo       `json:"commits"`
+	HandoffMarkdown string                     `json:"handoff_markdown,omitempty"`
+	ChangedFiles    []string                   `json:"changed_files"`
+	ScopeDriftFiles []string                   `json:"scope_drift_files"`
+	Isolation       *sandbox.IsolationManifest `json:"isolation,omitempty"`
+	Snapshot        string                     `json:"snapshot"`
 }
 
 // Broker defines the control boundary implemented by dfd-user (and usable in-process in `df dev`).
@@ -63,6 +79,8 @@ type Broker interface {
 	StopRun(ctx context.Context, runID string) error
 	SwitchModel(ctx context.Context, req SwitchModelReq) (failover.SwitchResult, error)
 	SquashWIP(ctx context.Context, req SquashReq) (string, error)
+	EvaluateCommand(ctx context.Context, runID, command string, enforceGate bool) (PolicyCheckResp, error)
+	CheckRunDrift(ctx context.Context, runID string) (DriftCheckResp, error)
 	InspectRun(ctx context.Context, runID string) (SessionInspectResp, error)
 	AttachPTY(ctx context.Context, runID string, cols, rows int) (io.ReadWriteCloser, error)
 }

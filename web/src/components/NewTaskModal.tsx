@@ -24,6 +24,9 @@ export function NewTaskModal({
   const [deps, setDeps] = useState(parentId ?? '');
   const [labels, setLabels] = useState(parentId ? 'subtask' : 'backend');
   const [runner, setRunner] = useState<'claude-max' | 'gemini-ultra'>('claude-max');
+  const [baseBranch, setBaseBranch] = useState('main');
+  const [backend, setBackend] = useState('');
+  const [isolateNetwork, setIsolateNetwork] = useState(false);
   const [priority, setPriority] = useState(1);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
@@ -56,6 +59,9 @@ export function NewTaskModal({
       } else {
         await api.spawnRun({
           repo: repo.trim(),
+          base_branch: baseBranch.trim() || 'main',
+          backend: backend || undefined,
+          isolate_network: isolateNetwork,
           title: title.trim(),
           prompt: spec.trim() || title.trim(),
           runner,
@@ -205,24 +211,68 @@ export function NewTaskModal({
               </div>
             </>
           ) : (
-            <div>
-              <label className="mb-1 block text-xs font-medium text-[#57554e]">Initial Model Runner</label>
-              <div className="grid grid-cols-2 gap-2">
-                {(['claude-max', 'gemini-ultra'] as const).map((r) => (
-                  <button
-                    key={r}
-                    type="button"
-                    onClick={() => setRunner(r)}
-                    className={`rounded-lg border px-3 py-2 text-xs font-medium transition ${
-                      runner === r
-                        ? 'border-[#111110] bg-[#111110] text-[#faf9f6]'
-                        : 'border-[#d4d1c7] bg-[#faf9f6] text-[#57554e] hover:border-[#111110]'
-                    }`}
-                  >
-                    {r === 'claude-max' ? 'Claude Pro Max (claude)' : 'Gemini Ultra (agy)'}
-                  </button>
-                ))}
+            <div className="space-y-3">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-[#57554e]">Initial Model Runner</label>
+                <div className="grid grid-cols-2 gap-2">
+                  {(['claude-max', 'gemini-ultra'] as const).map((r) => (
+                    <button
+                      key={r}
+                      type="button"
+                      onClick={() => setRunner(r)}
+                      className={`rounded-lg border px-3 py-2 text-xs font-medium transition ${
+                        runner === r
+                          ? 'border-[#111110] bg-[#111110] text-[#faf9f6]'
+                          : 'border-[#d4d1c7] bg-[#faf9f6] text-[#57554e] hover:border-[#111110]'
+                      }`}
+                    >
+                      {r === 'claude-max' ? 'Claude Pro Max (claude)' : 'Gemini Ultra (agy)'}
+                    </button>
+                  ))}
+                </div>
               </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-[#57554e]" htmlFor="df-base-branch">
+                    Base Branch
+                  </label>
+                  <input
+                    id="df-base-branch"
+                    value={baseBranch}
+                    onChange={(e) => setBaseBranch(e.target.value)}
+                    className="font-mono-code w-full rounded-lg border border-[#d4d1c7] bg-[#faf9f6] px-3 py-2 text-xs text-[#111110] focus:border-[#111110] focus:bg-white focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-[#57554e]" htmlFor="df-backend">
+                    Multiplexer
+                  </label>
+                  <select
+                    id="df-backend"
+                    value={backend}
+                    onChange={(e) => setBackend(e.target.value)}
+                    className="w-full rounded-lg border border-[#d4d1c7] bg-[#faf9f6] px-3 py-2 text-xs text-[#111110] focus:border-[#111110] focus:bg-white focus:outline-none"
+                  >
+                    <option value="">Auto (herdr → tmux)</option>
+                    <option value="herdr">herdr-core (OpenRPC)</option>
+                    <option value="tmux">tmux</option>
+                  </select>
+                </div>
+              </div>
+              <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-3 py-2.5 text-xs">
+                <div>
+                  <div className="font-medium text-[#111110]">Strict Network Isolation (--unshare-net)</div>
+                  <div className="text-[11px] text-[#8a877f]">
+                    Block outbound internet inside Bubblewrap sandbox for offline verification runs.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={isolateNetwork}
+                  onChange={(e) => setIsolateNetwork(e.target.checked)}
+                  className="h-4 w-4 accent-[#111110]"
+                />
+              </label>
             </div>
           )}
 

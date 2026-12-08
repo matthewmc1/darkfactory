@@ -94,6 +94,22 @@ func (c *UnixClient) SquashWIP(ctx context.Context, req SquashReq) (string, erro
 	return res.SHA, err
 }
 
+func (c *UnixClient) EvaluateCommand(ctx context.Context, runID, command string, enforceGate bool) (PolicyCheckResp, error) {
+	var res PolicyCheckResp
+	err := c.postJSON(ctx, "/rpc/policy-check", map[string]any{
+		"run_id":       runID,
+		"command":      command,
+		"enforce_gate": enforceGate,
+	}, &res)
+	return res, err
+}
+
+func (c *UnixClient) CheckRunDrift(ctx context.Context, runID string) (DriftCheckResp, error) {
+	var res DriftCheckResp
+	err := c.postJSON(ctx, "/rpc/drift-check", map[string]string{"run_id": runID}, &res)
+	return res, err
+}
+
 func (c *UnixClient) InspectRun(ctx context.Context, runID string) (SessionInspectResp, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://broker.unix/rpc/inspect?run_id="+url.QueryEscape(runID), nil)
 	if err != nil {

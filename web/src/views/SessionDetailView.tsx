@@ -1,13 +1,17 @@
 import {
+  AlertTriangle,
   ArrowLeft,
+  CheckCircle2,
   ExternalLink,
   GitBranch,
   GitCommitHorizontal,
+  Lock,
   Pause,
   Play,
   RefreshCw,
   Send,
   Share2,
+  ShieldCheck,
   Square,
   Terminal as TerminalIcon,
   Trash2,
@@ -15,7 +19,7 @@ import {
 import { useEffect, useState, type FormEvent } from 'react';
 import { api } from '../api';
 import { TerminalDrawer } from '../components/TerminalDrawer';
-import type { SessionInspectResp, ShareLinkRecord } from '../types';
+import type { PolicyCheckResp, SessionInspectResp, ShareLinkRecord } from '../types';
 
 interface SessionDetailViewProps {
   runId: string;
@@ -24,7 +28,7 @@ interface SessionDetailViewProps {
   onRefresh: () => void;
 }
 
-type DetailTab = 'timeline' | 'diff' | 'handoff';
+type DetailTab = 'timeline' | 'diff' | 'isolation' | 'handoff';
 
 export function SessionDetailView({ runId, readOnly, onBack, onRefresh }: SessionDetailViewProps) {
   const [data, setData] = useState<SessionInspectResp | null>(null);
@@ -32,6 +36,8 @@ export function SessionDetailView({ runId, readOnly, onBack, onRefresh }: Sessio
   const [subTab, setSubTab] = useState<DetailTab>('timeline');
   const [promptInput, setPromptInput] = useState('');
   const [squashMsg, setSquashMsg] = useState('');
+  const [policyCmd, setPolicyCmd] = useState('');
+  const [policyResult, setPolicyResult] = useState<PolicyCheckResp | null>(null);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [latestShareURL, setLatestShareURL] = useState('');
   const [notice, setNotice] = useState('');
@@ -167,6 +173,46 @@ export function SessionDetailView({ runId, readOnly, onBack, onRefresh }: Sessio
       onBack();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Archive failed');
+    }
+  };
+
+  const handlePolicyCheck = async (enforceGate: boolean) => {
+    if (!policyCmd.trim()) return;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await api.checkPolicy(runId, policyCmd.trim(), enforceGate);
+      setPolicyResult(res);
+      if (res.approval) {
+        setNotice(`Approval gate enforced — created ${res.approval.id} and paused run in blocked_approval.`);
+        await load();
+        onRefresh();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Policy evaluation failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDriftCheck = async () => {
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await api.checkDrift(runId);
+      setNotice(
+        res.scope_drift_files.length > 0
+          ? `Scope drift detected on ${res.scope_drift_files.length} peer-locked file(s).`
+          : `Scope verification clean (${res.changed_files.length} changed file(s) checked).`,
+      );
+      await load();
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Drift check failed');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -335,11 +381,12 @@ export function SessionDetailView({ runId, readOnly, onBack, onRefresh }: Sessio
       )}
 
       {/* Sub-navigation Tabs */}
-      <div className="flex items-center gap-1 border-b border-[#e5e3dc]">
+      <div className="flex items-center gap-1 overflow-x-auto border-b border-[#e5e3dc]">
         {(
           [
             { key: 'timeline', label: `Timeline (${data.turns?.length ?? 0})` },
             { key: 'diff', label: `Diff & Commits (${data.commits?.length ?? 0})` },
+            { key: 'isolation', label: 'Isolation' },
             { key: 'handoff', label: 'Model Handoff' },
           ] as const
         ).map((t) => (
@@ -347,7 +394,7 @@ export function SessionDetailView({ runId, readOnly, onBack, onRefresh }: Sessio
             key={t.key}
             type="button"
             onClick={() => setSubTab(t.key)}
-            className={`border-b-2 px-3.5 py-2 text-xs font-medium transition ${
+            className={`shrink-0 border-b-2 px-3.5 py-2 text-xs font-medium transition ${
               subTab === t.key
                 ? 'border-[#111110] text-[#111110]'
                 : 'border-transparent text-[#8a877f] hover:text-[#111110]'
@@ -482,7 +529,231 @@ export function SessionDetailView({ runId, readOnly, onBack, onRefresh }: Sessio
         </div>
       )}
 
-      {/* Tab 3: Canonical Handoff Bundle */}
+      {/* Tab 3: Workload Isolation & Guardrails */}
+      {subTab === 'isolation' && (
+        <div className="space-y-4">
+          {data.isolation ? (
+            <>
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                <div className="rounded-xl border border-[#e5e3dc] bg-white px-3.5 py-2.5">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8a877f]">
+                    Sandbox Engine
+                  </div>
+                  <div className="font-mono-code mt-1 text-sm font-semibold text-[#111110]">
+                    {data.isolation.sandbox_engine}
+                  </div>
+                  <div className="text-[11px] text-[#8a877f]">
+                    {data.isolation.runtime_os} · UID {data.isolation.owner_uid}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-[#e5e3dc] bg-white px-3.5 py-2.5">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8a877f]">
+                    Network Policy
+                  </div>
+                  <div className="font-mono-code mt-1 text-sm font-semibold text-[#111110]">
+                    {data.isolation.network_mode}
+                  </div>
+                  <div className="text-[11px] text-[#8a877f]">
+                    {data.isolation.pid_isolated ? 'PID + /tmp isolated' : 'Workspace scoped'}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-[#e5e3dc] bg-white px-3.5 py-2.5">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8a877f]">
+                    Port Allocation
+                  </div>
+                  <div className="font-mono-code tabular-nums mt-1 text-sm font-semibold text-[#111110]">
+                    {data.isolation.port_base}–{data.isolation.port_end}
+                  </div>
+                  <div className="font-mono-code truncate text-[11px] text-[#8a877f]">
+                    {data.isolation.compose_project}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-[#e5e3dc] bg-white px-3.5 py-2.5">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8a877f]">
+                    Scope Drift
+                  </div>
+                  <div
+                    className={`mt-1 flex items-center gap-1.5 text-sm font-semibold ${
+                      (data.isolation.scope_drift_files?.length ?? 0) > 0
+                        ? 'text-[#b91c1c]'
+                        : 'text-[#0e6b44]'
+                    }`}
+                  >
+                    {(data.isolation.scope_drift_files?.length ?? 0) > 0 ? (
+                      <>
+                        <AlertTriangle className="h-3.5 w-3.5" />
+                        {data.isolation.scope_drift_files.length} conflict(s)
+                      </>
+                    ) : (
+                      <>
+                        <CheckCircle2 className="h-3.5 w-3.5" /> Clean
+                      </>
+                    )}
+                  </div>
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleDriftCheck()}
+                      className="mt-0.5 text-[11px] font-medium text-[#111110] underline decoration-[#d4d1c7] underline-offset-2 hover:decoration-[#111110]"
+                    >
+                      Run drift check
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Filesystem, Secrets & Env Scrubbing */}
+              <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                <div className="space-y-3 rounded-xl border border-[#e5e3dc] bg-white p-4 text-xs">
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#8a877f]">
+                    <ShieldCheck className="h-3.5 w-3.5 text-[#0e6b44]" />
+                    Worktree &amp; Container Boundary
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-[#8a877f]">Read-Write Primary Worktree</div>
+                    <div className="font-mono-code mt-0.5 break-all text-[#111110]">
+                      {data.isolation.worktree_path}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-[#8a877f]">
+                      Linked Sibling Worktrees ({data.isolation.linked_worktrees?.length ?? 0})
+                    </div>
+                    {data.isolation.linked_worktrees?.length ? (
+                      <ul className="font-mono-code mt-1 space-y-1 text-[11px] text-[#57554e]">
+                        {data.isolation.linked_worktrees.map((lw) => (
+                          <li key={lw} className="break-all">
+                            {lw}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <div className="mt-0.5 text-[11px] text-[#8a877f]">None declared in pipeline.yaml</div>
+                    )}
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-[#8a877f]">Rootless Container Runtime</div>
+                    <div className="font-mono-code mt-0.5 text-[11px] text-[#57554e]">
+                      {data.isolation.rootless_docker_host || 'No rootless socket detected (host docker.sock blocked)'}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="space-y-3 rounded-xl border border-[#e5e3dc] bg-white p-4 text-xs">
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#8a877f]">
+                    <Lock className="h-3.5 w-3.5 text-[#d9481e]" />
+                    Secret Exclusions &amp; Scrubbed Environment
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-[#8a877f]">Excluded Host Paths</div>
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {(data.isolation.excluded_secret_paths ?? []).map((p) => (
+                        <span
+                          key={p}
+                          className="font-mono-code rounded border border-[#fecaca] bg-[#fef2f2] px-1.5 py-0.5 text-[10px] text-[#b91c1c]"
+                        >
+                          {p}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-[#8a877f]">
+                      Scrubbed Host Env Keys ({data.isolation.scrubbed_env_keys?.length ?? 0})
+                    </div>
+                    {data.isolation.scrubbed_env_keys?.length ? (
+                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        {data.isolation.scrubbed_env_keys.map((k) => (
+                          <span
+                            key={k}
+                            className="font-mono-code rounded border border-[#e5e3dc] bg-[#faf9f6] px-1.5 py-0.5 text-[10px] text-[#57554e]"
+                          >
+                            {k}
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="mt-0.5 text-[11px] text-[#8a877f]">
+                        Zero sensitive parent env keys present in process environment.
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Interactive Guardrail Policy Evaluator */}
+              <div className="space-y-3 rounded-xl border border-[#e5e3dc] bg-white p-4 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[#8a877f]">
+                    Command Approval Guardrails ({data.isolation.approval_patterns?.length ?? 0} active rules)
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {(data.isolation.approval_patterns ?? []).map((pat) => (
+                    <span
+                      key={pat}
+                      className="font-mono-code rounded border border-[#e5e3dc] bg-[#faf9f6] px-2 py-0.5 text-[10px] text-[#57554e]"
+                    >
+                      {pat}
+                    </span>
+                  ))}
+                </div>
+
+                {!readOnly && (
+                  <div className="flex flex-col gap-2 border-t border-[#e5e3dc] pt-3 sm:flex-row sm:items-center">
+                    <input
+                      value={policyCmd}
+                      onChange={(e) => setPolicyCmd(e.target.value)}
+                      placeholder="Test command against policy (e.g. git push --force origin main)"
+                      className="font-mono-code flex-1 rounded-lg border border-[#d4d1c7] bg-[#faf9f6] px-3 py-2 text-xs text-[#111110] placeholder:text-[#8a877f] focus:border-[#111110] focus:bg-white focus:outline-none"
+                    />
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={busy || !policyCmd.trim()}
+                        onClick={() => void handlePolicyCheck(false)}
+                        className="min-h-[38px] whitespace-nowrap rounded-lg border border-[#d4d1c7] bg-white px-3 py-1.5 text-xs font-medium text-[#111110] hover:bg-[#f3f2ec] disabled:opacity-50 sm:min-h-0"
+                      >
+                        Dry-Run Policy
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy || !policyCmd.trim()}
+                        onClick={() => void handlePolicyCheck(true)}
+                        className="min-h-[38px] whitespace-nowrap rounded-lg bg-[#111110] px-3 py-1.5 text-xs font-medium text-[#faf9f6] hover:bg-[#2a2a28] disabled:opacity-50 sm:min-h-0"
+                      >
+                        Enforce Gate
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {policyResult && (
+                  <div
+                    className={`rounded-lg border px-3 py-2 text-xs ${
+                      policyResult.decision.requires_approval
+                        ? 'border-[#fecaca] bg-[#fef2f2] text-[#b91c1c]'
+                        : 'border-[#bbf7d0] bg-[#ecfdf5] text-[#0e6b44]'
+                    }`}
+                  >
+                    <span className="font-semibold">
+                      {policyResult.decision.requires_approval ? 'Blocked — Approval Required:' : 'Allowed:'}
+                    </span>{' '}
+                    {policyResult.decision.reason || 'Command permitted within isolated worktree sandbox.'}
+                  </div>
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="rounded-xl border border-[#e5e3dc] bg-white p-6 text-center text-xs text-[#8a877f]">
+              Isolation manifest unavailable for this run.
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Tab 4: Canonical Handoff Bundle */}
       {subTab === 'handoff' && (
         <div className="rounded-xl border border-[#e5e3dc] bg-white p-4">
           {data.handoff_markdown ? (

@@ -218,4 +218,28 @@ func TestGatewayEndToEndTasksRunsApprovalsAndOwnerIsolation(t *testing.T) {
 	if svcListRec.Code != http.StatusOK || !bytes.Contains(svcListRec.Body.Bytes(), []byte("checkout-api (staging)")) {
 		t.Fatalf("list services missing custom probe: %d %s", svcListRec.Code, svcListRec.Body.String())
 	}
+
+	// 9. Isolation manifest, policy-check dry-run, and drift-check endpoints on active run.
+	inspectRec := doReq(http.MethodGet, "/api/v1/runs/"+spawned.ID, nil)
+	if inspectRec.Code != http.StatusOK || !bytes.Contains(inspectRec.Body.Bytes(), []byte(`"isolation"`)) {
+		t.Fatalf("expected isolation manifest in run inspect: %d %s", inspectRec.Code, inspectRec.Body.String())
+	}
+	safePolicy := doReq(http.MethodPost, "/api/v1/runs/"+spawned.ID+"/policy-check", map[string]any{
+		"command":      "go test -race ./...",
+		"enforce_gate": false,
+	})
+	if safePolicy.Code != http.StatusOK || !bytes.Contains(safePolicy.Body.Bytes(), []byte(`"allowed":true`)) {
+		t.Fatalf("expected safe policy check allowed: %d %s", safePolicy.Code, safePolicy.Body.String())
+	}
+	blockedPolicy := doReq(http.MethodPost, "/api/v1/runs/"+spawned.ID+"/policy-check", map[string]any{
+		"command":      "git push --force origin main",
+		"enforce_gate": false,
+	})
+	if blockedPolicy.Code != http.StatusOK || !bytes.Contains(blockedPolicy.Body.Bytes(), []byte(`"requires_approval":true`)) {
+		t.Fatalf("expected force push policy check blocked: %d %s", blockedPolicy.Code, blockedPolicy.Body.String())
+	}
+	driftRec := doReq(http.MethodPost, "/api/v1/runs/"+spawned.ID+"/drift-check", map[string]any{})
+	if driftRec.Code != http.StatusOK || !bytes.Contains(driftRec.Body.Bytes(), []byte(`"scope_drift_files"`)) {
+		t.Fatalf("expected drift check response: %d %s", driftRec.Code, driftRec.Body.String())
+	}
 }

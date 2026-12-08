@@ -1,6 +1,8 @@
 import type {
   Approval,
+  DriftCheckResp,
   MeResponse,
+  PolicyCheckResp,
   Run,
   ScopeLock,
   ServiceStatus,
@@ -55,6 +57,9 @@ export const api = {
   spawnRun: (payload: {
     task_id?: string;
     repo: string;
+    base_branch?: string;
+    backend?: string;
+    isolate_network?: boolean;
     title: string;
     prompt: string;
     runner: string;
@@ -85,6 +90,16 @@ export const api = {
     request<{ sha: string }>(`/api/v1/runs/${encodeURIComponent(id)}/squash`, {
       method: 'POST',
       body: JSON.stringify({ final_message: finalMessage, base_branch: baseBranch }),
+    }),
+  checkPolicy: (id: string, command: string, enforceGate = false) =>
+    request<PolicyCheckResp>(`/api/v1/runs/${encodeURIComponent(id)}/policy-check`, {
+      method: 'POST',
+      body: JSON.stringify({ command, enforce_gate: enforceGate }),
+    }),
+  checkDrift: (id: string) =>
+    request<DriftCheckResp>(`/api/v1/runs/${encodeURIComponent(id)}/drift-check`, {
+      method: 'POST',
+      body: JSON.stringify({}),
     }),
   listShares: (id: string) =>
     request<{ shares: ShareLinkRecord[] }>(`/api/v1/runs/${encodeURIComponent(id)}/shares`).then(

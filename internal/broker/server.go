@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -29,19 +30,22 @@ import (
 
 // LocalBroker executes agent lifecycle operations strictly under the owning engineer's UID.
 type LocalBroker struct {
-	OwnerUID      int
-	OwnerLogin    string
-	OwnerUsername string
-	BaseWorkdir   string
-	DFBinary      string
-	BrokerSocket  string
-	PublicBaseURL string
-	Store         *store.Store
-	TaskEngine    *tasks.Engine
-	Backends      map[string]mux.SessionBackend
-	Adapters      map[string]harness.AgentAdapter
-	Failover      *failover.Controller
-	EnforceBwrap  bool
+	OwnerUID               int
+	OwnerLogin             string
+	OwnerUsername          string
+	BaseWorkdir            string
+	DFBinary               string
+	BrokerSocket           string
+	PublicBaseURL          string
+	Store                  *store.Store
+	TaskEngine             *tasks.Engine
+	Backends               map[string]mux.SessionBackend
+	Adapters               map[string]harness.AgentAdapter
+	Failover               *failover.Controller
+	OnRedactedAlert        failover.RedactedAlertFunc
+	GlobalApprovalPatterns []string
+	RepoMap                map[string]string
+	EnforceBwrap           bool
 }
 
 // NewLocalBroker constructs a per-engineer broker wired to herdr/tmux, Claude Max, and Gemini Ultra.
@@ -68,20 +72,47 @@ func NewLocalBroker(
 		OnRedactedAlert: alertFn,
 	}
 	return &LocalBroker{
-		OwnerUID:      uid,
-		OwnerLogin:    login,
-		OwnerUsername: username,
-		BaseWorkdir:   baseWorkdir,
-		DFBinary:      dfBinary,
-		BrokerSocket:  brokerSocket,
-		PublicBaseURL: strings.TrimRight(publicBaseURL, "/"),
-		Store:         st,
-		TaskEngine:    taskEng,
-		Backends:      backends,
-		Adapters:      adapters,
-		Failover:      fo,
-		EnforceBwrap:  enforceBwrap,
+		OwnerUID:               uid,
+		OwnerLogin:             login,
+		OwnerUsername:          username,
+		BaseWorkdir:            baseWorkdir,
+		DFBinary:               dfBinary,
+		BrokerSocket:           brokerSocket,
+		PublicBaseURL:          strings.TrimRight(publicBaseURL, "/"),
+		Store:                  st,
+		TaskEngine:             taskEng,
+		Backends:               backends,
+		Adapters:               adapters,
+		Failover:               fo,
+		OnRedactedAlert:        alertFn,
+		GlobalApprovalPatterns: append([]string{}, config.DefaultHostConfig().GlobalApprovalRegexes...),
+		RepoMap:                map[string]string{},
+		EnforceBwrap:           enforceBwrap,
 	}
+}
+
+func (b *LocalBroker) resolveRepoPath(repo, explicit string) string {
+	candidates := []string{}
+	if strings.TrimSpace(explicit) != "" {
+		candidates = append(candidates, explicit)
+	}
+	if b.RepoMap != nil {
+		if p, ok := b.RepoMap[repo]; ok && p != "" {
+			candidates = append(candidates, p)
+		}
+	}
+	if b.BaseWorkdir != "" && repo != "" {
+		candidates = append(candidates,
+			filepath.Join(b.BaseWorkdir, "repos", repo),
+			filepath.Join(b.BaseWorkdir, "repos", filepath.Base(repo)),
+		)
+	}
+	for _, c := range candidates {
+		if st, err := os.Stat(filepath.Join(c, ".git")); err == nil && (st.IsDir() || st.Mode().IsRegular()) {
+			return c
+		}
+	}
+	return ""
 }
 
 func (b *LocalBroker) selectBackend(preferred string) (mux.SessionBackend, error) {
@@ -109,7 +140,20 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 	if req.Repo == "" {
 		return store.Run{}, errors.New("repo is required")
 	}
+
+	// Resolve repository checkout and load .darkfactory/pipeline.yaml (if present).
+	resolvedRepoPath := b.resolveRepoPath(req.Repo, req.RepoPath)
+	pCfg := config.DefaultPipelineConfig(req.Repo)
+	if resolvedRepoPath != "" {
+		if loaded, err := config.LoadPipelineConfig(resolvedRepoPath, req.Repo); err == nil {
+			pCfg = loaded
+		}
+	}
+
 	runner := req.Runner
+	if runner == "" {
+		runner = pCfg.Models.Default
+	}
 	if runner == "" {
 		runner = harness.RunnerClaudeMax
 	}
@@ -143,7 +187,7 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 		}
 	}
 
-	// Provision worktree if RepoPath is a real git repo; otherwise create a scoped workspace dir.
+	// Provision isolated primary worktree + optional linked sibling worktrees.
 	worktreePath := filepath.Join(b.BaseWorkdir, "worktrees", sanitizePathSeg(req.Repo), runID)
 	composeProject := fmt.Sprintf("df-%s-%s", slugify(b.OwnerUsername), runID[len(runID)-6:])
 
@@ -169,32 +213,43 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 		run.PreviewURL = fmt.Sprintf("/preview/%s/", runID)
 	}
 
-	// Allocate deterministic port slot + persist run before booting session.
+	// Allocate deterministic 10-port slot + persist run before booting session.
 	if err := b.Store.CreateRun(ctx, run); err != nil {
 		return store.Run{}, err
 	}
 
 	baseBranch := req.BaseBranch
 	if baseBranch == "" {
+		baseBranch = pCfg.Worktree.DefaultBaseBranch
+	}
+	if baseBranch == "" {
 		baseBranch = "main"
 	}
-	if req.RepoPath != "" {
-		if _, err := os.Stat(filepath.Join(req.RepoPath, ".git")); err == nil {
-			if pCfg, err := config.LoadPipelineConfig(req.RepoPath, req.Repo); err == nil {
-				if req.BaseBranch == "" && pCfg.Worktree.DefaultBaseBranch != "" {
-					baseBranch = pCfg.Worktree.DefaultBaseBranch
-				}
+
+	var linkedWorktrees []string
+	if resolvedRepoPath != "" {
+		if _, err := sandbox.ProvisionWorktree(ctx, resolvedRepoPath, baseBranch, branch, worktreePath, run.PortBase, composeProject, b.DFBinary); err != nil {
+			run.State = "failed"
+			_ = b.Store.UpdateRun(ctx, run, "state_changed")
+			return store.Run{}, err
+		}
+		for _, lr := range pCfg.Worktree.LinkedRepos {
+			sibRepoPath := b.resolveRepoPath(lr.Repo, "")
+			if sibRepoPath == "" {
+				continue
 			}
-			if _, err := sandbox.ProvisionWorktree(ctx, req.RepoPath, baseBranch, branch, worktreePath, run.PortBase, composeProject, b.DFBinary); err != nil {
-				run.State = "failed"
-				_ = b.Store.UpdateRun(ctx, run, "state_changed")
-				return store.Run{}, err
+			sibWT := filepath.Join(b.BaseWorkdir, "worktrees", sanitizePathSeg(req.Repo)+"-linked", sanitizePathSeg(lr.Repo), runID)
+			sibBranch := fmt.Sprintf("%s-%s", branch, slugify(filepath.Base(lr.Repo)))
+			if _, err := sandbox.ProvisionWorktree(ctx, sibRepoPath, "main", sibBranch, sibWT, run.PortBase, composeProject, b.DFBinary); err == nil {
+				linkedWorktrees = append(linkedWorktrees, sibWT)
 			}
-		} else {
-			_ = os.MkdirAll(worktreePath, 0o750)
 		}
 	} else {
 		_ = os.MkdirAll(worktreePath, 0o750)
+	}
+
+	if len(linkedWorktrees) > 0 {
+		run.LinkedWorktrees = linkedWorktrees
 	}
 
 	// Write prompt + MCP server wiring into worktree state dir.
@@ -203,6 +258,26 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 	promptFile := filepath.Join(stateDir, "prompt.md")
 	_ = os.WriteFile(promptFile, []byte(req.Prompt+"\n"), 0o600)
 	_ = harness.WriteWorktreeMCPConfig(worktreePath, b.DFBinary, b.BrokerSocket, run.ID)
+
+	// Scrub sensitive host credentials, SSH agent sockets, and privileged docker.sock.
+	rootlessDocker := sandbox.DetectRootlessDockerHost(b.OwnerUID)
+	isolatedInject := map[string]string{
+		"DARKFACTORY_RUN_ID":   run.ID,
+		"DARKFACTORY_RUNNER":   runner,
+		"DARKFACTORY_WORKTREE": worktreePath,
+		"COMPOSE_PROJECT_NAME": composeProject,
+		"DF_PORT_BASE":         fmt.Sprintf("%d", run.PortBase),
+	}
+	for i := 0; i < 10; i++ {
+		isolatedInject[fmt.Sprintf("DF_PORT_%d", i)] = fmt.Sprintf("%d", run.PortBase+i)
+	}
+	if rootlessDocker != "" {
+		isolatedInject["DOCKER_HOST"] = rootlessDocker
+	}
+	cleanEnv, scrubbedKeys := sandbox.ScrubEnv(os.Environ(), isolatedInject)
+
+	// Merge global + repo guardrail patterns.
+	approvalPatterns := mergeUniqueStrings(b.GlobalApprovalPatterns, pCfg.Guardrails.RequireApprovalPatterns)
 
 	// Build runner launch command (fallback to interactive shell in --dev / simulate mode if claude/agy isn't installed locally).
 	launchCmd := adapter.BuildLaunchCmd(harness.LaunchSpec{
@@ -217,12 +292,16 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 		launchCmd = []string{"/bin/sh", "-c", fmt.Sprintf("printf 'darkfactory run %%s [%%s] ready in %%s\\n' %q %q %q; exec /bin/sh", run.ID, runner, worktreePath)}
 	}
 
-	// Wrap inside bwrap on Linux when enforced/available.
-	bin, args, _, wrapErr := sandbox.WrapCommand(sandbox.BwrapConfig{
-		WorktreePath: worktreePath,
-		ShareNetwork: true,
-		EnforceLinux: b.EnforceBwrap,
-	}, launchCmd)
+	// Wrap inside bwrap on Linux when enforced/available, mounting ONLY active + linked worktrees & UID rootless socket.
+	rootlessSockPath := strings.TrimPrefix(rootlessDocker, "unix://")
+	bwrapCfg := sandbox.BwrapConfig{
+		WorktreePath:       worktreePath,
+		LinkedWorktrees:    linkedWorktrees,
+		RootlessSocketPath: rootlessSockPath,
+		ShareNetwork:       !req.IsolateNetwork,
+		EnforceLinux:       b.EnforceBwrap,
+	}
+	bin, args, sandboxed, wrapErr := sandbox.WrapCommand(bwrapCfg, launchCmd)
 	if wrapErr != nil {
 		run.State = "failed"
 		_ = b.Store.UpdateRun(ctx, run, "state_changed")
@@ -230,18 +309,51 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 	}
 	finalCmd := append([]string{bin}, args...)
 
+	// Persist full per-workload isolation manifest for UI inspection & auditability.
+	netMode := "shared"
+	if req.IsolateNetwork {
+		netMode = "isolated"
+	}
+	manifest := sandbox.IsolationManifest{
+		RunID:               run.ID,
+		OwnerUID:            b.OwnerUID,
+		RuntimeOS:           runtime.GOOS,
+		SandboxEngine:       sandbox.SandboxEngineName(sandboxed),
+		Sandboxed:           sandboxed,
+		PIDIsolated:         sandboxed,
+		TmpfsIsolated:       sandboxed,
+		NetworkMode:         netMode,
+		WorktreePath:        worktreePath,
+		BaseBranch:          baseBranch,
+		Branch:              branch,
+		LinkedWorktrees:     linkedWorktrees,
+		ReadOnlyMounts:      []string{"/usr", "/bin", "/lib", "/etc/ssl"},
+		ExcludedSecretPaths: append([]string{}, sandbox.DefaultExcludedSecretPaths...),
+		PortBase:            run.PortBase,
+		PortEnd:             run.PortBase + 9,
+		ComposeProject:      composeProject,
+		ComposeFile:         pCfg.Compose.File,
+		RootlessDockerHost:  rootlessDocker,
+		ScrubbedEnvKeys:     scrubbedKeys,
+		ApprovalPatterns:    approvalPatterns,
+		ScopeDriftFiles:     []string{},
+		CreatedAt:           store.NowUTC(),
+	}
+	_ = sandbox.WriteIsolationManifest(worktreePath, run.ID, manifest)
+
+	// Run optional pipeline setup commands inside the isolated worktree with scrubbed env.
+	if resolvedRepoPath != "" && len(pCfg.Worktree.SetupCommands) > 0 && !req.SimulateOnly {
+		b.runSetupCommands(ctx, run, bwrapCfg, cleanEnv, pCfg.Worktree.SetupCommands)
+	}
+
 	if be, err := b.selectBackend(req.Backend); err == nil {
 		handle, err := be.CreateSession(ctx, mux.CreateSessionReq{
 			Name:    run.ID,
 			Workdir: worktreePath,
 			Command: finalCmd,
-			Env: map[string]string{
-				"DARKFACTORY_RUN_ID": run.ID,
-				"DARKFACTORY_RUNNER": runner,
-				"DF_PORT_BASE":       fmt.Sprintf("%d", run.PortBase),
-			},
-			Cols: 120,
-			Rows: 36,
+			Env:     isolatedInject,
+			Cols:    120,
+			Rows:    36,
 		})
 		if err != nil {
 			run.State = "failed"
@@ -265,9 +377,47 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 		TS:      store.NowUTC(),
 		Role:    "system",
 		Runner:  run.ActiveRunner,
-		Summary: fmt.Sprintf("Session started on branch %s (%s · port %d)", run.Branch, run.Backend, run.PortBase),
+		Summary: fmt.Sprintf("Isolated workload started (%s · net:%s · ports %d-%d · %d scrubbed env keys)", manifest.SandboxEngine, manifest.NetworkMode, run.PortBase, run.PortBase+9, len(scrubbedKeys)),
 	})
 	return *run, nil
+}
+
+func (b *LocalBroker) runSetupCommands(ctx context.Context, run *store.Run, bwrapCfg sandbox.BwrapConfig, cleanEnv map[string]string, cmds []string) {
+	envSlice := make([]string, 0, len(cleanEnv))
+	for k, v := range cleanEnv {
+		envSlice = append(envSlice, k+"="+v)
+	}
+	for _, rawCmd := range cmds {
+		rawCmd = strings.TrimSpace(rawCmd)
+		if rawCmd == "" {
+			continue
+		}
+		sCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		bin, args, _, err := sandbox.WrapCommand(bwrapCfg, []string{"/bin/sh", "-c", rawCmd})
+		if err != nil {
+			cancel()
+			continue
+		}
+		c := exec.CommandContext(sCtx, bin, args...)
+		c.Dir = run.WorktreePath
+		c.Env = envSlice
+		out, runErr := c.CombinedOutput()
+		cancel()
+		exitCode := 0
+		summary := fmt.Sprintf("setup ok: %s", rawCmd)
+		if runErr != nil {
+			exitCode = 1
+			summary = fmt.Sprintf("setup warning (%v): %s — %s", runErr, rawCmd, strings.TrimSpace(string(out)))
+		}
+		_ = appendTimelineTurn(run.WorktreePath, run.ID, harness.SemanticTurn{
+			TS:       store.NowUTC(),
+			Role:     "tool",
+			Runner:   run.ActiveRunner,
+			ToolName: "pipeline_setup",
+			Summary:  summary,
+			ExitCode: &exitCode,
+		})
+	}
 }
 
 func (b *LocalBroker) SendInput(ctx context.Context, runID, text string) error {
@@ -277,6 +427,10 @@ func (b *LocalBroker) SendInput(ctx context.Context, runID, text string) error {
 	}
 	if run.OwnerUID != b.OwnerUID {
 		return errors.New("forbidden: run belongs to another engineer")
+	}
+	// Evaluate command/steering input against guardrail approval patterns & secret-path exclusions.
+	if check, err := b.EvaluateCommand(ctx, runID, text, true); err == nil && check.Decision.RequiresApproval {
+		return fmt.Errorf("approval_required: %s", check.Decision.Reason)
 	}
 	if be, ok := b.Backends[run.Backend]; ok && be != nil {
 		_ = be.SendInput(ctx, run.BackendSessionID, text)
@@ -290,6 +444,101 @@ func (b *LocalBroker) SendInput(ctx context.Context, runID, text string) error {
 	_ = appendTimelineTurn(run.WorktreePath, run.ID, turn)
 	_, _ = b.Store.AppendEvent(ctx, run.OwnerUID, run.ID, "turn_appended", turn)
 	return nil
+}
+
+// EvaluateCommand checks a candidate command against global + repo guardrails and secret-path exclusions.
+// When enforceGate is true and approval is required, it pauses the run in `blocked_approval`,
+// puts any bound task lease into `approval_hold`, and emits a redacted alert.
+func (b *LocalBroker) EvaluateCommand(ctx context.Context, runID, command string, enforceGate bool) (PolicyCheckResp, error) {
+	run, err := b.Store.GetRun(ctx, runID)
+	if err != nil {
+		return PolicyCheckResp{}, err
+	}
+	if run.OwnerUID != b.OwnerUID {
+		return PolicyCheckResp{}, errors.New("forbidden")
+	}
+	patterns := b.GlobalApprovalPatterns
+	if m, err := sandbox.ReadIsolationManifest(run.WorktreePath, run.ID); err == nil && len(m.ApprovalPatterns) > 0 {
+		patterns = mergeUniqueStrings(patterns, m.ApprovalPatterns)
+	}
+	eval, err := sandbox.NewPolicyEvaluator(patterns)
+	if err != nil {
+		return PolicyCheckResp{}, err
+	}
+	decision := eval.CheckCommand(command)
+	resp := PolicyCheckResp{Decision: decision}
+
+	if decision.RequiresApproval && enforceGate {
+		ap := &store.Approval{
+			ID:             store.NewID("ap"),
+			RunID:          run.ID,
+			OwnerUID:       run.OwnerUID,
+			Kind:           "command_gate",
+			Summary:        fmt.Sprintf("Approval gate triggered: %s", decision.Reason),
+			CommandPreview: strings.TrimSpace(command),
+			Status:         "pending",
+		}
+		if err := b.Store.CreateApproval(ctx, ap); err == nil {
+			resp.Approval = ap
+		}
+		run.State = "blocked_approval"
+		_ = b.Store.UpdateRun(ctx, &run, "state_changed")
+		if b.TaskEngine != nil {
+			_ = b.TaskEngine.SetApprovalHold(ctx, run.ID, true)
+		}
+		_ = appendTimelineTurn(run.WorktreePath, run.ID, harness.SemanticTurn{
+			TS:       store.NowUTC(),
+			Role:     "system",
+			Runner:   run.ActiveRunner,
+			ToolName: "policy_gate",
+			Summary:  fmt.Sprintf("Paused for human approval (%s): %s", decision.Reason, strings.TrimSpace(command)),
+		})
+		if b.OnRedactedAlert != nil {
+			b.OnRedactedAlert(ctx, run.OwnerUID, run.ID,
+				fmt.Sprintf("Approval needed · %s", run.Repo),
+				fmt.Sprintf("Run %s paused at command approval gate.", run.ID),
+				"/runs/"+run.ID,
+			)
+		}
+	}
+	return resp, nil
+}
+
+// CheckRunDrift inspects git diff in the isolated worktree against active peer scope locks.
+func (b *LocalBroker) CheckRunDrift(ctx context.Context, runID string) (DriftCheckResp, error) {
+	run, err := b.Store.GetRun(ctx, runID)
+	if err != nil {
+		return DriftCheckResp{}, err
+	}
+	baseBranch := "main"
+	manifest, mErr := sandbox.ReadIsolationManifest(run.WorktreePath, run.ID)
+	if mErr == nil && manifest.BaseBranch != "" {
+		baseBranch = manifest.BaseBranch
+	}
+	changed, _ := sandbox.ChangedFiles(ctx, run.WorktreePath, baseBranch)
+	if changed == nil {
+		changed = []string{}
+	}
+	var drift []string
+	if b.TaskEngine != nil && len(changed) > 0 {
+		if conflicts, err := b.TaskEngine.CheckScopeDrift(ctx, run.ID, run.Repo, changed); err == nil {
+			drift = formatDriftConflicts(conflicts)
+		}
+	}
+	if drift == nil {
+		drift = []string{}
+	}
+	now := store.NowUTC()
+	if mErr == nil {
+		manifest.ScopeDriftFiles = drift
+		manifest.LastDriftCheckAt = now
+		_ = sandbox.WriteIsolationManifest(run.WorktreePath, run.ID, *manifest)
+	}
+	return DriftCheckResp{
+		ChangedFiles:    changed,
+		ScopeDriftFiles: drift,
+		CheckedAt:       now,
+	}, nil
 }
 
 func (b *LocalBroker) InterruptRun(ctx context.Context, runID string) error {
@@ -399,8 +648,46 @@ func (b *LocalBroker) InspectRun(ctx context.Context, runID string) (SessionInsp
 	if changed == nil {
 		changed = []string{}
 	}
+	var drift []string
 	if b.TaskEngine != nil && len(changed) > 0 {
-		_, _ = b.TaskEngine.CheckScopeDrift(ctx, run.ID, run.Repo, changed)
+		if conflicts, err := b.TaskEngine.CheckScopeDrift(ctx, run.ID, run.Repo, changed); err == nil {
+			drift = formatDriftConflicts(conflicts)
+		}
+	}
+	if drift == nil {
+		drift = []string{}
+	}
+	manifest, err := sandbox.ReadIsolationManifest(run.WorktreePath, run.ID)
+	if err != nil {
+		// Synthesize accurate runtime posture for runs created before isolation.json existed.
+		_, scrubbed := sandbox.ScrubEnv(os.Environ(), nil)
+		manifest = &sandbox.IsolationManifest{
+			RunID:               run.ID,
+			OwnerUID:            run.OwnerUID,
+			RuntimeOS:           runtime.GOOS,
+			SandboxEngine:       sandbox.SandboxEngineName(runtime.GOOS == "linux"),
+			Sandboxed:           runtime.GOOS == "linux",
+			PIDIsolated:         runtime.GOOS == "linux",
+			TmpfsIsolated:       runtime.GOOS == "linux",
+			NetworkMode:         "shared",
+			WorktreePath:        run.WorktreePath,
+			BaseBranch:          "main",
+			Branch:              run.Branch,
+			LinkedWorktrees:     []string{},
+			ReadOnlyMounts:      []string{"/usr", "/bin", "/lib", "/etc/ssl"},
+			ExcludedSecretPaths: append([]string{}, sandbox.DefaultExcludedSecretPaths...),
+			PortBase:            run.PortBase,
+			PortEnd:             run.PortBase + 9,
+			ComposeProject:      run.ComposeProject,
+			RootlessDockerHost:  sandbox.DetectRootlessDockerHost(run.OwnerUID),
+			ScrubbedEnvKeys:     scrubbed,
+			ApprovalPatterns:    append([]string{}, b.GlobalApprovalPatterns...),
+			ScopeDriftFiles:     drift,
+			LastDriftCheckAt:    store.NowUTC(),
+			CreatedAt:           run.CreatedAt,
+		}
+	} else if len(drift) > 0 {
+		manifest.ScopeDriftFiles = drift
 	}
 	commits := sandbox.RecentCommits(ctx, run.WorktreePath, 10)
 	if commits == nil {
@@ -418,6 +705,8 @@ func (b *LocalBroker) InspectRun(ctx context.Context, runID string) (SessionInsp
 		Commits:         commits,
 		HandoffMarkdown: handoffMD,
 		ChangedFiles:    changed,
+		ScopeDriftFiles: drift,
+		Isolation:       manifest,
 		Snapshot:        snapshot,
 	}, nil
 }
@@ -590,6 +879,38 @@ func (b *LocalBroker) HTTPHandler() http.Handler {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"sha": sha})
 	})
+	m.HandleFunc("POST /rpc/policy-check", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			RunID       string `json:"run_id"`
+			Command     string `json:"command"`
+			EnforceGate bool   `json:"enforce_gate"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		res, err := b.EvaluateCommand(r.Context(), req.RunID, req.Command, req.EnforceGate)
+		if err != nil {
+			writeBrokerError(w, err)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(res)
+	})
+	m.HandleFunc("POST /rpc/drift-check", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			RunID string `json:"run_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		res, err := b.CheckRunDrift(r.Context(), req.RunID)
+		if err != nil {
+			writeBrokerError(w, err)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(res)
+	})
 	m.HandleFunc("GET /rpc/inspect", func(w http.ResponseWriter, r *http.Request) {
 		res, err := b.InspectRun(r.Context(), r.URL.Query().Get("run_id"))
 		if err != nil {
@@ -691,4 +1012,34 @@ func slugify(s string) string {
 
 func sanitizePathSeg(repo string) string {
 	return strings.ReplaceAll(strings.Trim(repo, "/"), "/", "_")
+}
+
+func formatDriftConflicts(conflicts []tasks.DriftConflict) []string {
+	if len(conflicts) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, len(conflicts))
+	for _, c := range conflicts {
+		out = append(out, fmt.Sprintf("%s (locked by %s: %s)", c.File, c.HeldByTaskID, c.LockedGlob))
+	}
+	return out
+}
+
+func mergeUniqueStrings(lists ...[]string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, list := range lists {
+		for _, item := range list {
+			item = strings.TrimSpace(item)
+			if item == "" {
+				continue
+			}
+			if _, ok := seen[item]; ok {
+				continue
+			}
+			seen[item] = struct{}{}
+			out = append(out, item)
+		}
+	}
+	return out
 }
