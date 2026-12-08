@@ -1,10 +1,10 @@
 {
   "name": "darkfactory",
   "short_name": "darkfactory",
-  "description": "Zero-trust remote agent control plane, shared AI-native task board, and live service status.",
+  "description": "Exotherm zero-trust remote agent control plane, shared AI-native task board, and live service telemetry.",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0b0d11",
-  "theme_color": "#0b0d11",
+  "background_color": "#faf9f6",
+  "theme_color": "#faf9f6",
   "orientation": "portrait-primary"
 }

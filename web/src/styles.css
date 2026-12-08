@@ -2,28 +2,43 @@
 @import "@xterm/xterm/css/xterm.css";
 
 :root {
-  color-scheme: dark;
-  --df-bg: #0b0d11;
-  --df-surface: #12161f;
-  --df-elevated: #181d28;
-  --df-border: #242b3a;
-  --df-text: #eceff4;
-  --df-muted: #8c96ab;
+  color-scheme: light;
+  --df-canvas: #faf9f6;
+  --df-surface: #ffffff;
+  --df-subtle: #f3f2ec;
+  --df-border: #e5e3dc;
+  --df-border-strong: #d4d1c7;
+  --df-ink: #111110;
+  --df-ink-secondary: #57554e;
+  --df-ink-muted: #8a877f;
+  --df-ember: #d9481e;
 }
 
 html,
 body,
 #root {
   height: 100%;
-  background: var(--df-bg);
-  color: var(--df-text);
-  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  background: var(--df-canvas);
+  color: var(--df-ink);
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Plus Jakarta Sans", "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 .font-mono-code {
   font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
 }
 
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
 .safe-pb {
-  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+  padding-bottom: max(0.65rem, env(safe-area-inset-bottom));
+}
+
+/* Subtle archival dot accent for empty states only */
+.bg-paper-dots {
+  background-image: radial-gradient(rgba(17, 17, 16, 0.08) 1px, transparent 1px);
+  background-size: 18px 18px;
 }

@@ -194,18 +194,29 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) migrate() error {
-	raw, err := migrationsFS.ReadFile("migrations/001_init.sql")
-	if err != nil {
-		return fmt.Errorf("read migration 001: %w", err)
+	migrations := []struct {
+		version int
+		file    string
+	}{
+		{1, "migrations/001_init.sql"},
+		{2, "migrations/002_service_probes.sql"},
 	}
-	if _, err := s.db.Exec(string(raw)); err != nil {
-		return fmt.Errorf("apply migration 001: %w", err)
+	for _, m := range migrations {
+		raw, err := migrationsFS.ReadFile(m.file)
+		if err != nil {
+			return fmt.Errorf("read migration %03d: %w", m.version, err)
+		}
+		if _, err := s.db.Exec(string(raw)); err != nil {
+			return fmt.Errorf("apply migration %03d: %w", m.version, err)
+		}
+		if _, err := s.db.Exec(
+			`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)`,
+			m.version, NowUTC(),
+		); err != nil {
+			return err
+		}
 	}
-	_, err = s.db.Exec(
-		`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, ?)`,
-		NowUTC(),
-	)
-	return err
+	return nil
 }
 
 // WriteAudit appends an immutable JSON line to audit.jsonl.
@@ -795,4 +806,156 @@ func (s *Store) ListPushSubscriptions(ctx context.Context, ownerUID int) ([]Push
 func (s *Store) DeletePushSubscription(ctx context.Context, endpoint string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM push_subscriptions WHERE endpoint = ?`, endpoint)
 	return err
+}
+
+// ServiceProbeConfig stores user-registered service endpoints for live health & latency tracking.
+type ServiceProbeConfig struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Kind           string `json:"kind"` // staging | preview | external
+	ComposeProject string `json:"compose_project,omitempty"`
+	DockerHost     string `json:"docker_host,omitempty"`
+	HealthURL      string `json:"health_url"`
+	PreviewURL     string `json:"preview_url,omitempty"`
+	Repo           string `json:"repo,omitempty"`
+	OwnerUID       int    `json:"owner_uid"`
+	CreatedAt      string `json:"created_at"`
+}
+
+// ProbeSample represents one latency/health check tick for sparkline history.
+type ProbeSample struct {
+	ID        int64  `json:"id"`
+	ServiceID string `json:"service_id"`
+	Status    string `json:"status"`
+	HTTPCode  int    `json:"http_code"`
+	LatencyMS int64  `json:"latency_ms"`
+	CheckedAt string `json:"checked_at"`
+}
+
+// CreateServiceProbe persists a custom service endpoint to monitor.
+func (s *Store) CreateServiceProbe(ctx context.Context, p *ServiceProbeConfig) error {
+	if p.ID == "" {
+		p.ID = NewID("svc")
+	}
+	if p.Kind == "" {
+		p.Kind = "staging"
+	}
+	if p.CreatedAt == "" {
+		p.CreatedAt = NowUTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO service_probes(id, name, kind, compose_project, docker_host, health_url, preview_url, repo, owner_uid, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.ID, p.Name, p.Kind, p.ComposeProject, p.DockerHost, p.HealthURL, p.PreviewURL, p.Repo, p.OwnerUID, p.CreatedAt,
+	)
+	return err
+}
+
+// ListServiceProbes returns all custom registered services.
+func (s *Store) ListServiceProbes(ctx context.Context) ([]ServiceProbeConfig, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, kind, compose_project, docker_host, health_url, preview_url, repo, owner_uid, created_at
+		FROM service_probes ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ServiceProbeConfig
+	for rows.Next() {
+		var p ServiceProbeConfig
+		if err := rows.Scan(&p.ID, &p.Name, &p.Kind, &p.ComposeProject, &p.DockerHost, &p.HealthURL, &p.PreviewURL, &p.Repo, &p.OwnerUID, &p.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// DeleteServiceProbe removes a custom service probe and its samples.
+func (s *Store) DeleteServiceProbe(ctx context.Context, id string) error {
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM service_probe_samples WHERE service_id = ?`, id)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM service_probes WHERE id = ?`, id)
+	return err
+}
+
+// RecordProbeSample appends a health check tick and trims history beyond the newest 30 points per service.
+func (s *Store) RecordProbeSample(ctx context.Context, sample ProbeSample) error {
+	if sample.CheckedAt == "" {
+		sample.CheckedAt = NowUTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO service_probe_samples(service_id, status, http_code, latency_ms, checked_at)
+		VALUES (?, ?, ?, ?, ?)`,
+		sample.ServiceID, sample.Status, sample.HTTPCode, sample.LatencyMS, sample.CheckedAt,
+	)
+	if err != nil {
+		return err
+	}
+	_, _ = s.db.ExecContext(ctx, `
+		DELETE FROM service_probe_samples
+		WHERE service_id = ? AND id NOT IN (
+			SELECT id FROM service_probe_samples WHERE service_id = ? ORDER BY id DESC LIMIT 30
+		)`, sample.ServiceID, sample.ServiceID)
+	return nil
+}
+
+// ListProbeSamples returns the newest N samples in chronological (oldest->newest) order for sparklines.
+func (s *Store) ListProbeSamples(ctx context.Context, serviceID string, limit int) ([]ProbeSample, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, service_id, status, http_code, latency_ms, checked_at
+		FROM (
+			SELECT id, service_id, status, http_code, latency_ms, checked_at
+			FROM service_probe_samples WHERE service_id = ? ORDER BY id DESC LIMIT ?
+		) ORDER BY id ASC`, serviceID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ProbeSample
+	for rows.Next() {
+		var smp ProbeSample
+		if err := rows.Scan(&smp.ID, &smp.ServiceID, &smp.Status, &smp.HTTPCode, &smp.LatencyMS, &smp.CheckedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, smp)
+	}
+	return out, rows.Err()
+}
+
+// DeleteRun removes a completed/failed run record (releasing port slots via CASCADE).
+func (s *Store) DeleteRun(ctx context.Context, id string, ownerUID int) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM runs WHERE id = ? AND owner_uid = ?`, id, ownerUID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return errors.New("run not found or forbidden")
+	}
+	return nil
+}
+
+// ListShareLinksByRun returns active non-revoked share links created by ownerUID for a run.
+func (s *Store) ListShareLinksByRun(ctx context.Context, runID string, ownerUID int) ([]ShareLink, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT token_hash, run_id, created_by_uid, expires_at, COALESCE(revoked_at, '')
+		FROM share_links
+		WHERE run_id = ? AND created_by_uid = ? AND revoked_at IS NULL
+		ORDER BY expires_at DESC`, runID, ownerUID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ShareLink
+	for rows.Next() {
+		var l ShareLink
+		if err := rows.Scan(&l.TokenHash, &l.RunID, &l.CreatedByUID, &l.ExpiresAt, &l.RevokedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
 }

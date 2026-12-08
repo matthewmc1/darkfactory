@@ -140,6 +140,19 @@ type TransitionReq struct {
 	PRURL        string   `json:"pr_url,omitempty"`
 }
 
+// UpdateTaskReq edits mutable task fields (title, spec, priority, labels, scopes, DAG dependencies).
+type UpdateTaskReq struct {
+	Title        *string  `json:"title,omitempty"`
+	SpecMarkdown *string  `json:"spec_markdown,omitempty"`
+	Priority     *int     `json:"priority,omitempty"`
+	Labels       []string `json:"labels,omitempty"`
+	ScopePaths   []string `json:"scope_paths,omitempty"`
+	DependsOn    []string `json:"depends_on,omitempty"`
+	UpdateScopes bool     `json:"update_scopes,omitempty"`
+	UpdateDeps   bool     `json:"update_deps,omitempty"`
+	UpdateLabels bool     `json:"update_labels,omitempty"`
+}
+
 // Engine coordinates host-wide atomic task leases, DAG dependencies, and scope locks.
 type Engine struct {
 	store           *store.Store
@@ -946,6 +959,216 @@ func (e *Engine) ListActivity(ctx context.Context, taskID string) ([]ActivityEnt
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// AddComment appends a human or agent note to a task's activity stream.
+func (e *Engine) AddComment(ctx context.Context, caller Caller, taskID, body string) (ActivityEntry, error) {
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return ActivityEntry{}, errors.New("comment body is required")
+	}
+	if _, err := e.GetTask(ctx, taskID); err != nil {
+		return ActivityEntry{}, err
+	}
+	nowStr := e.nowFn().Format(time.RFC3339Nano)
+	actor := actorName(caller)
+	res, err := e.store.DB().ExecContext(ctx, `
+		INSERT INTO task_activity(task_id, actor_login, kind, body, created_at)
+		VALUES (?, ?, 'comment', ?, ?)`, taskID, actor, body, nowStr)
+	if err != nil {
+		return ActivityEntry{}, err
+	}
+	id, _ := res.LastInsertId()
+	entry := ActivityEntry{
+		ID:         id,
+		TaskID:     taskID,
+		ActorLogin: actor,
+		Kind:       "comment",
+		Body:       body,
+		CreatedAt:  nowStr,
+	}
+	_, _ = e.store.AppendEvent(ctx, -1, "", "task_commented", entry)
+	return entry, nil
+}
+
+// UpdateTask updates title, spec, priority, labels, scope_paths, and DAG dependencies with cycle protection.
+func (e *Engine) UpdateTask(ctx context.Context, caller Caller, taskID string, req UpdateTaskReq) (Task, error) {
+	t, err := e.GetTask(ctx, taskID)
+	if err != nil {
+		return Task{}, err
+	}
+	if !caller.IsHuman && !caller.IsAdmin && t.ClaimedByRunID != caller.RunID {
+		return Task{}, errors.New("unauthorized: only humans or the owning run may edit task details")
+	}
+
+	title := t.Title
+	if req.Title != nil && strings.TrimSpace(*req.Title) != "" {
+		title = strings.TrimSpace(*req.Title)
+	}
+	spec := t.SpecMarkdown
+	if req.SpecMarkdown != nil {
+		spec = *req.SpecMarkdown
+	}
+	prio := t.Priority
+	if req.Priority != nil && *req.Priority >= 0 && *req.Priority <= 4 {
+		prio = *req.Priority
+	}
+	labels := t.Labels
+	if req.UpdateLabels || req.Labels != nil {
+		labels = normalizeLabels(req.Labels, t.Status, "")
+	}
+	scopes := t.ScopePaths
+	if req.UpdateScopes || req.ScopePaths != nil {
+		scopes = make([]string, 0, len(req.ScopePaths))
+		for _, raw := range req.ScopePaths {
+			raw = strings.TrimSpace(raw)
+			if raw == "" {
+				continue
+			}
+			sp := ParseScopeSpec(raw, t.Repo)
+			scopes = append(scopes, fmt.Sprintf("%s:%s", sp.Repo, sp.PathGlob))
+		}
+	}
+
+	labelsRaw, _ := json.Marshal(labels)
+	scopesRaw, _ := json.Marshal(scopes)
+	nowStr := e.nowFn().Format(time.RFC3339Nano)
+
+	conn, err := e.store.DB().Conn(ctx)
+	if err != nil {
+		return Task{}, err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return Task{}, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		}
+	}()
+
+	if _, err := conn.ExecContext(ctx, `
+		UPDATE tasks SET title = ?, spec_markdown = ?, priority = ?, labels_json = ?, scope_paths_json = ?, updated_at = ?
+		WHERE id = ?`,
+		title, spec, prio, string(labelsRaw), string(scopesRaw), nowStr, taskID,
+	); err != nil {
+		return Task{}, err
+	}
+
+	// Update active scope locks if task is currently claimed and scopes changed.
+	if (req.UpdateScopes || req.ScopePaths != nil) && t.ClaimedByRunID != "" && t.ClaimedByUID != nil {
+		if _, err := conn.ExecContext(ctx, `DELETE FROM task_scope_locks WHERE task_id = ?`, taskID); err != nil {
+			return Task{}, err
+		}
+		for _, raw := range scopes {
+			sp := ParseScopeSpec(raw, t.Repo)
+			if _, err := conn.ExecContext(ctx, `
+				INSERT INTO task_scope_locks(task_id, run_id, owner_uid, repo, path_glob, acquired_at)
+				VALUES (?, ?, ?, ?, ?, ?)`,
+				taskID, t.ClaimedByRunID, *t.ClaimedByUID, sp.Repo, sp.PathGlob, nowStr,
+			); err != nil {
+				return Task{}, err
+			}
+		}
+	}
+
+	if req.UpdateDeps || req.DependsOn != nil {
+		if _, err := conn.ExecContext(ctx, `DELETE FROM task_dependencies WHERE task_id = ?`, taskID); err != nil {
+			return Task{}, err
+		}
+		for _, depID := range req.DependsOn {
+			depID = strings.TrimSpace(depID)
+			if depID == "" {
+				continue
+			}
+			if depID == taskID {
+				return Task{}, errors.New("task cannot depend on itself")
+			}
+			var exists int
+			if err := conn.QueryRowContext(ctx, `SELECT COUNT(1) FROM tasks WHERE id = ?`, depID).Scan(&exists); err != nil {
+				return Task{}, err
+			}
+			if exists == 0 {
+				return Task{}, fmt.Errorf("dependency task %q not found", depID)
+			}
+			if cyc, err := wouldCreateCycle(ctx, conn, taskID, depID); err != nil {
+				return Task{}, err
+			} else if cyc {
+				return Task{}, fmt.Errorf("dependency %s -> %s would create a DAG cycle", taskID, depID)
+			}
+			if _, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO task_dependencies(task_id, depends_on_task_id) VALUES (?, ?)`, taskID, depID); err != nil {
+				return Task{}, err
+			}
+		}
+	}
+
+	_, _ = conn.ExecContext(ctx, `
+		INSERT INTO task_activity(task_id, actor_login, kind, body, created_at)
+		VALUES (?, ?, 'updated', 'Updated task specification/metadata', ?)`,
+		taskID, actorName(caller), nowStr)
+
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return Task{}, err
+	}
+	committed = true
+	_ = conn.Close()
+
+	updated, err := e.GetTask(ctx, taskID)
+	if err != nil {
+		return Task{}, err
+	}
+	_, _ = e.store.AppendEvent(ctx, -1, "", "task_updated", updated)
+	return updated, nil
+}
+
+// ListSubtasks returns direct child tasks of parentID.
+func (e *Engine) ListSubtasks(ctx context.Context, parentID string) ([]Task, error) {
+	rows, err := e.store.DB().QueryContext(ctx, `
+		SELECT id, COALESCE(parent_id, ''), repo, title, spec_markdown, status, priority,
+		       labels_json, scope_paths_json, claimed_by_uid, COALESCE(claimed_by_login, ''),
+		       COALESCE(claimed_by_run_id, ''), lease_mode, COALESCE(lease_expires_at, ''),
+		       COALESCE(branch, ''), COALESCE(pr_url, ''), created_by_login, created_at, updated_at
+		FROM tasks WHERE parent_id = ? ORDER BY priority ASC, created_at ASC`, parentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Task
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		_ = e.hydrateTask(ctx, &out[i])
+	}
+	return out, nil
+}
+
+// DeleteTask deletes an unclaimed/cancelled/done task (humans or admins only).
+func (e *Engine) DeleteTask(ctx context.Context, caller Caller, taskID string) error {
+	if !caller.IsHuman && !caller.IsAdmin {
+		return errors.New("only humans may delete tasks")
+	}
+	t, err := e.GetTask(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	if t.ClaimedByRunID != "" && t.Status != StatusDone && t.Status != StatusCancelled && !caller.IsAdmin {
+		return errors.New("release active task lease before deleting")
+	}
+	_, err = e.store.DB().ExecContext(ctx, `DELETE FROM tasks WHERE id = ?`, taskID)
+	if err == nil {
+		_, _ = e.store.AppendEvent(ctx, -1, "", "task_deleted", map[string]string{"task_id": taskID})
+	}
+	return err
 }
 
 func (e *Engine) hydrateTask(ctx context.Context, t *Task) error {

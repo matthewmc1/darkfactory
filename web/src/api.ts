@@ -5,6 +5,8 @@ import type {
   ScopeLock,
   ServiceStatus,
   SessionInspectResp,
+  ShareLinkRecord,
+  TaskActivityEntry,
   TaskItem,
 } from './types';
 
@@ -46,6 +48,8 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   me: () => request<MeResponse>('/api/v1/me'),
+
+  // Runs & Sessions
   listRuns: () => request<{ runs: Run[] }>('/api/v1/runs').then((r) => r.runs),
   inspectRun: (id: string) => request<SessionInspectResp>(`/api/v1/runs/${encodeURIComponent(id)}`),
   spawnRun: (payload: {
@@ -63,8 +67,12 @@ export const api = {
     }),
   interruptRun: (id: string) =>
     request<{ ok: boolean }>(`/api/v1/runs/${encodeURIComponent(id)}/interrupt`, { method: 'POST' }),
+  resumeRun: (id: string) =>
+    request<{ ok: boolean }>(`/api/v1/runs/${encodeURIComponent(id)}/resume`, { method: 'POST' }),
   stopRun: (id: string) =>
     request<{ ok: boolean }>(`/api/v1/runs/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
+  deleteRun: (id: string) =>
+    request<{ ok: boolean }>(`/api/v1/runs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   switchModel: (id: string, targetRunner?: string, reason?: string) =>
     request<{ to_runner: string; checkpoint_sha?: string; handoff_path: string }>(
       `/api/v1/runs/${encodeURIComponent(id)}/switch-model`,
@@ -73,12 +81,27 @@ export const api = {
         body: JSON.stringify({ target_runner: targetRunner, reason }),
       },
     ),
+  squashWIP: (id: string, finalMessage: string, baseBranch = 'main') =>
+    request<{ sha: string }>(`/api/v1/runs/${encodeURIComponent(id)}/squash`, {
+      method: 'POST',
+      body: JSON.stringify({ final_message: finalMessage, base_branch: baseBranch }),
+    }),
+  listShares: (id: string) =>
+    request<{ shares: ShareLinkRecord[] }>(`/api/v1/runs/${encodeURIComponent(id)}/shares`).then(
+      (r) => r.shares,
+    ),
   createShare: (id: string) =>
     request<{ share_url: string; expires_at: string; mode: string }>(
       `/api/v1/runs/${encodeURIComponent(id)}/share`,
       { method: 'POST' },
     ),
+  revokeShare: (runId: string, hash: string) =>
+    request<{ ok: boolean }>(
+      `/api/v1/runs/${encodeURIComponent(runId)}/shares/${encodeURIComponent(hash)}`,
+      { method: 'DELETE' },
+    ),
 
+  // Approvals
   listApprovals: (pendingOnly = false) =>
     request<{ approvals: Approval[] }>(`/api/v1/approvals?pending=${pendingOnly}`).then(
       (r) => r.approvals,
@@ -89,9 +112,13 @@ export const api = {
       body: JSON.stringify({ decision, note }),
     }),
 
+  // Shared AI-Native Tasks
   listTasks: () => request<{ tasks: TaskItem[] }>('/api/v1/tasks').then((r) => r.tasks),
+  listReadyTasks: () => request<{ tasks: TaskItem[] }>('/api/v1/tasks/ready').then((r) => r.tasks),
+  getTask: (id: string) => request<TaskItem>(`/api/v1/tasks/${encodeURIComponent(id)}`),
   listScopeLocks: () => request<{ locks: ScopeLock[] }>('/api/v1/scope-locks').then((r) => r.locks),
   createTask: (payload: {
+    parent_id?: string;
     repo: string;
     title: string;
     spec_markdown: string;
@@ -100,6 +127,26 @@ export const api = {
     scope_paths: string[];
     depends_on: string[];
   }) => request<TaskItem>('/api/v1/tasks', { method: 'POST', body: JSON.stringify(payload) }),
+  updateTask: (
+    id: string,
+    payload: {
+      title?: string;
+      spec_markdown?: string;
+      priority?: number;
+      labels?: string[];
+      scope_paths?: string[];
+      depends_on?: string[];
+      update_labels?: boolean;
+      update_scopes?: boolean;
+      update_deps?: boolean;
+    },
+  ) =>
+    request<TaskItem>(`/api/v1/tasks/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteTask: (id: string) =>
+    request<{ ok: boolean }>(`/api/v1/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   transitionTask: (id: string, status: TaskItem['status'], summary?: string) =>
     request<TaskItem>(`/api/v1/tasks/${encodeURIComponent(id)}/transition`, {
       method: 'POST',
@@ -110,15 +157,43 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ reason }),
     }),
+  taskActivity: (id: string) =>
+    request<{ activity: TaskActivityEntry[] }>(`/api/v1/tasks/${encodeURIComponent(id)}/activity`).then(
+      (r) => r.activity,
+    ),
+  addTaskComment: (id: string, body: string) =>
+    request<TaskActivityEntry>(`/api/v1/tasks/${encodeURIComponent(id)}/comments`, {
+      method: 'POST',
+      body: JSON.stringify({ body }),
+    }),
+  listSubtasks: (id: string) =>
+    request<{ subtasks: TaskItem[] }>(`/api/v1/tasks/${encodeURIComponent(id)}/subtasks`).then(
+      (r) => r.subtasks,
+    ),
 
-  listServices: () => request<{ services: ServiceStatus[] }>('/api/v1/services').then((r) => r.services),
+  // Services & Probes
+  listServices: (probe = true) =>
+    request<{ services: ServiceStatus[] }>(`/api/v1/services?probe=${probe}`).then((r) => r.services),
+  createServiceProbe: (payload: {
+    name: string;
+    kind: 'staging' | 'preview' | 'external';
+    compose_project?: string;
+    health_url: string;
+    preview_url?: string;
+    repo?: string;
+  }) => request<ServiceStatus>('/api/v1/services/probes', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteServiceProbe: (id: string) =>
+    request<{ ok: boolean }>(`/api/v1/services/probes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   serviceLogs: (project: string) =>
     request<{ project: string; logs: string }>(`/api/v1/services/${encodeURIComponent(project)}/logs`),
+  serviceUp: (project: string) =>
+    request<{ ok: boolean }>(`/api/v1/services/${encodeURIComponent(project)}/up`, { method: 'POST' }),
+  serviceDown: (project: string) =>
+    request<{ ok: boolean }>(`/api/v1/services/${encodeURIComponent(project)}/down`, { method: 'POST' }),
   restartService: (project: string) =>
-    request<{ ok: boolean }>(`/api/v1/services/${encodeURIComponent(project)}/restart`, {
-      method: 'POST',
-    }),
+    request<{ ok: boolean }>(`/api/v1/services/${encodeURIComponent(project)}/restart`, { method: 'POST' }),
 
+  // Push
   getVAPIDKey: () => request<{ public_key: string }>('/api/v1/push/vapid-key'),
   subscribePush: (sub: PushSubscriptionJSON, deviceLabel: string) =>
     request<{ ok: boolean }>('/api/v1/push/subscribe', {

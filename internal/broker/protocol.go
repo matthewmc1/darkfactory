@@ -6,6 +6,7 @@ import (
 
 	"github.com/matthewmc1/darkfactory/internal/harness"
 	"github.com/matthewmc1/darkfactory/internal/harness/failover"
+	"github.com/matthewmc1/darkfactory/internal/sandbox"
 	"github.com/matthewmc1/darkfactory/internal/store"
 )
 
@@ -41,13 +42,16 @@ type SquashReq struct {
 	FinalMessage string `json:"final_message"`
 }
 
-// SessionInspectResp returns semantic turns, snapshot, diff stat, and changed files for a run.
+// SessionInspectResp returns semantic turns, commits, unified diff, handoff bundle, snapshot, and changed files.
 type SessionInspectResp struct {
-	Run          store.Run              `json:"run"`
-	Turns        []harness.SemanticTurn `json:"turns"`
-	DiffStat     string                 `json:"diff_stat"`
-	ChangedFiles []string               `json:"changed_files"`
-	Snapshot     string                 `json:"snapshot"`
+	Run             store.Run              `json:"run"`
+	Turns           []harness.SemanticTurn `json:"turns"`
+	DiffStat        string                 `json:"diff_stat"`
+	UnifiedDiff     string                 `json:"unified_diff"`
+	Commits         []sandbox.CommitInfo   `json:"commits"`
+	HandoffMarkdown string                 `json:"handoff_markdown,omitempty"`
+	ChangedFiles    []string               `json:"changed_files"`
+	Snapshot        string                 `json:"snapshot"`
 }
 
 // Broker defines the control boundary implemented by dfd-user (and usable in-process in `df dev`).
@@ -55,6 +59,7 @@ type Broker interface {
 	SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run, error)
 	SendInput(ctx context.Context, runID, text string) error
 	InterruptRun(ctx context.Context, runID string) error
+	ResumeRun(ctx context.Context, runID string) error
 	StopRun(ctx context.Context, runID string) error
 	SwitchModel(ctx context.Context, req SwitchModelReq) (failover.SwitchResult, error)
 	SquashWIP(ctx context.Context, req SquashReq) (string, error)

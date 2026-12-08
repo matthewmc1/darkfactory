@@ -62,10 +62,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/runs/{id}", s.withAuth(s.handleInspectRun))
 	mux.HandleFunc("POST /api/v1/runs/{id}/input", s.withWriteAuth(s.handleRunInput))
 	mux.HandleFunc("POST /api/v1/runs/{id}/interrupt", s.withWriteAuth(s.handleRunInterrupt))
+	mux.HandleFunc("POST /api/v1/runs/{id}/resume", s.withWriteAuth(s.handleRunResume))
 	mux.HandleFunc("POST /api/v1/runs/{id}/stop", s.withWriteAuth(s.handleRunStop))
+	mux.HandleFunc("DELETE /api/v1/runs/{id}", s.withWriteAuth(s.handleDeleteRun))
 	mux.HandleFunc("POST /api/v1/runs/{id}/switch-model", s.withWriteAuth(s.handleSwitchModel))
 	mux.HandleFunc("POST /api/v1/runs/{id}/squash", s.withWriteAuth(s.handleSquash))
+	mux.HandleFunc("GET /api/v1/runs/{id}/shares", s.withWriteAuth(s.handleListShares))
 	mux.HandleFunc("POST /api/v1/runs/{id}/share", s.withWriteAuth(s.handleCreateShare))
+	mux.HandleFunc("DELETE /api/v1/runs/{id}/shares/{hash}", s.withWriteAuth(s.handleRevokeShare))
 	mux.HandleFunc("GET /api/v1/runs/{id}/pty/ws", s.withWriteAuth(s.handlePTYWS))
 
 	// Approvals (human-in-the-loop inbox).
@@ -78,15 +82,23 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/tasks/ready", s.withAuth(s.handleListReadyTasks))
 	mux.HandleFunc("POST /api/v1/tasks", s.withWriteAuth(s.handleCreateTask))
 	mux.HandleFunc("GET /api/v1/tasks/{id}", s.withAuth(s.handleGetTask))
+	mux.HandleFunc("PATCH /api/v1/tasks/{id}", s.withWriteAuth(s.handleUpdateTask))
+	mux.HandleFunc("DELETE /api/v1/tasks/{id}", s.withWriteAuth(s.handleDeleteTask))
 	mux.HandleFunc("POST /api/v1/tasks/{id}/claim", s.withWriteAuth(s.handleClaimTask))
 	mux.HandleFunc("POST /api/v1/tasks/{id}/transition", s.withWriteAuth(s.handleTransitionTask))
 	mux.HandleFunc("POST /api/v1/tasks/{id}/release", s.withWriteAuth(s.handleReleaseTask))
 	mux.HandleFunc("GET /api/v1/tasks/{id}/activity", s.withAuth(s.handleTaskActivity))
+	mux.HandleFunc("POST /api/v1/tasks/{id}/comments", s.withWriteAuth(s.handleTaskComment))
+	mux.HandleFunc("GET /api/v1/tasks/{id}/subtasks", s.withAuth(s.handleTaskSubtasks))
 	mux.HandleFunc("GET /api/v1/scope-locks", s.withAuth(s.handleListScopeLocks))
 
-	// Connected Compose Services & Previews.
+	// Connected Compose Services, Previews & Custom Probes.
 	mux.HandleFunc("GET /api/v1/services", s.withAuth(s.handleListServices))
+	mux.HandleFunc("POST /api/v1/services/probes", s.withWriteAuth(s.handleCreateServiceProbe))
+	mux.HandleFunc("DELETE /api/v1/services/probes/{id}", s.withWriteAuth(s.handleDeleteServiceProbe))
 	mux.HandleFunc("GET /api/v1/services/{project}/logs", s.withAuth(s.handleServiceLogs))
+	mux.HandleFunc("POST /api/v1/services/{project}/up", s.withWriteAuth(s.handleServiceUp))
+	mux.HandleFunc("POST /api/v1/services/{project}/down", s.withWriteAuth(s.handleServiceDown))
 	mux.HandleFunc("POST /api/v1/services/{project}/restart", s.withWriteAuth(s.handleServiceRestart))
 
 	// Redacted Native PWA Web Push (VAPID).
@@ -295,6 +307,70 @@ func (s *Server) handleRunStop(w http.ResponseWriter, r *http.Request, p auth.Pr
 		return
 	}
 	if err := brk.StopRun(r.Context(), id); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleRunResume(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	id := r.PathValue("id")
+	run, err := s.Store.GetRun(r.Context(), id)
+	if err != nil || run.OwnerUID != p.UID {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "run not found or forbidden"})
+		return
+	}
+	brk, err := s.ResolveBroker(p)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := brk.ResumeRun(r.Context(), id); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleDeleteRun(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	id := r.PathValue("id")
+	run, err := s.Store.GetRun(r.Context(), id)
+	if err != nil || run.OwnerUID != p.UID {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "run not found or forbidden"})
+		return
+	}
+	if brk, err := s.ResolveBroker(p); err == nil {
+		_ = brk.StopRun(r.Context(), id)
+	}
+	if err := s.Store.DeleteRun(r.Context(), id, p.UID); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	_ = s.Store.WriteAudit(store.AuditEntry{
+		ActorUID: p.UID,
+		Actor:    p.TailscaleLogin,
+		Action:   "run.archived",
+		TargetID: id,
+	})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleListShares(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	id := r.PathValue("id")
+	list, err := s.Store.ListShareLinksByRun(r.Context(), id, p.UID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if list == nil {
+		list = []store.ShareLink{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"shares": list})
+}
+
+func (s *Server) handleRevokeShare(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	hash := r.PathValue("hash")
+	if err := s.Store.RevokeShareLink(r.Context(), hash, p.UID); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -639,6 +715,69 @@ func (s *Server) handleTaskActivity(w http.ResponseWriter, r *http.Request, _ au
 	writeJSON(w, http.StatusOK, map[string]any{"activity": items})
 }
 
+func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	var req tasks.UpdateTaskReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	t, err := s.Tasks.UpdateTask(r.Context(), tasks.Caller{
+		UID:     p.UID,
+		Login:   p.TailscaleLogin,
+		IsHuman: true,
+		IsAdmin: p.Role == "admin",
+	}, r.PathValue("id"), req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, t)
+}
+
+func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	if err := s.Tasks.DeleteTask(r.Context(), tasks.Caller{
+		UID:     p.UID,
+		Login:   p.TailscaleLogin,
+		IsHuman: true,
+		IsAdmin: p.Role == "admin",
+	}, r.PathValue("id")); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleTaskComment(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	var body struct{ Body string `json:"body"` }
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	entry, err := s.Tasks.AddComment(r.Context(), tasks.Caller{
+		UID:     p.UID,
+		Login:   p.TailscaleLogin,
+		IsHuman: true,
+		IsAdmin: p.Role == "admin",
+	}, r.PathValue("id"), body.Body)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, entry)
+}
+
+func (s *Server) handleTaskSubtasks(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	items, err := s.Tasks.ListSubtasks(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if items == nil {
+		items = []tasks.Task{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"subtasks": items})
+}
+
 func (s *Server) handleListScopeLocks(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
 	locks, err := s.Tasks.ListActiveScopeLocks(r.Context(), r.URL.Query().Get("repo"))
 	if err != nil {
@@ -652,7 +791,8 @@ func (s *Server) handleListScopeLocks(w http.ResponseWriter, r *http.Request, _ 
 }
 
 func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request, p auth.Principal) {
-	list, err := s.Services.ListServices(r.Context(), p.UID, p.Role == "admin")
+	record := r.URL.Query().Get("probe") != "false"
+	list, err := s.Services.ListServices(r.Context(), p.UID, p.Role == "admin", record)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -661,6 +801,74 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request, p au
 		list = []services.ServiceStatus{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"services": list})
+}
+
+func (s *Server) handleCreateServiceProbe(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	var probe store.ServiceProbeConfig
+	if err := json.NewDecoder(r.Body).Decode(&probe); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	if strings.TrimSpace(probe.Name) == "" || strings.TrimSpace(probe.HealthURL) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name and health_url are required"})
+		return
+	}
+	probe.OwnerUID = p.UID
+	if err := s.Store.CreateServiceProbe(r.Context(), &probe); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, probe)
+}
+
+func (s *Server) handleDeleteServiceProbe(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	if err := s.Store.DeleteServiceProbe(r.Context(), r.PathValue("id")); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleServiceUp(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	project := r.PathValue("project")
+	dockerHost := fmt.Sprintf("unix:///run/user/%d/docker.sock", p.UID)
+	composeFile := ""
+	for _, stg := range s.Config.StagingServices {
+		if stg.ComposeProject == project {
+			if p.Role != "admin" {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin role required to start staging service"})
+				return
+			}
+			dockerHost = stg.DockerHost
+			composeFile = stg.ComposeFile
+			break
+		}
+	}
+	if err := services.UpComposeProject(r.Context(), project, composeFile, dockerHost); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleServiceDown(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	project := r.PathValue("project")
+	dockerHost := fmt.Sprintf("unix:///run/user/%d/docker.sock", p.UID)
+	for _, stg := range s.Config.StagingServices {
+		if stg.ComposeProject == project {
+			if p.Role != "admin" {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin role required to stop staging service"})
+				return
+			}
+			dockerHost = stg.DockerHost
+			break
+		}
+	}
+	if err := services.DownComposeProject(r.Context(), project, dockerHost); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleServiceLogs(w http.ResponseWriter, r *http.Request, p auth.Principal) {

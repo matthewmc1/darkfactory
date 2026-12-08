@@ -1,20 +1,23 @@
-import { GitBranch, Lock, Play, Plus, Unlock } from 'lucide-react';
-import { useState } from 'react';
+import { GitBranch, KanbanSquare, List, Lock, Play, Plus, Search, Unlock } from 'lucide-react';
+import { useMemo, useState } from 'react';
 import { api } from '../api';
+import { TaskDetailDrawer } from '../components/TaskDetailDrawer';
 import type { ScopeLock, TaskItem } from '../types';
 
 interface TasksBoardViewProps {
   tasks: TaskItem[];
   locks: ScopeLock[];
   readOnly: boolean;
+  selectedTaskId: string | null;
+  onSelectTask: (taskId: string | null) => void;
   onRefresh: () => void;
-  onNewTask: () => void;
+  onNewTask: (parentId?: string, defaultRepo?: string) => void;
   onSelectRun: (runId: string) => void;
 }
 
 const COLUMNS: Array<{ key: TaskItem['status'][]; title: string }> = [
   { key: ['planned'], title: 'Planned' },
-  { key: ['picked_up', 'in_progress'], title: 'Picked Up / In Progress' },
+  { key: ['picked_up', 'in_progress'], title: 'In Progress' },
   { key: ['blocked', 'in_review'], title: 'Blocked / Review' },
   { key: ['done'], title: 'Done' },
 ];
@@ -23,20 +26,41 @@ export function TasksBoardView({
   tasks,
   locks,
   readOnly,
+  selectedTaskId,
+  onSelectTask,
   onRefresh,
   onNewTask,
   onSelectRun,
 }: TasksBoardViewProps) {
+  const [layout, setLayout] = useState<'list' | 'board'>('list');
   const [runner, setRunner] = useState<'claude-max' | 'gemini-ultra'>('claude-max');
-  const [filterLabel, setFilterLabel] = useState('');
+  const [search, setSearch] = useState('');
+  const [repoFilter, setRepoFilter] = useState('');
+  const [labelFilter, setLabelFilter] = useState('');
+  const [readyOnly, setReadyOnly] = useState(false);
   const [error, setError] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  const visibleTasks = filterLabel
-    ? tasks.filter((t) => t.labels.includes(filterLabel))
-    : tasks;
+  const repos = useMemo(() => Array.from(new Set(tasks.map((t) => t.repo))).sort(), [tasks]);
+  const allLabels = useMemo(() => Array.from(new Set(tasks.flatMap((t) => t.labels))).sort(), [tasks]);
+  const doneIds = useMemo(() => new Set(tasks.filter((t) => t.status === 'done').map((t) => t.id)), [tasks]);
 
-  const allLabels = Array.from(new Set(tasks.flatMap((t) => t.labels))).sort();
+  const visibleTasks = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return tasks.filter((t) => {
+      if (repoFilter && t.repo !== repoFilter) return false;
+      if (labelFilter && !t.labels.includes(labelFilter)) return false;
+      if (readyOnly) {
+        if (t.status !== 'planned' || t.claimed_by_run_id) return false;
+        if (t.depends_on.some((dep) => !doneIds.has(dep))) return false;
+      }
+      if (q) {
+        const hay = `${t.id} ${t.title} ${t.repo} ${t.scope_paths.join(' ')} ${t.labels.join(' ')} ${t.claimed_by_login ?? ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [tasks, repoFilter, labelFilter, readyOnly, search, doneIds]);
 
   const spawnForTask = async (task: TaskItem) => {
     setBusyId(task.id);
@@ -63,7 +87,7 @@ export function TasksBoardView({
     setBusyId(taskId);
     setError('');
     try {
-      await api.transitionTask(taskId, 'done', 'Completed via Tasks Board');
+      await api.transitionTask(taskId, 'done', 'Completed via Tasks workspace');
       onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Transition failed');
@@ -76,7 +100,7 @@ export function TasksBoardView({
     setBusyId(taskId);
     setError('');
     try {
-      await api.releaseTask(taskId, 'Released from Tasks Board');
+      await api.releaseTask(taskId, 'Released from Tasks workspace');
       onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Release failed');
@@ -87,29 +111,52 @@ export function TasksBoardView({
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      {/* Header */}
+      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-[#e5e3dc] pb-4">
         <div>
-          <h1 className="text-lg font-semibold tracking-tight">Shared AI-Native Task Board</h1>
-          <p className="text-xs text-slate-400">
-            Host-wide atomic claims, file/module scope locks ({locks.length} active), and DAG dependencies.
+          <h1 className="text-xl font-semibold tracking-[-0.03em] text-[#111110]">Tasks</h1>
+          <p className="mt-0.5 text-xs text-[#57554e]">
+            Shared host-wide backlog with atomic agent claims, file/module scope locks ({locks.length} active), and dependency DAGs.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-lg border border-[#d4d1c7] bg-white p-0.5">
+            <button
+              type="button"
+              onClick={() => setLayout('list')}
+              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium ${
+                layout === 'list' ? 'bg-[#111110] text-[#faf9f6]' : 'text-[#57554e] hover:text-[#111110]'
+              }`}
+            >
+              <List className="h-3.5 w-3.5" /> List
+            </button>
+            <button
+              type="button"
+              onClick={() => setLayout('board')}
+              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium ${
+                layout === 'board' ? 'bg-[#111110] text-[#faf9f6]' : 'text-[#57554e] hover:text-[#111110]'
+              }`}
+            >
+              <KanbanSquare className="h-3.5 w-3.5" /> Board
+            </button>
+          </div>
+
           <select
             aria-label="Default spawn runner"
             value={runner}
             onChange={(e) => setRunner(e.target.value as 'claude-max' | 'gemini-ultra')}
-            className="rounded-lg border border-[#2c3547] bg-[#12161f] px-2.5 py-1.5 text-xs text-slate-200"
+            className="rounded-lg border border-[#d4d1c7] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111110]"
           >
-            <option value="claude-max">Spawn with Claude Max</option>
-            <option value="gemini-ultra">Spawn with Gemini Ultra</option>
+            <option value="claude-max">Claude Max</option>
+            <option value="gemini-ultra">Gemini Ultra</option>
           </select>
+
           {!readOnly && (
             <button
               type="button"
-              onClick={onNewTask}
-              className="flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-400"
+              onClick={() => onNewTask()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#111110] px-3 py-1.5 text-xs font-medium text-[#faf9f6] hover:bg-[#2a2a28]"
             >
               <Plus className="h-3.5 w-3.5" />
               New Task
@@ -118,16 +165,55 @@ export function TasksBoardView({
         </div>
       </div>
 
-      {/* Label filter pills */}
+      {/* Filter Toolbar */}
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative min-w-[200px] flex-1">
+          <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[#8a877f]" />
+          <input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Filter by ID, title, repo, or locked path..."
+            className="w-full rounded-lg border border-[#d4d1c7] bg-white py-1.5 pr-3 pl-8 text-xs text-[#111110] placeholder:text-[#8a877f] focus:border-[#111110] focus:outline-none"
+          />
+        </div>
+
+        <select
+          aria-label="Filter by repository"
+          value={repoFilter}
+          onChange={(e) => setRepoFilter(e.target.value)}
+          className="rounded-lg border border-[#d4d1c7] bg-white px-2.5 py-1.5 text-xs text-[#57554e]"
+        >
+          <option value="">All repos</option>
+          {repos.map((r) => (
+            <option key={r} value={r}>
+              {r}
+            </option>
+          ))}
+        </select>
+
+        <button
+          type="button"
+          onClick={() => setReadyOnly((v) => !v)}
+          className={`min-h-[38px] rounded-lg border px-2.5 py-1.5 text-xs font-medium transition sm:min-h-0 ${
+            readyOnly
+              ? 'border-[#111110] bg-[#111110] text-[#faf9f6]'
+              : 'border-[#d4d1c7] bg-white text-[#57554e] hover:border-[#111110]'
+          }`}
+        >
+          Ready only
+        </button>
+      </div>
+
+      {/* Subtle label chips */}
       {allLabels.length > 0 && (
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
           <button
             type="button"
-            onClick={() => setFilterLabel('')}
-            className={`shrink-0 rounded-full px-2.5 py-1 text-[11px] font-medium ${
-              filterLabel === ''
-                ? 'bg-indigo-500/25 text-indigo-200 ring-1 ring-indigo-400/50'
-                : 'bg-[#12161f] text-slate-400'
+            onClick={() => setLabelFilter('')}
+            className={`shrink-0 rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+              labelFilter === ''
+                ? 'border-[#111110] bg-[#111110] text-[#faf9f6]'
+                : 'border-[#e5e3dc] bg-white text-[#57554e] hover:border-[#d4d1c7]'
             }`}
           >
             All ({tasks.length})
@@ -136,11 +222,11 @@ export function TasksBoardView({
             <button
               key={lbl}
               type="button"
-              onClick={() => setFilterLabel(lbl === filterLabel ? '' : lbl)}
-              className={`shrink-0 rounded-full px-2.5 py-1 text-[11px] font-medium ${
-                filterLabel === lbl
-                  ? 'bg-indigo-500/25 text-indigo-200 ring-1 ring-indigo-400/50'
-                  : 'bg-[#12161f] text-slate-400 hover:text-slate-200'
+              onClick={() => setLabelFilter(lbl === labelFilter ? '' : lbl)}
+              className={`shrink-0 rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                labelFilter === lbl
+                  ? 'border-[#111110] bg-[#111110] text-[#faf9f6]'
+                  : 'border-[#e5e3dc] bg-white text-[#57554e] hover:border-[#d4d1c7]'
               }`}
             >
               {lbl}
@@ -150,152 +236,310 @@ export function TasksBoardView({
       )}
 
       {error && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200">
+        <div
+          role="alert"
+          className="rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3.5 py-2.5 text-xs font-medium text-[#b91c1c]"
+        >
           {error}
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-4">
-        {COLUMNS.map((col) => {
-          const colTasks = visibleTasks.filter((t) => col.key.includes(t.status));
-          return (
-            <div
-              key={col.title}
-              className="flex flex-col rounded-2xl border border-[#242b3a] bg-[#12161f]/70 p-3"
-            >
-              <div className="mb-3 flex items-center justify-between px-1">
-                <span className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                  {col.title}
-                </span>
-                <span className="rounded-full bg-[#1a202d] px-2 py-0.5 text-[11px] text-slate-400">
-                  {colTasks.length}
-                </span>
-              </div>
+      {/* Compact Linear-Style List View */}
+      {layout === 'list' ? (
+        <div className="overflow-hidden rounded-xl border border-[#e5e3dc] bg-white">
+          <div className="hidden grid-cols-[90px_1fr_220px_150px_140px] gap-3 border-b border-[#e5e3dc] bg-[#f3f2ec] px-4 py-2 text-[11px] font-semibold uppercase tracking-wider text-[#8a877f] lg:grid">
+            <span>ID</span>
+            <span>Task & Labels</span>
+            <span>Scope Locks</span>
+            <span>Status / Owner</span>
+            <span className="text-right">Action</span>
+          </div>
 
-              <div className="space-y-2.5">
-                {colTasks.map((t) => (
-                  <div
-                    key={t.id}
-                    className="rounded-xl border border-[#262f40] bg-[#161b26] p-3 transition hover:border-indigo-500/40"
+          <div className="divide-y divide-[#e5e3dc]">
+            {visibleTasks.map((t) => (
+              <div
+                key={t.id}
+                className="grid grid-cols-1 items-center gap-2.5 px-4 py-3 transition hover:bg-[#faf9f6] lg:grid-cols-[90px_1fr_220px_150px_140px]"
+              >
+                <div className="flex items-center justify-between lg:block">
+                  <button
+                    type="button"
+                    onClick={() => onSelectTask(t.id)}
+                    className="font-mono-code text-xs font-semibold text-[#111110] hover:underline"
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono-code text-[11px] font-semibold text-indigo-300">
-                        {t.id}
+                    {t.id}
+                  </button>
+                  <span className="font-mono-code text-[11px] text-[#8a877f] lg:hidden">{t.repo}</span>
+                </div>
+
+                <div className="min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => onSelectTask(t.id)}
+                    className="block truncate text-left text-sm font-medium text-[#111110] hover:underline"
+                  >
+                    {t.title}
+                  </button>
+                  <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                    <span className="font-mono-code hidden text-[11px] text-[#8a877f] lg:inline">
+                      {t.repo}
+                    </span>
+                    <span className="font-mono-code text-[10px] font-medium text-[#8a877f]">P{t.priority}</span>
+                    {t.depends_on.length > 0 && (
+                      <span className="font-mono-code text-[10px] text-[#9a4d09]">
+                        after {t.depends_on.join(', ')}
                       </span>
-                      <span className="font-mono-code text-[10px] text-slate-400">{t.repo}</span>
+                    )}
+                    {t.labels.slice(0, 4).map((lbl) => (
+                      <span
+                        key={lbl}
+                        className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${labelPillClass(lbl)}`}
+                      >
+                        {lbl}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex min-w-0 flex-wrap gap-1">
+                  {t.scope_paths.length > 0 ? (
+                    t.scope_paths.map((sp) => (
+                      <span
+                        key={sp}
+                        title={sp}
+                        className="font-mono-code inline-flex max-w-full items-center gap-1 overflow-hidden rounded border border-[#e5e3dc] bg-[#faf9f6] px-1.5 py-0.5 text-[10px] text-[#57554e]"
+                      >
+                        <Lock className="h-2.5 w-2.5 shrink-0 text-[#b45309]" />
+                        <span className="truncate">{formatScopeShort(sp, t.repo)}</span>
+                      </span>
+                    ))
+                  ) : (
+                    <span className="text-[11px] text-[#8a877f]">—</span>
+                  )}
+                </div>
+
+                <div className="min-w-0 text-xs">
+                  <div className="inline-flex items-center gap-1.5 font-medium text-[#111110]">
+                    <span className={`h-1.5 w-1.5 rounded-full ${statusDotClass(t.status)}`} />
+                    <span>{t.status.replace('_', ' ')}</span>
+                  </div>
+                  {t.claimed_by_login && (
+                    <div
+                      title={t.claimed_by_login}
+                      className="truncate text-[11px] text-[#8a877f]"
+                    >
+                      {formatOwnerHandle(t.claimed_by_login)}
                     </div>
+                  )}
+                </div>
 
-                    <h3 className="mt-1 text-sm font-medium text-white">{t.title}</h3>
+                <div className="flex items-center justify-start gap-1.5 lg:justify-end">
+                  {!readOnly && t.status === 'planned' && (
+                    <button
+                      type="button"
+                      disabled={busyId === t.id}
+                      onClick={() => spawnForTask(t)}
+                      className="inline-flex min-h-[38px] items-center gap-1 whitespace-nowrap rounded-md bg-[#111110] px-2.5 py-1.5 text-[11px] font-medium text-[#faf9f6] hover:bg-[#2a2a28] disabled:opacity-50 sm:min-h-0"
+                    >
+                      <Play className="h-3 w-3" /> Spawn Agent
+                    </button>
+                  )}
+                  {t.claimed_by_run_id && (
+                    <button
+                      type="button"
+                      onClick={() => onSelectRun(t.claimed_by_run_id!)}
+                      className="inline-flex min-h-[38px] items-center gap-1 whitespace-nowrap rounded-md border border-[#d4d1c7] bg-white px-2.5 py-1 text-[11px] font-medium text-[#111110] hover:bg-[#f3f2ec] sm:min-h-0 sm:px-2"
+                    >
+                      <GitBranch className="h-3 w-3" /> Run
+                    </button>
+                  )}
+                  {!readOnly && t.status !== 'planned' && t.status !== 'done' && (
+                    <button
+                      type="button"
+                      disabled={busyId === t.id}
+                      onClick={() => markDone(t.id)}
+                      className="min-h-[38px] whitespace-nowrap rounded-md border border-[#bbf7d0] bg-[#ecfdf5] px-2.5 py-1 text-[11px] font-medium text-[#0e6b44] hover:bg-[#d1fae5] sm:min-h-0 sm:px-2"
+                    >
+                      Done
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
 
-                    {/* Labels */}
-                    <div className="mt-2 flex flex-wrap gap-1">
-                      {t.labels.map((lbl) => (
-                        <span
-                          key={lbl}
-                          className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${labelStyle(lbl)}`}
+            {visibleTasks.length === 0 && (
+              <div className="bg-paper-dots px-6 py-12 text-center text-xs text-[#8a877f]">
+                No tasks match the current filters.
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        /* 4-Column Board View */
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-4">
+          {COLUMNS.map((col) => {
+            const colTasks = visibleTasks.filter((t) => col.key.includes(t.status));
+            return (
+              <div
+                key={col.title}
+                className="flex flex-col rounded-xl border border-[#e5e3dc] bg-[#f3f2ec]/60 p-2.5"
+              >
+                <div className="mb-2.5 flex items-center justify-between px-1">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-[#57554e]">
+                    {col.title}
+                  </span>
+                  <span className="tabular-nums rounded border border-[#e5e3dc] bg-white px-1.5 py-0.5 text-[10px] font-medium text-[#8a877f]">
+                    {colTasks.length}
+                  </span>
+                </div>
+
+                <div className="space-y-2">
+                  {colTasks.map((t) => (
+                    <div
+                      key={t.id}
+                      className="rounded-lg border border-[#e5e3dc] bg-white p-3 transition hover:border-[#111110]"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onSelectTask(t.id)}
+                          className="font-mono-code text-[11px] font-semibold text-[#111110] hover:underline"
                         >
-                          {lbl}
-                        </span>
-                      ))}
-                    </div>
+                          {t.id}
+                        </button>
+                        <span className="font-mono-code truncate text-[10px] text-[#8a877f]">{t.repo}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onSelectTask(t.id)}
+                        className="mt-1 block text-left text-sm font-medium text-[#111110] hover:underline"
+                      >
+                        {t.title}
+                      </button>
 
-                    {/* Scope locks / declared globs */}
-                    {t.scope_paths.length > 0 && (
                       <div className="mt-2 flex flex-wrap gap-1">
-                        {t.scope_paths.map((sp) => (
+                        {t.labels.map((lbl) => (
                           <span
-                            key={sp}
-                            className="font-mono-code inline-flex max-w-full items-start gap-1 break-all rounded bg-[#0b0d11] px-1.5 py-0.5 text-[10px] text-slate-300"
+                            key={lbl}
+                            className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${labelPillClass(lbl)}`}
                           >
-                            <Lock className="mt-0.5 h-2.5 w-2.5 shrink-0 text-amber-400" />
-                            <span>{sp}</span>
+                            {lbl}
                           </span>
                         ))}
                       </div>
-                    )}
 
-                    {/* Dependencies */}
-                    {t.depends_on.length > 0 && (
-                      <p className="mt-1.5 text-[11px] text-slate-400">
-                        Depends on: <span className="font-mono-code text-slate-200">{t.depends_on.join(', ')}</span>
-                      </p>
-                    )}
+                      {t.scope_paths.length > 0 && (
+                        <div className="mt-2 flex min-w-0 flex-wrap gap-1">
+                          {t.scope_paths.map((sp) => (
+                            <span
+                              key={sp}
+                              title={sp}
+                              className="font-mono-code inline-flex max-w-full items-center gap-1 overflow-hidden rounded border border-[#e5e3dc] bg-[#faf9f6] px-1.5 py-0.5 text-[10px] text-[#57554e]"
+                            >
+                              <Lock className="h-2.5 w-2.5 shrink-0 text-[#b45309]" />
+                              <span className="truncate">{formatScopeShort(sp, t.repo)}</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
 
-                    {/* Lease / Claim Info */}
-                    {t.claimed_by_login && (
-                      <div className="mt-2 flex items-center justify-between text-[11px] text-slate-400">
-                        <span className="truncate">Held by {t.claimed_by_login}</span>
-                        {t.claimed_by_run_id && (
-                          <button
-                            type="button"
-                            onClick={() => onSelectRun(t.claimed_by_run_id!)}
-                            className="inline-flex items-center gap-1 text-indigo-300 hover:underline"
-                          >
-                            <GitBranch className="h-3 w-3" />
-                            Run
-                          </button>
-                        )}
-                      </div>
-                    )}
-
-                    {!readOnly && (
-                      <div className="mt-2.5 flex flex-wrap gap-1.5 border-t border-[#242b3a] pt-2">
-                        {t.status === 'planned' && (
-                          <button
-                            type="button"
-                            disabled={busyId === t.id}
-                            onClick={() => spawnForTask(t)}
-                            className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-indigo-500/20 px-2.5 py-1.5 text-[11px] font-semibold text-indigo-200 hover:bg-indigo-500/30"
-                          >
-                            <Play className="h-3 w-3" />
-                            Spawn Agent
-                          </button>
-                        )}
-                        {t.status !== 'planned' && t.status !== 'done' && (
-                          <>
+                      {!readOnly && (
+                        <div className="mt-2.5 flex flex-wrap gap-1.5 border-t border-[#e5e3dc] pt-2">
+                          {t.status === 'planned' && (
                             <button
                               type="button"
                               disabled={busyId === t.id}
-                              onClick={() => markDone(t.id)}
-                              className="flex-1 rounded-lg bg-emerald-500/20 px-2 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30"
+                              onClick={() => spawnForTask(t)}
+                              className="inline-flex flex-1 items-center justify-center gap-1 rounded-md bg-[#111110] px-2.5 py-1.5 text-[11px] font-medium text-[#faf9f6] hover:bg-[#2a2a28]"
                             >
-                              Mark Done
+                              <Play className="h-3 w-3" /> Spawn Agent
                             </button>
-                            <button
-                              type="button"
-                              disabled={busyId === t.id}
-                              onClick={() => release(t.id)}
-                              className="inline-flex items-center gap-1 rounded-lg border border-[#2c3547] px-2 py-1 text-[11px] text-slate-300 hover:bg-[#1f2636]"
-                            >
-                              <Unlock className="h-3 w-3" />
-                              Release
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                ))}
-
-                {colTasks.length === 0 && (
-                  <p className="py-4 text-center text-xs text-slate-500">No tasks</p>
-                )}
+                          )}
+                          {t.status !== 'planned' && t.status !== 'done' && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={busyId === t.id}
+                                onClick={() => markDone(t.id)}
+                                className="flex-1 rounded-md border border-[#bbf7d0] bg-[#ecfdf5] px-2 py-1 text-[11px] font-medium text-[#0e6b44]"
+                              >
+                                Done
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyId === t.id}
+                                onClick={() => release(t.id)}
+                                className="inline-flex items-center gap-1 rounded-md border border-[#d4d1c7] bg-white px-2 py-1 text-[11px] text-[#57554e]"
+                              >
+                                <Unlock className="h-3 w-3" /> Release
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                  {colTasks.length === 0 && (
+                    <p className="py-5 text-center text-[11px] text-[#8a877f]">Empty</p>
+                  )}
+                </div>
               </div>
-            </div>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
+      )}
+
+      {selectedTaskId && (
+        <TaskDetailDrawer
+          taskId={selectedTaskId}
+          readOnly={readOnly}
+          onClose={() => onSelectTask(null)}
+          onRefresh={onRefresh}
+          onSelectRun={onSelectRun}
+          onSelectTask={(id) => onSelectTask(id)}
+          onAddSubtask={(parentId, repo) => {
+            onSelectTask(null);
+            onNewTask(parentId, repo);
+          }}
+        />
+      )}
     </div>
   );
 }
 
-function labelStyle(lbl: string): string {
-  if (lbl === 'blocked' || lbl === 'needs-human' || lbl === 'scope-drift' || lbl === 'stale-claim') {
-    return 'bg-rose-500/20 text-rose-200';
+function formatScopeShort(sp: string, repo: string): string {
+  const prefix = `${repo}:`;
+  return sp.startsWith(prefix) ? sp.slice(prefix.length) : sp;
+}
+
+function formatOwnerHandle(login: string): string {
+  const idx = login.indexOf('@');
+  return idx > 0 ? `@${login.slice(0, idx)}` : login;
+}
+
+function statusDotClass(status: TaskItem['status']): string {
+  switch (status) {
+    case 'done':
+      return 'bg-[#10b981]';
+    case 'blocked':
+      return 'bg-[#d9481e]';
+    case 'in_progress':
+    case 'picked_up':
+      return 'bg-[#d97706]';
+    case 'in_review':
+      return 'bg-[#1d4ed8]';
+    default:
+      return 'bg-[#a8a59d]';
   }
-  if (lbl === 'done') return 'bg-emerald-500/20 text-emerald-200';
-  if (lbl === 'picked-up' || lbl === 'in-progress') return 'bg-amber-500/20 text-amber-200';
-  if (lbl === 'runner:claude-max') return 'bg-indigo-500/20 text-indigo-200';
-  if (lbl === 'runner:gemini-ultra') return 'bg-cyan-500/20 text-cyan-200';
-  return 'bg-[#222a3a] text-slate-300';
+}
+
+function labelPillClass(lbl: string): string {
+  if (lbl === 'blocked' || lbl === 'needs-human' || lbl === 'scope-drift' || lbl === 'stale-claim') {
+    return 'border-[#fecaca] bg-[#fef2f2] text-[#b91c1c]';
+  }
+  if (lbl === 'done') return 'border-[#bbf7d0] bg-[#ecfdf5] text-[#0e6b44]';
+  if (lbl === 'picked-up' || lbl === 'in-progress') return 'border-[#fde68a] bg-[#fffbeb] text-[#9a4d09]';
+  if (lbl === 'runner:claude-max') return 'border-[#d4d1c7] bg-[#f3f2ec] text-[#111110]';
+  if (lbl === 'runner:gemini-ultra') return 'border-[#bfdbfe] bg-[#eff6ff] text-[#1d4ed8]';
+  return 'border-[#e5e3dc] bg-[#faf9f6] text-[#57554e]';
 }

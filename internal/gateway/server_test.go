@@ -171,4 +171,51 @@ func TestGatewayEndToEndTasksRunsApprovalsAndOwnerIsolation(t *testing.T) {
 	if mutRec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 Forbidden for read-only share mutation, got %d", mutRec.Code)
 	}
+
+	// 7. Task edit, comment, and subtask endpoints.
+	newTitle := "Add idempotent retry middleware"
+	patchRec := doReq(http.MethodPatch, "/api/v1/tasks/DF-101", map[string]any{
+		"title":         newTitle,
+		"priority":      0,
+		"labels":        []string{"backend", "critical"},
+		"update_labels": true,
+	})
+	if patchRec.Code != http.StatusOK {
+		t.Fatalf("PATCH task failed: %d %s", patchRec.Code, patchRec.Body.String())
+	}
+	commentRec := doReq(http.MethodPost, "/api/v1/tasks/DF-101/comments", map[string]string{
+		"body": "Keep max retry attempts capped at 5.",
+	})
+	if commentRec.Code != http.StatusCreated {
+		t.Fatalf("POST task comment failed: %d %s", commentRec.Code, commentRec.Body.String())
+	}
+	subRec := doReq(http.MethodPost, "/api/v1/tasks", map[string]any{
+		"id":            "DF-101A",
+		"parent_id":     "DF-101",
+		"repo":          "org/payments",
+		"title":         "Add retry metrics",
+		"spec_markdown": "Emit prometheus counter",
+	})
+	if subRec.Code != http.StatusCreated {
+		t.Fatalf("create subtask failed: %d %s", subRec.Code, subRec.Body.String())
+	}
+	subListRec := doReq(http.MethodGet, "/api/v1/tasks/DF-101/subtasks", nil)
+	if subListRec.Code != http.StatusOK || !bytes.Contains(subListRec.Body.Bytes(), []byte("DF-101A")) {
+		t.Fatalf("list subtasks failed: %d %s", subListRec.Code, subListRec.Body.String())
+	}
+
+	// 8. Custom service probe registration + sparkline history.
+	probeRec := doReq(http.MethodPost, "/api/v1/services/probes", map[string]any{
+		"name":       "checkout-api (staging)",
+		"kind":       "staging",
+		"health_url": "internal://healthz",
+		"repo":       "org/payments",
+	})
+	if probeRec.Code != http.StatusCreated {
+		t.Fatalf("create service probe failed: %d %s", probeRec.Code, probeRec.Body.String())
+	}
+	svcListRec := doReq(http.MethodGet, "/api/v1/services", nil)
+	if svcListRec.Code != http.StatusOK || !bytes.Contains(svcListRec.Body.Bytes(), []byte("checkout-api (staging)")) {
+		t.Fatalf("list services missing custom probe: %d %s", svcListRec.Code, svcListRec.Body.String())
+	}
 }

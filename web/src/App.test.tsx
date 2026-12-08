@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 
-describe('darkfactory PWA', () => {
+describe('darkfactory light-mode PWA', () => {
   beforeEach(() => {
     vi.stubGlobal(
       'WebSocket',
@@ -52,6 +52,40 @@ describe('darkfactory PWA', () => {
             ],
           });
         }
+        if (url.includes('/api/v1/tasks/DF-101/activity')) {
+          return ok({
+            activity: [
+              {
+                id: 1,
+                task_id: 'DF-101',
+                actor_login: 'eng1@example.invalid',
+                kind: 'comment',
+                body: 'Keep 24h TTL index on replay table.',
+                created_at: '2026-12-08T21:01:00Z',
+              },
+            ],
+          });
+        }
+        if (url.includes('/api/v1/tasks/DF-101/subtasks')) {
+          return ok({ subtasks: [] });
+        }
+        if (url.includes('/api/v1/tasks/DF-101')) {
+          return ok({
+            id: 'DF-101',
+            repo: 'org/billing-api',
+            title: 'Add idempotency middleware',
+            spec_markdown: 'Implement idempotency header',
+            status: 'planned',
+            priority: 1,
+            labels: ['planned', 'backend'],
+            scope_paths: ['org/billing-api:internal/payments/**'],
+            depends_on: [],
+            lease_mode: 'none',
+            created_by_login: 'eng1@example.invalid',
+            created_at: '2026-12-08T21:00:00Z',
+            updated_at: '2026-12-08T21:00:00Z',
+          });
+        }
         if (url.includes('/api/v1/tasks')) {
           return ok({
             tasks: [
@@ -85,9 +119,14 @@ describe('darkfactory PWA', () => {
                 kind: 'staging',
                 compose_project: 'staging-api-gateway',
                 status: 'healthy',
+                http_code: 200,
                 containers: 3,
                 latency_ms: 12,
-                checked_at: '2026-12-08T21:00:00Z',
+                history: [
+                  { id: 1, service_id: 'stg-1', status: 'healthy', http_code: 200, latency_ms: 11, checked_at: '2026-12-08T21:00:00Z' },
+                  { id: 2, service_id: 'stg-1', status: 'healthy', http_code: 200, latency_ms: 12, checked_at: '2026-12-08T21:01:00Z' },
+                ],
+                checked_at: '2026-12-08T21:01:00Z',
               },
             ],
           });
@@ -126,28 +165,34 @@ describe('darkfactory PWA', () => {
     );
   });
 
-  it('renders Triage Inbox approval, Tasks Board with scope locks, and live Services', async () => {
+  it('renders Inbox, Task List + Detail Drawer, and Services with sparklines', async () => {
     render(<App />);
 
     await waitFor(() => {
       expect(screen.getByText('Apply checkout migration')).toBeInTheDocument();
     });
-    expect(screen.getByText(/prisma migrate deploy/)).toBeInTheDocument();
 
-    // Switch to Tasks Board tab and verify shared task + scope lock chip render.
+    // Switch to Tasks tab, open Task Detail Drawer, verify comment renders.
     const tasksButtons = screen.getAllByRole('button', { name: /Tasks/i });
     fireEvent.click(tasksButtons[0]!);
     await waitFor(() => {
       expect(screen.getByText('DF-101')).toBeInTheDocument();
+      expect(screen.getByText('internal/payments/**')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByText('Add idempotency middleware'));
+    await waitFor(() => {
       expect(screen.getByText('org/billing-api:internal/payments/**')).toBeInTheDocument();
+      expect(screen.getByText('Keep 24h TTL index on replay table.')).toBeInTheDocument();
     });
 
-    // Switch to Services tab and verify staging Compose status renders.
+    // Close drawer, switch to Services tab, verify live healthy telemetry + sparkline.
+    fireEvent.click(screen.getByRole('button', { name: /Close task drawer/i }));
     const svcButtons = screen.getAllByRole('button', { name: /Services/i });
     fireEvent.click(svcButtons[0]!);
     await waitFor(() => {
       expect(screen.getByText('api-gateway (staging)')).toBeInTheDocument();
       expect(screen.getByText('healthy')).toBeInTheDocument();
+      expect(screen.getByLabelText('Latency trend')).toBeInTheDocument();
     });
   });
 });

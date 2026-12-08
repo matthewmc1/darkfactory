@@ -47,12 +47,31 @@ export interface SemanticTurn {
   exit_code?: number;
 }
 
+export interface CommitInfo {
+  sha: string;
+  subject: string;
+  author: string;
+  timestamp: string;
+  is_wip: boolean;
+}
+
 export interface SessionInspectResp {
   run: Run;
   turns: SemanticTurn[];
   diff_stat: string;
+  unified_diff: string;
+  commits: CommitInfo[];
+  handoff_markdown?: string;
   changed_files: string[];
   snapshot: string;
+}
+
+export interface ShareLinkRecord {
+  token_hash: string;
+  run_id: string;
+  created_by_uid: number;
+  expires_at: string;
+  revoked_at?: string;
 }
 
 export interface Approval {
@@ -79,6 +98,15 @@ export interface ScopeLock {
   acquired_at: string;
 }
 
+export interface TaskActivityEntry {
+  id: number;
+  task_id: string;
+  actor_login: string;
+  kind: string;
+  body: string;
+  created_at: string;
+}
+
 export interface TaskItem {
   id: string;
   parent_id?: string;
@@ -103,18 +131,40 @@ export interface TaskItem {
   updated_at: string;
 }
 
+export interface ContainerInfo {
+  name: string;
+  service: string;
+  image?: string;
+  state: string;
+  health?: string;
+  ports?: string;
+}
+
+export interface ProbeSample {
+  id: number;
+  service_id: string;
+  status: 'healthy' | 'degraded' | 'stopped' | string;
+  http_code: number;
+  latency_ms: number;
+  checked_at: string;
+}
+
 export interface ServiceStatus {
   id: string;
   name: string;
-  kind: 'preview' | 'staging';
+  kind: 'preview' | 'staging' | 'external';
+  removable?: boolean;
   run_id?: string;
   owner_login?: string;
   repo?: string;
   branch?: string;
   compose_project: string;
   status: 'healthy' | 'starting' | 'degraded' | 'stopped';
+  http_code?: number;
   latency_ms?: number;
   containers: number;
+  container_list?: ContainerInfo[];
+  history?: ProbeSample[];
   preview_url?: string;
   health_url?: string;
   checked_at: string;

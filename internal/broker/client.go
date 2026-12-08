@@ -74,6 +74,10 @@ func (c *UnixClient) InterruptRun(ctx context.Context, runID string) error {
 	return c.postJSON(ctx, "/rpc/interrupt", map[string]string{"run_id": runID}, nil)
 }
 
+func (c *UnixClient) ResumeRun(ctx context.Context, runID string) error {
+	return c.postJSON(ctx, "/rpc/resume", map[string]string{"run_id": runID}, nil)
+}
+
 func (c *UnixClient) StopRun(ctx context.Context, runID string) error {
 	return c.postJSON(ctx, "/rpc/stop", map[string]string{"run_id": runID}, nil)
 }

@@ -153,6 +153,63 @@ func ChangedFiles(ctx context.Context, worktreePath, baseBranch string) ([]strin
 	return out, nil
 }
 
+// CommitInfo summarizes a Git commit on a worktree branch.
+type CommitInfo struct {
+	SHA       string `json:"sha"`
+	Subject   string `json:"subject"`
+	Author    string `json:"author"`
+	Timestamp string `json:"timestamp"`
+	IsWIP     bool   `json:"is_wip"`
+}
+
+// RecentCommits lists recent commits on the worktree branch, flagging wip(df) failover checkpoints.
+func RecentCommits(ctx context.Context, worktreePath string, limit int) []CommitInfo {
+	if limit <= 0 {
+		limit = 10
+	}
+	out, err := runGit(ctx, worktreePath, "log", fmt.Sprintf("-n%d", limit), "--pretty=format:%h%x1f%s%x1f%an%x1f%aI")
+	if err != nil || strings.TrimSpace(out) == "" {
+		return nil
+	}
+	var commits []CommitInfo
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		parts := strings.Split(line, "\x1f")
+		if len(parts) < 4 {
+			continue
+		}
+		subj := parts[1]
+		commits = append(commits, CommitInfo{
+			SHA:       parts[0],
+			Subject:   subj,
+			Author:    parts[2],
+			Timestamp: parts[3],
+			IsWIP:     strings.HasPrefix(subj, "wip(df):"),
+		})
+	}
+	return commits
+}
+
+// UnifiedDiff returns a bounded unified git diff for mobile/desktop review.
+func UnifiedDiff(ctx context.Context, worktreePath, baseBranch string, maxBytes int) string {
+	if maxBytes <= 0 {
+		maxBytes = 24000
+	}
+	var sections []string
+	if baseBranch != "" {
+		if committed, err := runGit(ctx, worktreePath, "diff", baseBranch+"...HEAD"); err == nil && strings.TrimSpace(committed) != "" {
+			sections = append(sections, committed)
+		}
+	}
+	if dirty, err := runGit(ctx, worktreePath, "diff"); err == nil && strings.TrimSpace(dirty) != "" {
+		sections = append(sections, dirty)
+	}
+	combined := strings.Join(sections, "\n")
+	if len(combined) > maxBytes {
+		return combined[:maxBytes] + "\n... [diff truncated for UI preview] ..."
+	}
+	return combined
+}
+
 // DiffStat returns a compact git diff --stat summary suitable for mobile approval cards & handoffs.
 func DiffStat(ctx context.Context, worktreePath, baseBranch string) string {
 	var parts []string

@@ -330,7 +330,14 @@ func cmdDev(args []string) error {
 			ID:             "stg-api-gateway",
 			Name:           "api-gateway (staging)",
 			ComposeProject: "staging-api-gateway",
-			HealthURL:      "http://" + *listen + "/healthz",
+			HealthURL:      "internal://healthz",
+			PreviewURL:     "http://" + *listen + "/healthz",
+		},
+		{
+			ID:             "stg-worker-queue",
+			Name:           "billing-worker (staging)",
+			ComposeProject: "staging-billing-worker",
+			HealthURL:      "internal://healthz",
 			PreviewURL:     "http://" + *listen + "/healthz",
 		},
 	}
@@ -458,10 +465,42 @@ func seedDevState(ctx context.Context, st *store.Store, taskEng *tasks.Engine, u
 		ComposeProject:   "df-demo-billing",
 		PreviewURL:       "/preview/run_demo01/",
 	}
-	_ = os.MkdirAll(demoRun.WorktreePath, 0o750)
+	_ = os.MkdirAll(filepath.Join(demoRun.WorktreePath, ".darkfactory", "state", demoRun.ID), 0o750)
+	_ = os.WriteFile(
+		filepath.Join(demoRun.WorktreePath, ".darkfactory", "state", demoRun.ID, "timeline.jsonl"),
+		[]byte(strings.Join([]string{
+			`{"ts":"2026-12-08T21:10:00Z","role":"system","runner":"claude-max","summary":"Provisioned isolated worktree and acquired scope lock org/billing-api:internal/payments/**"}`,
+			`{"ts":"2026-12-08T21:12:15Z","role":"assistant","runner":"claude-max","tool_name":"edit_file","summary":"Implemented IdempotencyMiddleware and replay storage in internal/payments/idempotency.go (+84 lines)"}`,
+			`{"ts":"2026-12-08T21:14:40Z","role":"tool","runner":"claude-max","tool_name":"go test","summary":"Passed 14/14 unit tests in ./internal/payments/..."}`,
+			`{"ts":"2026-12-08T21:15:10Z","role":"system","runner":"claude-max","summary":"Paused in blocked_approval before applying migration 004_idempotency.sql (lease held in approval_hold)"}`,
+		}, "\n")+"\n"),
+		0o600,
+	)
 	_ = st.CreateRun(ctx, demoRun)
 	_, _ = taskEng.ClaimTask(ctx, tasks.Caller{UID: uid, Login: login, RunID: demoRun.ID, Runner: "claude-max"}, t1.ID, 15*time.Minute, demoRun.Branch)
 	_ = taskEng.SetApprovalHold(ctx, demoRun.ID, true)
+	_, _ = taskEng.AddComment(ctx, caller, t1.ID, "Ensure replay table uses a 24-hour TTL index and returns identical HTTP status codes on duplicate keys.")
+	_, _ = taskEng.CreateTask(ctx, caller, tasks.CreateTaskReq{
+		ID:           "DF-101A",
+		ParentID:     t1.ID,
+		Repo:         "org/billing-api",
+		Title:        "Add TTL cleanup job for expired idempotency keys",
+		SpecMarkdown: "Prune rows older than 24h in batches of 500.",
+		Priority:     2,
+		Labels:       []string{"backend", "subtask"},
+		ScopePaths:   []string{"internal/payments/cleanup.go"},
+		DependsOn:    []string{t1.ID},
+	})
+	for _, svcID := range []string{"stg-api-gateway", "stg-worker-queue"} {
+		for i, ms := range []int64{11, 14, 9, 12, 10, 15, 11, 8, 12, 10} {
+			_ = st.RecordProbeSample(ctx, store.ProbeSample{
+				ServiceID: svcID,
+				Status:    "healthy",
+				HTTPCode:  200,
+				LatencyMS: ms + int64(i%3),
+			})
+		}
+	}
 	_ = st.CreateApproval(ctx, &store.Approval{
 		RunID:          demoRun.ID,
 		OwnerUID:       uid,

@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -260,6 +261,12 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 	if err := b.Store.UpdateRun(ctx, run, "state_changed"); err != nil {
 		return store.Run{}, err
 	}
+	_ = appendTimelineTurn(run.WorktreePath, run.ID, harness.SemanticTurn{
+		TS:      store.NowUTC(),
+		Role:    "system",
+		Runner:  run.ActiveRunner,
+		Summary: fmt.Sprintf("Session started on branch %s (%s · port %d)", run.Branch, run.Backend, run.PortBase),
+	})
 	return *run, nil
 }
 
@@ -271,11 +278,18 @@ func (b *LocalBroker) SendInput(ctx context.Context, runID, text string) error {
 	if run.OwnerUID != b.OwnerUID {
 		return errors.New("forbidden: run belongs to another engineer")
 	}
-	be, ok := b.Backends[run.Backend]
-	if !ok || be == nil {
-		return fmt.Errorf("backend %q unavailable", run.Backend)
+	if be, ok := b.Backends[run.Backend]; ok && be != nil {
+		_ = be.SendInput(ctx, run.BackendSessionID, text)
 	}
-	return be.SendInput(ctx, run.BackendSessionID, text)
+	turn := harness.SemanticTurn{
+		TS:      store.NowUTC(),
+		Role:    "user",
+		Runner:  run.ActiveRunner,
+		Summary: strings.TrimSpace(text),
+	}
+	_ = appendTimelineTurn(run.WorktreePath, run.ID, turn)
+	_, _ = b.Store.AppendEvent(ctx, run.OwnerUID, run.ID, "turn_appended", turn)
+	return nil
 }
 
 func (b *LocalBroker) InterruptRun(ctx context.Context, runID string) error {
@@ -290,6 +304,33 @@ func (b *LocalBroker) InterruptRun(ctx context.Context, runID string) error {
 		_ = be.Interrupt(ctx, run.BackendSessionID)
 	}
 	run.State = "paused"
+	_ = appendTimelineTurn(run.WorktreePath, run.ID, harness.SemanticTurn{
+		TS:      store.NowUTC(),
+		Role:    "system",
+		Runner:  run.ActiveRunner,
+		Summary: "Session interrupted / paused by engineer",
+	})
+	return b.Store.UpdateRun(ctx, &run, "state_changed")
+}
+
+func (b *LocalBroker) ResumeRun(ctx context.Context, runID string) error {
+	run, err := b.Store.GetRun(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if run.OwnerUID != b.OwnerUID {
+		return errors.New("forbidden")
+	}
+	run.State = "working"
+	if b.TaskEngine != nil {
+		_ = b.TaskEngine.SetApprovalHold(ctx, run.ID, false)
+	}
+	_ = appendTimelineTurn(run.WorktreePath, run.ID, harness.SemanticTurn{
+		TS:      store.NowUTC(),
+		Role:    "system",
+		Runner:  run.ActiveRunner,
+		Summary: "Session resumed by engineer",
+	})
 	return b.Store.UpdateRun(ctx, &run, "state_changed")
 }
 
@@ -341,25 +382,89 @@ func (b *LocalBroker) InspectRun(ctx context.Context, runID string) (SessionInsp
 	if err != nil {
 		return SessionInspectResp{}, err
 	}
-	var turns []harness.SemanticTurn
+	turns := readTimelineTurns(run.WorktreePath, run.ID, 40)
 	if ad, ok := b.Adapters[run.ActiveRunner]; ok {
-		turns, _ = ad.ParseRecentTurns(run.WorktreePath, run.ID, 30)
+		if harnessTurns, err := ad.ParseRecentTurns(run.WorktreePath, run.ID, 30); err == nil && len(harnessTurns) > 0 {
+			turns = append(turns, harnessTurns...)
+		}
+	}
+	if turns == nil {
+		turns = []harness.SemanticTurn{}
 	}
 	var snapshot string
 	if be, ok := b.Backends[run.Backend]; ok && be != nil {
 		snapshot, _ = be.CaptureSnapshot(ctx, run.BackendSessionID, 120)
 	}
 	changed, _ := sandbox.ChangedFiles(ctx, run.WorktreePath, "main")
+	if changed == nil {
+		changed = []string{}
+	}
 	if b.TaskEngine != nil && len(changed) > 0 {
 		_, _ = b.TaskEngine.CheckScopeDrift(ctx, run.ID, run.Repo, changed)
 	}
+	commits := sandbox.RecentCommits(ctx, run.WorktreePath, 10)
+	if commits == nil {
+		commits = []sandbox.CommitInfo{}
+	}
+	var handoffMD string
+	if raw, err := os.ReadFile(filepath.Join(run.WorktreePath, ".darkfactory", "state", run.ID, "handoff.md")); err == nil {
+		handoffMD = string(raw)
+	}
 	return SessionInspectResp{
-		Run:          run,
-		Turns:        turns,
-		DiffStat:     sandbox.DiffStat(ctx, run.WorktreePath, "main"),
-		ChangedFiles: changed,
-		Snapshot:     snapshot,
+		Run:             run,
+		Turns:           turns,
+		DiffStat:        sandbox.DiffStat(ctx, run.WorktreePath, "main"),
+		UnifiedDiff:     sandbox.UnifiedDiff(ctx, run.WorktreePath, "main", 24000),
+		Commits:         commits,
+		HandoffMarkdown: handoffMD,
+		ChangedFiles:    changed,
+		Snapshot:        snapshot,
 	}, nil
+}
+
+func appendTimelineTurn(worktreePath, runID string, turn harness.SemanticTurn) error {
+	if worktreePath == "" || runID == "" {
+		return nil
+	}
+	dir := filepath.Join(worktreePath, ".darkfactory", "state", runID)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(turn)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "timeline.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.Write(append(raw, '\n'))
+	return err
+}
+
+func readTimelineTurns(worktreePath, runID string, limit int) []harness.SemanticTurn {
+	if worktreePath == "" || runID == "" {
+		return nil
+	}
+	f, err := os.Open(filepath.Join(worktreePath, ".darkfactory", "state", runID, "timeline.jsonl"))
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	var out []harness.SemanticTurn
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 16*1024), 1024*1024)
+	for sc.Scan() {
+		var t harness.SemanticTurn
+		if err := json.Unmarshal(sc.Bytes(), &t); err == nil {
+			out = append(out, t)
+		}
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out
 }
 
 func (b *LocalBroker) AttachPTY(ctx context.Context, runID string, cols, rows int) (io.ReadWriteCloser, error) {
@@ -436,6 +541,15 @@ func (b *LocalBroker) HTTPHandler() http.Handler {
 		var req struct{ RunID string `json:"run_id"` }
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		if err := b.InterruptRun(r.Context(), req.RunID); err != nil {
+			writeBrokerError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	m.HandleFunc("POST /rpc/resume", func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ RunID string `json:"run_id"` }
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if err := b.ResumeRun(r.Context(), req.RunID); err != nil {
 			writeBrokerError(w, err)
 			return
 		}

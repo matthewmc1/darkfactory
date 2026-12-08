@@ -4,17 +4,25 @@ import { api } from '../api';
 
 interface NewTaskModalProps {
   mode: 'task' | 'run';
+  parentId?: string;
+  defaultRepo?: string;
   onClose: () => void;
   onCreated: () => void;
 }
 
-export function NewTaskModal({ mode, onClose, onCreated }: NewTaskModalProps) {
-  const [repo, setRepo] = useState('org/billing-api');
+export function NewTaskModal({
+  mode,
+  parentId,
+  defaultRepo = 'org/billing-api',
+  onClose,
+  onCreated,
+}: NewTaskModalProps) {
+  const [repo, setRepo] = useState(defaultRepo);
   const [title, setTitle] = useState('');
   const [spec, setSpec] = useState('');
   const [scopes, setScopes] = useState('internal/payments/**');
-  const [deps, setDeps] = useState('');
-  const [labels, setLabels] = useState('backend');
+  const [deps, setDeps] = useState(parentId ?? '');
+  const [labels, setLabels] = useState(parentId ? 'subtask' : 'backend');
   const [runner, setRunner] = useState<'claude-max' | 'gemini-ultra'>('claude-max');
   const [priority, setPriority] = useState(1);
   const [submitting, setSubmitting] = useState(false);
@@ -27,6 +35,7 @@ export function NewTaskModal({ mode, onClose, onCreated }: NewTaskModalProps) {
     try {
       if (mode === 'task') {
         await api.createTask({
+          parent_id: parentId,
           repo: repo.trim(),
           title: title.trim(),
           spec_markdown: spec.trim() || title.trim(),
@@ -63,16 +72,33 @@ export function NewTaskModal({ mode, onClose, onCreated }: NewTaskModalProps) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 backdrop-blur-xs sm:items-center sm:p-4">
-      <div className="w-full max-w-lg rounded-t-2xl border border-[#242b3a] bg-[#12161f] p-5 shadow-2xl sm:rounded-2xl">
-        <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-base font-semibold">
-            {mode === 'task' ? 'Plan Shared AI Task' : 'Launch Isolated Agent Run'}
-          </h2>
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center bg-[#111110]/25 p-0 backdrop-blur-[2px] sm:items-center sm:p-4"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-lg rounded-t-2xl border border-[#d4d1c7] bg-white p-5 shadow-[0_24px_60px_rgba(17,17,16,0.16)] sm:rounded-xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="mb-4 flex items-center justify-between border-b border-[#e5e3dc] pb-3">
+          <div>
+            <h2 className="text-[15px] font-semibold tracking-[-0.02em] text-[#111110]">
+              {mode === 'task'
+                ? parentId
+                  ? `Add Subtask to ${parentId}`
+                  : 'New Shared Task'
+                : 'Launch Isolated Agent Run'}
+            </h2>
+            <p className="mt-0.5 text-xs text-[#8a877f]">
+              {mode === 'task'
+                ? 'Queued with atomic host-wide claiming and optional scope locks.'
+                : 'Provisions a dedicated Git worktree, port block, and sandbox.'}
+            </p>
+          </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-[#1d2331] hover:text-white"
+            className="rounded-md p-1.5 text-[#8a877f] hover:bg-[#f3f2ec] hover:text-[#111110]"
             aria-label="Close modal"
           >
             <X className="h-4 w-4" />
@@ -81,7 +107,7 @@ export function NewTaskModal({ mode, onClose, onCreated }: NewTaskModalProps) {
 
         <form onSubmit={handleSubmit} className="space-y-3.5">
           <div>
-            <label className="mb-1 block text-xs font-medium text-slate-400" htmlFor="df-repo">
+            <label className="mb-1 block text-xs font-medium text-[#57554e]" htmlFor="df-repo">
               Repository
             </label>
             <input
@@ -89,12 +115,12 @@ export function NewTaskModal({ mode, onClose, onCreated }: NewTaskModalProps) {
               required
               value={repo}
               onChange={(e) => setRepo(e.target.value)}
-              className="w-full rounded-lg border border-[#2c3547] bg-[#0b0d11] px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+              className="font-mono-code w-full rounded-lg border border-[#d4d1c7] bg-[#faf9f6] px-3 py-2 text-xs text-[#111110] focus:border-[#111110] focus:bg-white focus:outline-none"
             />
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-medium text-slate-400" htmlFor="df-title">
+            <label className="mb-1 block text-xs font-medium text-[#57554e]" htmlFor="df-title">
               Title
             </label>
             <input
@@ -103,21 +129,21 @@ export function NewTaskModal({ mode, onClose, onCreated }: NewTaskModalProps) {
               placeholder="e.g. Add webhook signature verification"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              className="w-full rounded-lg border border-[#2c3547] bg-[#0b0d11] px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+              className="w-full rounded-lg border border-[#d4d1c7] bg-[#faf9f6] px-3 py-2 text-sm text-[#111110] placeholder:text-[#8a877f] focus:border-[#111110] focus:bg-white focus:outline-none"
             />
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-medium text-slate-400" htmlFor="df-spec">
+            <label className="mb-1 block text-xs font-medium text-[#57554e]" htmlFor="df-spec">
               Specification / Prompt
             </label>
             <textarea
               id="df-spec"
               rows={3}
-              placeholder="Acceptance criteria, test commands, and boundaries..."
+              placeholder="Acceptance criteria, test commands, and module constraints..."
               value={spec}
               onChange={(e) => setSpec(e.target.value)}
-              className="w-full rounded-lg border border-[#2c3547] bg-[#0b0d11] px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+              className="w-full rounded-lg border border-[#d4d1c7] bg-[#faf9f6] px-3 py-2 text-sm text-[#111110] placeholder:text-[#8a877f] focus:border-[#111110] focus:bg-white focus:outline-none"
             />
           </div>
 
@@ -125,18 +151,18 @@ export function NewTaskModal({ mode, onClose, onCreated }: NewTaskModalProps) {
             <>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-400" htmlFor="df-scopes">
-                    Scope Locks (comma-separated globs)
+                  <label className="mb-1 block text-xs font-medium text-[#57554e]" htmlFor="df-scopes">
+                    Scope Locks (comma globs)
                   </label>
                   <input
                     id="df-scopes"
                     value={scopes}
                     onChange={(e) => setScopes(e.target.value)}
-                    className="font-mono-code w-full rounded-lg border border-[#2c3547] bg-[#0b0d11] px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                    className="font-mono-code w-full rounded-lg border border-[#d4d1c7] bg-[#faf9f6] px-3 py-2 text-xs text-[#111110] focus:border-[#111110] focus:bg-white focus:outline-none"
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-400" htmlFor="df-deps">
+                  <label className="mb-1 block text-xs font-medium text-[#57554e]" htmlFor="df-deps">
                     Depends On (task IDs)
                   </label>
                   <input
@@ -144,31 +170,31 @@ export function NewTaskModal({ mode, onClose, onCreated }: NewTaskModalProps) {
                     placeholder="DF-101"
                     value={deps}
                     onChange={(e) => setDeps(e.target.value)}
-                    className="font-mono-code w-full rounded-lg border border-[#2c3547] bg-[#0b0d11] px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                    className="font-mono-code w-full rounded-lg border border-[#d4d1c7] bg-[#faf9f6] px-3 py-2 text-xs text-[#111110] focus:border-[#111110] focus:bg-white focus:outline-none"
                   />
                 </div>
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-400" htmlFor="df-labels">
+                  <label className="mb-1 block text-xs font-medium text-[#57554e]" htmlFor="df-labels">
                     Labels
                   </label>
                   <input
                     id="df-labels"
                     value={labels}
                     onChange={(e) => setLabels(e.target.value)}
-                    className="w-full rounded-lg border border-[#2c3547] bg-[#0b0d11] px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+                    className="w-full rounded-lg border border-[#d4d1c7] bg-[#faf9f6] px-3 py-2 text-sm text-[#111110] focus:border-[#111110] focus:bg-white focus:outline-none"
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-400" htmlFor="df-prio">
+                  <label className="mb-1 block text-xs font-medium text-[#57554e]" htmlFor="df-prio">
                     Priority
                   </label>
                   <select
                     id="df-prio"
                     value={priority}
                     onChange={(e) => setPriority(Number(e.target.value))}
-                    className="w-full rounded-lg border border-[#2c3547] bg-[#0b0d11] px-3 py-2 text-sm text-white"
+                    className="w-full rounded-lg border border-[#d4d1c7] bg-[#faf9f6] px-3 py-2 text-sm text-[#111110] focus:border-[#111110] focus:bg-white focus:outline-none"
                   >
                     <option value={0}>P0 — Critical</option>
                     <option value={1}>P1 — High</option>
@@ -180,7 +206,7 @@ export function NewTaskModal({ mode, onClose, onCreated }: NewTaskModalProps) {
             </>
           ) : (
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-400">Initial Model Runner</label>
+              <label className="mb-1 block text-xs font-medium text-[#57554e]">Initial Model Runner</label>
               <div className="grid grid-cols-2 gap-2">
                 {(['claude-max', 'gemini-ultra'] as const).map((r) => (
                   <button
@@ -189,8 +215,8 @@ export function NewTaskModal({ mode, onClose, onCreated }: NewTaskModalProps) {
                     onClick={() => setRunner(r)}
                     className={`rounded-lg border px-3 py-2 text-xs font-medium transition ${
                       runner === r
-                        ? 'border-indigo-400 bg-indigo-500/20 text-indigo-200'
-                        : 'border-[#2c3547] bg-[#0b0d11] text-slate-300'
+                        ? 'border-[#111110] bg-[#111110] text-[#faf9f6]'
+                        : 'border-[#d4d1c7] bg-[#faf9f6] text-[#57554e] hover:border-[#111110]'
                     }`}
                   >
                     {r === 'claude-max' ? 'Claude Pro Max (claude)' : 'Gemini Ultra (agy)'}
@@ -201,25 +227,25 @@ export function NewTaskModal({ mode, onClose, onCreated }: NewTaskModalProps) {
           )}
 
           {error && (
-            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+            <div className="rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3 py-2 text-xs text-[#b91c1c]">
               {error}
             </div>
           )}
 
-          <div className="flex justify-end gap-2 pt-2">
+          <div className="flex justify-end gap-2 border-t border-[#e5e3dc] pt-3">
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg border border-[#2c3547] px-4 py-2 text-xs font-medium text-slate-300 hover:bg-[#1a202d]"
+              className="rounded-lg border border-[#d4d1c7] bg-white px-4 py-2 text-xs font-medium text-[#57554e] hover:bg-[#f3f2ec]"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={submitting}
-              className="rounded-lg bg-indigo-500 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-400 disabled:opacity-50"
+              className="rounded-lg bg-[#111110] px-4 py-2 text-xs font-medium text-[#faf9f6] hover:bg-[#2a2a28] disabled:opacity-50"
             >
-              {submitting ? 'Working...' : mode === 'task' ? 'Create Planned Task' : 'Launch Agent'}
+              {submitting ? 'Working...' : mode === 'task' ? 'Create Task' : 'Launch Agent'}
             </button>
           </div>
         </form>
