@@ -46,6 +46,7 @@ type IsolationManifest struct {
 	RootlessDockerHost  string   `json:"rootless_docker_host,omitempty"`
 	ScrubbedEnvKeys     []string `json:"scrubbed_env_keys"`
 	ApprovalPatterns    []string `json:"approval_patterns"`
+	GuardHookPath       string   `json:"guard_hook_path,omitempty"`
 	ScopeDriftFiles     []string `json:"scope_drift_files"`
 	LastDriftCheckAt    string   `json:"last_drift_check_at,omitempty"`
 	CreatedAt           string   `json:"created_at"`

@@ -1,8 +1,10 @@
 import type {
   Approval,
+  CheckpointResp,
   DriftCheckResp,
   MeResponse,
   PolicyCheckResp,
+  RegisteredRepo,
   Run,
   ScopeLock,
   ServiceStatus,
@@ -10,6 +12,7 @@ import type {
   ShareLinkRecord,
   TaskActivityEntry,
   TaskItem,
+  TeardownResp,
 } from './types';
 
 function shareQuery(): string {
@@ -100,6 +103,16 @@ export const api = {
     request<DriftCheckResp>(`/api/v1/runs/${encodeURIComponent(id)}/drift-check`, {
       method: 'POST',
       body: JSON.stringify({}),
+    }),
+  checkpointRun: (id: string, note = 'manual') =>
+    request<CheckpointResp>(`/api/v1/runs/${encodeURIComponent(id)}/checkpoint`, {
+      method: 'POST',
+      body: JSON.stringify({ note }),
+    }),
+  teardownRun: (id: string, force = false) =>
+    request<TeardownResp>(`/api/v1/runs/${encodeURIComponent(id)}/teardown`, {
+      method: 'POST',
+      body: JSON.stringify({ force }),
     }),
   listShares: (id: string) =>
     request<{ shares: ShareLinkRecord[] }>(`/api/v1/runs/${encodeURIComponent(id)}/shares`).then(
@@ -199,6 +212,22 @@ export const api = {
   }) => request<ServiceStatus>('/api/v1/services/probes', { method: 'POST', body: JSON.stringify(payload) }),
   deleteServiceProbe: (id: string) =>
     request<{ ok: boolean }>(`/api/v1/services/probes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // Registered Repositories
+  listRepos: () => request<{ repos: RegisteredRepo[] }>('/api/v1/repos').then((r) => r.repos),
+  registerRepo: (payload: {
+    name: string;
+    local_path: string;
+    default_branch?: string;
+    default_runner?: string;
+  }) => request<RegisteredRepo>('/api/v1/repos', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteRepo: (id: string) =>
+    request<{ ok: boolean }>(`/api/v1/repos/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  initRepo: (id: string, force = false) =>
+    request<{ scaffold: { created: string[]; skipped: string[] }; repo: RegisteredRepo }>(
+      `/api/v1/repos/${encodeURIComponent(id)}/init`,
+      { method: 'POST', body: JSON.stringify({ force }) },
+    ),
   serviceLogs: (project: string) =>
     request<{ project: string; logs: string }>(`/api/v1/services/${encodeURIComponent(project)}/logs`),
   serviceUp: (project: string) =>

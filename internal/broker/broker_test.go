@@ -280,4 +280,26 @@ guardrails:
 	if afterTask.ClaimedByRunID != run.ID || !slices.Contains(afterTask.Labels, "scope-drift") {
 		t.Fatalf("expected preserved lease + scope-drift label, got %+v", afterTask)
 	}
+
+	// 4. Verify native PreToolUse Claude hook was installed inside the isolated worktree.
+	if manifest.GuardHookPath == "" {
+		t.Fatal("expected guard_hook_path recorded in isolation.json")
+	}
+	if hookRaw, err := os.ReadFile(manifest.GuardHookPath); err != nil || !strings.Contains(string(hookRaw), "guard --claude-hook") {
+		t.Fatalf("expected valid PreToolUse hook file at %s, err=%v", manifest.GuardHookPath, err)
+	}
+
+	// 5. Dirty worktree teardown refuses unless forced; manual checkpoint + clean teardown succeeds!
+	_ = os.WriteFile(filepath.Join(run.WorktreePath, "dirty.txt"), []byte("unsaved\n"), 0o644)
+	if _, err := b.TeardownRun(ctx, run.ID, false); err == nil || !strings.Contains(err.Error(), "worktree_dirty") {
+		t.Fatalf("expected TeardownRun(force=false) to refuse dirty worktree, got %v", err)
+	}
+	cp, err := b.CreateCheckpoint(ctx, run.ID, "pre-teardown")
+	if err != nil || !cp.Created || cp.SHA == "" {
+		t.Fatalf("CreateCheckpoint failed: %+v err=%v", cp, err)
+	}
+	td, err := b.TeardownRun(ctx, run.ID, false)
+	if err != nil || !td.WorktreeRemoved || td.State != "stopped" {
+		t.Fatalf("expected clean TeardownRun to succeed after checkpoint, got %+v err=%v", td, err)
+	}
 }

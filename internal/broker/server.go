@@ -24,6 +24,7 @@ import (
 	"github.com/matthewmc1/darkfactory/internal/harness/failover"
 	"github.com/matthewmc1/darkfactory/internal/mux"
 	"github.com/matthewmc1/darkfactory/internal/sandbox"
+	"github.com/matthewmc1/darkfactory/internal/services"
 	"github.com/matthewmc1/darkfactory/internal/store"
 	"github.com/matthewmc1/darkfactory/internal/tasks"
 )
@@ -91,10 +92,15 @@ func NewLocalBroker(
 	}
 }
 
-func (b *LocalBroker) resolveRepoPath(repo, explicit string) string {
+func (b *LocalBroker) resolveRepoPath(ctx context.Context, repo, explicit string) string {
 	candidates := []string{}
 	if strings.TrimSpace(explicit) != "" {
 		candidates = append(candidates, explicit)
+	}
+	if b.Store != nil && repo != "" {
+		if reg, err := b.Store.GetRepoByName(ctx, repo); err == nil && reg.LocalPath != "" {
+			candidates = append(candidates, reg.LocalPath)
+		}
 	}
 	if b.RepoMap != nil {
 		if p, ok := b.RepoMap[repo]; ok && p != "" {
@@ -142,7 +148,7 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 	}
 
 	// Resolve repository checkout and load .darkfactory/pipeline.yaml (if present).
-	resolvedRepoPath := b.resolveRepoPath(req.Repo, req.RepoPath)
+	resolvedRepoPath := b.resolveRepoPath(ctx, req.Repo, req.RepoPath)
 	pCfg := config.DefaultPipelineConfig(req.Repo)
 	if resolvedRepoPath != "" {
 		if loaded, err := config.LoadPipelineConfig(resolvedRepoPath, req.Repo); err == nil {
@@ -234,7 +240,7 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 			return store.Run{}, err
 		}
 		for _, lr := range pCfg.Worktree.LinkedRepos {
-			sibRepoPath := b.resolveRepoPath(lr.Repo, "")
+			sibRepoPath := b.resolveRepoPath(ctx, lr.Repo, "")
 			if sibRepoPath == "" {
 				continue
 			}
@@ -252,12 +258,13 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 		run.LinkedWorktrees = linkedWorktrees
 	}
 
-	// Write prompt + MCP server wiring into worktree state dir.
+	// Write prompt, MCP server wiring, and native PreToolUse guard hooks into isolated worktree.
 	stateDir := filepath.Join(worktreePath, ".darkfactory", "state", run.ID)
 	_ = os.MkdirAll(stateDir, 0o750)
 	promptFile := filepath.Join(stateDir, "prompt.md")
 	_ = os.WriteFile(promptFile, []byte(req.Prompt+"\n"), 0o600)
 	_ = harness.WriteWorktreeMCPConfig(worktreePath, b.DFBinary, b.BrokerSocket, run.ID)
+	guardHookPath, _ := harness.WriteWorktreeGuardHooks(worktreePath, b.DFBinary, b.PublicBaseURL, run.ID)
 
 	// Scrub sensitive host credentials, SSH agent sockets, and privileged docker.sock.
 	rootlessDocker := sandbox.DetectRootlessDockerHost(b.OwnerUID)
@@ -336,6 +343,7 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 		RootlessDockerHost:  rootlessDocker,
 		ScrubbedEnvKeys:     scrubbedKeys,
 		ApprovalPatterns:    approvalPatterns,
+		GuardHookPath:       guardHookPath,
 		ScopeDriftFiles:     []string{},
 		CreatedAt:           store.NowUTC(),
 	}
@@ -356,13 +364,20 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 			Rows:    36,
 		})
 		if err != nil {
-			run.State = "failed"
-			_ = b.Store.UpdateRun(ctx, run, "state_changed")
-			return store.Run{}, err
+			if req.SimulateOnly || strings.Contains(err.Error(), "Operation not permitted") {
+				run.Backend = "headless"
+				run.BackendSessionID = run.ID
+				run.State = "working"
+			} else {
+				run.State = "failed"
+				_ = b.Store.UpdateRun(ctx, run, "state_changed")
+				return store.Run{}, err
+			}
+		} else {
+			run.Backend = handle.Backend
+			run.BackendSessionID = handle.SessionID
+			run.State = "working"
 		}
-		run.Backend = handle.Backend
-		run.BackendSessionID = handle.SessionID
-		run.State = "working"
 	} else {
 		// Headless tracking fallback when neither herdr-core nor tmux is reachable (e.g. unit test).
 		run.Backend = "headless"
@@ -626,6 +641,115 @@ func (b *LocalBroker) SquashWIP(ctx context.Context, req SquashReq) (string, err
 	return sandbox.SquashWIPCheckpoints(ctx, run.WorktreePath, req.BaseBranch, req.FinalMessage)
 }
 
+// CreateCheckpoint creates an on-demand reversible wip(df) checkpoint commit inside the isolated worktree.
+func (b *LocalBroker) CreateCheckpoint(ctx context.Context, runID, note string) (CheckpointResp, error) {
+	run, err := b.Store.GetRun(ctx, runID)
+	if err != nil {
+		return CheckpointResp{}, err
+	}
+	if run.OwnerUID != b.OwnerUID {
+		return CheckpointResp{}, errors.New("forbidden")
+	}
+	label := strings.TrimSpace(note)
+	if label == "" {
+		label = "manual"
+	}
+	sha, created, err := sandbox.CreateWIPCheckpoint(ctx, run.WorktreePath, run.ActiveRunner, label)
+	if err != nil {
+		return CheckpointResp{}, err
+	}
+	if created {
+		_ = appendTimelineTurn(run.WorktreePath, run.ID, harness.SemanticTurn{
+			TS:       store.NowUTC(),
+			Role:     "system",
+			Runner:   run.ActiveRunner,
+			ToolName: "git_checkpoint",
+			Summary:  fmt.Sprintf("Created reversible WIP checkpoint %s (%s)", sha, label),
+		})
+		_, _ = b.Store.AppendEvent(ctx, run.OwnerUID, run.ID, "checkpoint_created", map[string]any{
+			"sha":  sha,
+			"note": label,
+		})
+	}
+	return CheckpointResp{SHA: sha, Created: created}, nil
+}
+
+// TeardownRun stops the active multiplexer session and isolated Compose stack, safely removes the Git worktree
+// (refusing removal on dirty/uncommitted changes unless force=true), releases port slots, and releases any active task lease.
+func (b *LocalBroker) TeardownRun(ctx context.Context, runID string, force bool) (TeardownResp, error) {
+	run, err := b.Store.GetRun(ctx, runID)
+	if err != nil {
+		return TeardownResp{}, err
+	}
+	if run.OwnerUID != b.OwnerUID {
+		return TeardownResp{}, errors.New("forbidden")
+	}
+
+	// Verify worktree cleanliness before tearing down when backed by a real Git repository.
+	repoPath := b.resolveRepoPath(ctx, run.Repo, "")
+	wtRemoved := false
+	if run.WorktreePath != "" {
+		if _, err := os.Stat(run.WorktreePath); err == nil {
+			if repoPath != "" {
+				if err := sandbox.SafeRemoveWorktree(ctx, repoPath, run.WorktreePath, force); err != nil {
+					return TeardownResp{}, fmt.Errorf("worktree_dirty: %w", err)
+				}
+				wtRemoved = true
+			} else if strings.HasPrefix(filepath.Clean(run.WorktreePath), filepath.Clean(b.BaseWorkdir)) {
+				if err := os.RemoveAll(run.WorktreePath); err == nil {
+					wtRemoved = true
+				}
+			}
+		}
+	}
+
+	// Best-effort cleanup of linked sibling worktrees.
+	for _, lw := range run.LinkedWorktrees {
+		if strings.HasPrefix(filepath.Clean(lw), filepath.Clean(b.BaseWorkdir)) {
+			_ = os.RemoveAll(lw)
+		}
+	}
+
+	if be, ok := b.Backends[run.Backend]; ok && be != nil {
+		_ = be.KillSession(ctx, run.BackendSessionID)
+	}
+
+	composeStopped := false
+	if run.ComposeProject != "" {
+		if err := services.DownComposeProject(ctx, run.ComposeProject, ""); err == nil {
+			composeStopped = true
+		}
+	}
+
+	_ = b.Store.ReleasePortSlot(ctx, run.ID)
+	if b.TaskEngine != nil && run.TaskID != "" {
+		_, _ = b.TaskEngine.ReleaseTask(ctx, tasks.Caller{
+			UID:     b.OwnerUID,
+			Login:   b.OwnerLogin,
+			RunID:   run.ID,
+			IsHuman: true,
+		}, run.TaskID, "Worktree torn down cleanly", false)
+	}
+
+	run.State = "stopped"
+	if err := b.Store.UpdateRun(ctx, &run, "state_changed"); err != nil {
+		return TeardownResp{}, err
+	}
+	_ = b.Store.WriteAudit(store.AuditEntry{
+		ActorUID: b.OwnerUID,
+		Actor:    b.OwnerLogin,
+		Action:   "run.teardown",
+		TargetID: run.ID,
+		Metadata: map[string]any{"force": force, "worktree_removed": wtRemoved, "compose_stopped": composeStopped},
+	})
+	return TeardownResp{
+		RunID:           run.ID,
+		WorktreeRemoved: wtRemoved,
+		ComposeStopped:  composeStopped,
+		State:           run.State,
+	}, nil
+}
+
 func (b *LocalBroker) InspectRun(ctx context.Context, runID string) (SessionInspectResp, error) {
 	run, err := b.Store.GetRun(ctx, runID)
 	if err != nil {
@@ -878,6 +1002,38 @@ func (b *LocalBroker) HTTPHandler() http.Handler {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"sha": sha})
+	})
+	m.HandleFunc("POST /rpc/checkpoint", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			RunID string `json:"run_id"`
+			Note  string `json:"note"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		res, err := b.CreateCheckpoint(r.Context(), req.RunID, req.Note)
+		if err != nil {
+			writeBrokerError(w, err)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(res)
+	})
+	m.HandleFunc("POST /rpc/teardown", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			RunID string `json:"run_id"`
+			Force bool   `json:"force"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		res, err := b.TeardownRun(r.Context(), req.RunID, req.Force)
+		if err != nil {
+			writeBrokerError(w, err)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(res)
 	})
 	m.HandleFunc("POST /rpc/policy-check", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {

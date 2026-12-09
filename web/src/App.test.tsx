@@ -160,6 +160,28 @@ describe('darkfactory light-mode PWA', () => {
             ],
           });
         }
+        if (url.includes('/api/v1/repos')) {
+          return ok({
+            repos: [
+              {
+                id: 'repo_1',
+                name: 'matthewmc1/darkfactory',
+                local_path: '/tmp/darkfactory',
+                default_branch: 'main',
+                default_runner: 'claude-max',
+                owner_uid: 1001,
+                created_at: '2026-12-09T21:00:00Z',
+                git_valid: true,
+                has_pipeline: true,
+                head_sha: '5255d59',
+                current_branch: 'main',
+                active_runs: 1,
+                linked_repos: [],
+                guardrail_count: 4,
+              },
+            ],
+          });
+        }
         return ok({});
       }),
     );
@@ -201,6 +223,14 @@ describe('darkfactory light-mode PWA', () => {
       expect(screen.getByText('api-gateway (staging)')).toBeInTheDocument();
       expect(screen.getByText('healthy')).toBeInTheDocument();
       expect(screen.getByLabelText('Latency trend')).toBeInTheDocument();
+    });
+
+    // Switch to Repos tab, verify registered repository & pipeline badge render.
+    const repoButtons = screen.getAllByRole('button', { name: /Repos/i });
+    fireEvent.click(repoButtons[0]!);
+    await waitFor(() => {
+      expect(screen.getByText('matthewmc1/darkfactory')).toBeInTheDocument();
+      expect(screen.getByText('pipeline.yaml')).toBeInTheDocument();
     });
   });
 });

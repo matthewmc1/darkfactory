@@ -1,4 +1,4 @@
-import { Cpu, Inbox, KanbanSquare, Plus, Search, Server, X } from 'lucide-react';
+import { Cpu, FolderGit2, Inbox, KanbanSquare, Plus, Search, Server, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Run, ServiceStatus, TaskItem } from '../types';
 
@@ -8,7 +8,7 @@ interface CommandPaletteProps {
   services: ServiceStatus[];
   readOnly: boolean;
   onClose: () => void;
-  onNavigate: (tab: 'inbox' | 'tasks' | 'sessions' | 'services') => void;
+  onNavigate: (tab: 'inbox' | 'tasks' | 'sessions' | 'services' | 'repos') => void;
   onSelectTask: (taskId: string) => void;
   onSelectRun: (runId: string) => void;
   onNewTask: () => void;
@@ -55,6 +55,7 @@ export function CommandPalette({
       { id: 'nav-tasks', section: 'Navigate', title: 'Go to Shared Tasks', icon: KanbanSquare, action: () => { onNavigate('tasks'); onClose(); } },
       { id: 'nav-sessions', section: 'Navigate', title: 'Go to Agent Sessions', icon: Cpu, action: () => { onNavigate('sessions'); onClose(); } },
       { id: 'nav-services', section: 'Navigate', title: 'Go to Connected Services', icon: Server, action: () => { onNavigate('services'); onClose(); } },
+      { id: 'nav-repos', section: 'Navigate', title: 'Go to Registered Repositories', icon: FolderGit2, action: () => { onNavigate('repos'); onClose(); } },
     ];
     if (!readOnly) {
       base.unshift(

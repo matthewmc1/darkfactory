@@ -56,6 +56,20 @@ type DriftCheckResp struct {
 	CheckedAt       string   `json:"checked_at"`
 }
 
+// CheckpointResp reports the result of an on-demand wip(df) checkpoint commit.
+type CheckpointResp struct {
+	SHA     string `json:"sha"`
+	Created bool   `json:"created"`
+}
+
+// TeardownResp reports safe worktree + Compose stack cleanup results.
+type TeardownResp struct {
+	RunID           string `json:"run_id"`
+	WorktreeRemoved bool   `json:"worktree_removed"`
+	ComposeStopped  bool   `json:"compose_stopped"`
+	State           string `json:"state"`
+}
+
 // SessionInspectResp returns semantic turns, commits, unified diff, handoff bundle, isolation posture, snapshot, and changed files.
 type SessionInspectResp struct {
 	Run             store.Run                  `json:"run"`
@@ -79,6 +93,8 @@ type Broker interface {
 	StopRun(ctx context.Context, runID string) error
 	SwitchModel(ctx context.Context, req SwitchModelReq) (failover.SwitchResult, error)
 	SquashWIP(ctx context.Context, req SquashReq) (string, error)
+	CreateCheckpoint(ctx context.Context, runID, note string) (CheckpointResp, error)
+	TeardownRun(ctx context.Context, runID string, force bool) (TeardownResp, error)
 	EvaluateCommand(ctx context.Context, runID, command string, enforceGate bool) (PolicyCheckResp, error)
 	CheckRunDrift(ctx context.Context, runID string) (DriftCheckResp, error)
 	InspectRun(ctx context.Context, runID string) (SessionInspectResp, error)

@@ -8,7 +8,7 @@
     # Leave df_binary_src empty to download & SHA-256 verify directly from GitHub Releases.
     df_binary_src: ""
     df_release_repo: "matthewmc1/darkfactory"
-    df_release_tag: "v0.3.0"
+    df_release_tag: "v0.4.0"
     df_public_base_url: "https://darkfactory.tailnet.ts.net"
     df_engineers:
       - username: "eng-one"

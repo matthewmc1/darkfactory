@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "darkfactory-tasks": {
+      "args": [
+        "mcp-tasks"
+      ],
+      "command": "df"
+    }
+  }
+}

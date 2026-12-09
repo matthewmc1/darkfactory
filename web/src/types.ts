@@ -77,6 +77,7 @@ export interface IsolationManifest {
   rootless_docker_host?: string;
   scrubbed_env_keys: string[];
   approval_patterns: string[];
+  guard_hook_path?: string;
   scope_drift_files: string[];
   last_drift_check_at?: string;
   created_at: string;
@@ -99,6 +100,36 @@ export interface DriftCheckResp {
   changed_files: string[];
   scope_drift_files: string[];
   checked_at: string;
+}
+
+export interface CheckpointResp {
+  sha: string;
+  created: boolean;
+}
+
+export interface TeardownResp {
+  run_id: string;
+  worktree_removed: boolean;
+  compose_stopped: boolean;
+  state: string;
+}
+
+export interface RegisteredRepo {
+  id: string;
+  name: string;
+  local_path: string;
+  default_branch: string;
+  default_runner: 'claude-max' | 'gemini-ultra' | string;
+  owner_uid: number;
+  created_at: string;
+  git_valid: boolean;
+  has_pipeline: boolean;
+  head_sha?: string;
+  current_branch?: string;
+  active_runs: number;
+  linked_repos: string[];
+  guardrail_count: number;
+  compose_file?: string;
 }
 
 export interface SessionInspectResp {

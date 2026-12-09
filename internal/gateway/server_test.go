@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -241,5 +242,34 @@ func TestGatewayEndToEndTasksRunsApprovalsAndOwnerIsolation(t *testing.T) {
 	driftRec := doReq(http.MethodPost, "/api/v1/runs/"+spawned.ID+"/drift-check", map[string]any{})
 	if driftRec.Code != http.StatusOK || !bytes.Contains(driftRec.Body.Bytes(), []byte(`"scope_drift_files"`)) {
 		t.Fatalf("expected drift check response: %d %s", driftRec.Code, driftRec.Body.String())
+	}
+
+	// 10. Repository registry endpoints (register temp git repo -> list -> init -> delete).
+	tempRepo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(tempRepo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	regRec := doReq(http.MethodPost, "/api/v1/repos", map[string]any{
+		"name":       "org/demo-service",
+		"local_path": tempRepo,
+	})
+	if regRec.Code != http.StatusCreated {
+		t.Fatalf("register repo failed: %d %s", regRec.Code, regRec.Body.String())
+	}
+	var regResp struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(regRec.Body.Bytes(), &regResp)
+	listRepoRec := doReq(http.MethodGet, "/api/v1/repos", nil)
+	if listRepoRec.Code != http.StatusOK || !bytes.Contains(listRepoRec.Body.Bytes(), []byte("org/demo-service")) {
+		t.Fatalf("list repos failed: %d %s", listRepoRec.Code, listRepoRec.Body.String())
+	}
+	initRepoRec := doReq(http.MethodPost, "/api/v1/repos/"+regResp.ID+"/init", map[string]any{})
+	if initRepoRec.Code != http.StatusOK || !bytes.Contains(initRepoRec.Body.Bytes(), []byte("pipeline.yaml")) {
+		t.Fatalf("init repo failed: %d %s", initRepoRec.Code, initRepoRec.Body.String())
+	}
+	delRepoRec := doReq(http.MethodDelete, "/api/v1/repos/"+regResp.ID, nil)
+	if delRepoRec.Code != http.StatusOK {
+		t.Fatalf("delete repo failed: %d %s", delRepoRec.Code, delRepoRec.Body.String())
 	}
 }

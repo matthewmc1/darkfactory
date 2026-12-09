@@ -26,6 +26,7 @@ import (
 	"github.com/matthewmc1/darkfactory/internal/config"
 	"github.com/matthewmc1/darkfactory/internal/gateway"
 	"github.com/matthewmc1/darkfactory/internal/gitauth"
+	"github.com/matthewmc1/darkfactory/internal/harness"
 	"github.com/matthewmc1/darkfactory/internal/mux"
 	"github.com/matthewmc1/darkfactory/internal/mux/herdr"
 	"github.com/matthewmc1/darkfactory/internal/mux/tmux"
@@ -36,7 +37,7 @@ import (
 	"github.com/matthewmc1/darkfactory/internal/tasks"
 )
 
-var version = "0.3.0"
+var version = "0.4.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -74,6 +75,8 @@ func main() {
 		err = cmdSquash(args)
 	case "task":
 		err = cmdTask(args)
+	case "repo":
+		err = cmdRepo(args)
 	case "services":
 		err = cmdServices(args)
 	case "version", "--version", "-v":
@@ -103,7 +106,7 @@ Daemons & Local Desktop Mode:
 Diagnostics & Agent Bridges:
   df doctor  [--local] [--remote <url>]              Verify desktop & remote host prerequisites
   df init    [--dir .] [--service <name>] [--force]  Scaffold .darkfactory/pipeline.yaml, .mcp.json & AGENTS.md
-  df guard   --run <id> [--enforce] -- <cmd...>      Evaluate command against workload isolation & approval guardrails
+  df guard   --run <id> [--claude-hook] -- <cmd...>  Evaluate command against workload isolation & approval guardrails
   df mcp-tasks --db <path> --run-id <id>             Run authenticated darkfactory-tasks stdio MCP server
   df git-credential                                  Git credential helper (mints 1h branch-scoped tokens)
 
@@ -113,6 +116,7 @@ Engineer CLI (local or --remote https://<host>.<tailnet>.ts.net):
   df switch  --run <id> [--to claude-max|gemini-ultra]
   df squash  --run <id> --message "<commit msg>"
   df task    list | ready | create | claim | done
+  df repo    list | add --name <org/repo> --path <dir> | remove --id <id>
   df services                                        Show live Rootless Compose previews & staging health
 `)
 }
@@ -372,6 +376,13 @@ func cmdDev(args []string) error {
 		if _, err := os.Stat(filepath.Join(cwd, ".git")); err == nil {
 			localBrk.RepoMap["matthewmc1/darkfactory"] = cwd
 			localBrk.RepoMap[filepath.Base(cwd)] = cwd
+			_ = st.UpsertRepo(context.Background(), &store.RegisteredRepo{
+				Name:          "matthewmc1/darkfactory",
+				LocalPath:     cwd,
+				DefaultBranch: "main",
+				DefaultRunner: "claude-max",
+				OwnerUID:      uid,
+			})
 		}
 	}
 
@@ -912,10 +923,21 @@ func cmdGuard(args []string) error {
 	remote := fs.String("remote", "", "darkfactory gateway URL")
 	runID := fs.String("run", os.Getenv("DARKFACTORY_RUN_ID"), "active darkfactory run ID")
 	enforce := fs.Bool("enforce", true, "pause run into blocked_approval when guardrail matches")
+	claudeHook := fs.Bool("claude-hook", false, "read Claude Code PreToolUse JSON payload from stdin (exit 2 when blocked)")
 	_ = fs.Parse(args)
+
 	command := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if *claudeHook {
+		rawStdin, _ := io.ReadAll(io.LimitReader(os.Stdin, 256*1024))
+		_, parsedCmd, ok := harness.ParseClaudeHookStdin(rawStdin)
+		if !ok {
+			// Non-shell tool or empty payload -> allow cleanly.
+			return nil
+		}
+		command = parsedCmd
+	}
 	if *runID == "" || command == "" {
-		return fmt.Errorf("usage: df guard --run <run_id> [--enforce=true] -- <command...>")
+		return fmt.Errorf("usage: df guard --run <run_id> [--claude-hook] [--enforce=true] -- <command...>")
 	}
 	out, code, err := apiCall(http.MethodPost, apiBaseURL(*remote)+"/api/v1/runs/"+*runID+"/policy-check", map[string]any{
 		"command":      command,
@@ -924,7 +946,9 @@ func cmdGuard(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println(string(out))
+	if !*claudeHook {
+		fmt.Println(string(out))
+	}
 	if code >= 300 {
 		return fmt.Errorf("HTTP %d", code)
 	}
@@ -936,7 +960,60 @@ func cmdGuard(args []string) error {
 		} `json:"decision"`
 	}
 	if err := json.Unmarshal(out, &parsed); err == nil && parsed.Decision.RequiresApproval {
+		if *claudeHook {
+			fmt.Fprintf(os.Stderr, "darkfactory approval gate blocked command (%s) — awaiting human approval in darkfactory Inbox\n", parsed.Decision.Reason)
+			os.Exit(2)
+		}
 		return fmt.Errorf("command blocked by darkfactory approval gate: %s", parsed.Decision.Reason)
+	}
+	return nil
+}
+
+func cmdRepo(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: df repo list | add --name <org/repo> --path <dir> | remove --id <id>")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("repo "+sub, flag.ExitOnError)
+	remote := fs.String("remote", "", "darkfactory gateway URL")
+	name := fs.String("name", "", "canonical repo name (org/repo)")
+	localPath := fs.String("path", ".", "local git checkout path")
+	branch := fs.String("branch", "", "default base branch")
+	runner := fs.String("runner", "", "default model runner")
+	id := fs.String("id", "", "repository ID to remove")
+	_ = fs.Parse(args[1:])
+
+	base := apiBaseURL(*remote)
+	var (
+		out  []byte
+		code int
+		err  error
+	)
+	switch sub {
+	case "list":
+		out, code, err = apiCall(http.MethodGet, base+"/api/v1/repos", nil)
+	case "add":
+		absPath, _ := filepath.Abs(*localPath)
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/repos", map[string]string{
+			"name":           *name,
+			"local_path":     absPath,
+			"default_branch": *branch,
+			"default_runner": *runner,
+		})
+	case "remove":
+		if *id == "" {
+			return fmt.Errorf("--id is required")
+		}
+		out, code, err = apiCall(http.MethodDelete, base+"/api/v1/repos/"+*id, nil)
+	default:
+		return fmt.Errorf("unknown repo subcommand %q (expected list|add|remove)", sub)
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(out))
+	if code >= 300 {
+		return fmt.Errorf("HTTP %d", code)
 	}
 	return nil
 }

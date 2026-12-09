@@ -2,6 +2,7 @@ import {
   Bell,
   Command,
   Cpu,
+  FolderGit2,
   HardDrive,
   Inbox,
   KanbanSquare,
@@ -20,18 +21,20 @@ import type {
   Approval,
   ControlEvent,
   MeResponse,
+  RegisteredRepo,
   Run,
   ScopeLock,
   ServiceStatus,
   TaskItem,
 } from './types';
 import { InboxView } from './views/InboxView';
+import { ReposView } from './views/ReposView';
 import { ServicesView } from './views/ServicesView';
 import { SessionDetailView } from './views/SessionDetailView';
 import { SessionsView } from './views/SessionsView';
 import { TasksBoardView } from './views/TasksBoardView';
 
-type TabKey = 'inbox' | 'tasks' | 'sessions' | 'services';
+type TabKey = 'inbox' | 'tasks' | 'sessions' | 'services' | 'repos';
 
 export function App() {
   const [tab, setTab] = useState<TabKey>('inbox');
@@ -41,6 +44,7 @@ export function App() {
     mode: 'task' | 'run';
     parentId?: string;
     defaultRepo?: string;
+    defaultBranch?: string;
   } | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
 
@@ -50,19 +54,21 @@ export function App() {
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [locks, setLocks] = useState<ScopeLock[]>([]);
   const [services, setServices] = useState<ServiceStatus[]>([]);
+  const [repos, setRepos] = useState<RegisteredRepo[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
   const [pushState, setPushState] = useState<'idle' | 'enabled' | 'unsupported'>('idle');
   const lastEventIdRef = useRef<number>(0);
 
   const refreshAll = useCallback(async () => {
     try {
-      const [meData, runsData, approvalsData, tasksData, locksData, svcData] = await Promise.all([
+      const [meData, runsData, approvalsData, tasksData, locksData, svcData, reposData] = await Promise.all([
         api.me(),
         api.listRuns(),
         api.listApprovals(false),
         api.listTasks(),
         api.listScopeLocks(),
         api.listServices(false),
+        api.listRepos().catch(() => [] as RegisteredRepo[]),
       ]);
       setMe(meData);
       setRuns(runsData);
@@ -70,6 +76,7 @@ export function App() {
       setTasks(tasksData);
       setLocks(locksData);
       setServices(svcData);
+      setRepos(reposData);
     } catch {
       // Views show specific operational errors on interaction.
     }
@@ -163,6 +170,7 @@ export function App() {
     { key: 'tasks', label: 'Tasks', icon: KanbanSquare, badge: tasks.filter((t) => t.status === 'planned').length },
     { key: 'sessions', label: 'Sessions', icon: Cpu, badge: runs.filter((r) => r.state === 'working').length },
     { key: 'services', label: 'Services', icon: Server, badge: services.length },
+    { key: 'repos', label: 'Repos', icon: FolderGit2, badge: repos.length },
   ];
 
   const openRun = (runId: string) => {
@@ -358,12 +366,27 @@ export function App() {
               onRefresh={() => void refreshAll()}
             />
           )}
+
+          {tab === 'repos' && (
+            <ReposView
+              repos={repos}
+              readOnly={Boolean(readOnly)}
+              onRefresh={() => void refreshAll()}
+              onLaunchWorktree={(repo) =>
+                setModalState({
+                  mode: 'run',
+                  defaultRepo: repo.name,
+                  defaultBranch: repo.default_branch,
+                })
+              }
+            />
+          )}
         </main>
 
         {/* Mobile Bottom Tab Bar */}
         <nav
           aria-label="Mobile navigation"
-          className="safe-pb fixed right-0 bottom-0 left-0 z-30 grid grid-cols-4 border-t border-[#e5e3dc] bg-white/95 px-2 pt-1.5 backdrop-blur-md md:hidden"
+          className="safe-pb fixed right-0 bottom-0 left-0 z-30 grid grid-cols-5 border-t border-[#e5e3dc] bg-white/95 px-1.5 pt-1.5 backdrop-blur-md md:hidden"
         >
           {navItems.map((item) => {
             const Icon = item.icon;
@@ -398,6 +421,8 @@ export function App() {
           mode={modalState.mode}
           parentId={modalState.parentId}
           defaultRepo={modalState.defaultRepo}
+          defaultBranch={modalState.defaultBranch}
+          repos={repos}
           onClose={() => setModalState(null)}
           onCreated={() => void refreshAll()}
         />

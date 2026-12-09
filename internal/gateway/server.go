@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -67,6 +70,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/runs/{id}", s.withWriteAuth(s.handleDeleteRun))
 	mux.HandleFunc("POST /api/v1/runs/{id}/switch-model", s.withWriteAuth(s.handleSwitchModel))
 	mux.HandleFunc("POST /api/v1/runs/{id}/squash", s.withWriteAuth(s.handleSquash))
+	mux.HandleFunc("POST /api/v1/runs/{id}/checkpoint", s.withWriteAuth(s.handleRunCheckpoint))
+	mux.HandleFunc("POST /api/v1/runs/{id}/teardown", s.withWriteAuth(s.handleRunTeardown))
 	mux.HandleFunc("POST /api/v1/runs/{id}/policy-check", s.withWriteAuth(s.handleRunPolicyCheck))
 	mux.HandleFunc("POST /api/v1/runs/{id}/drift-check", s.withWriteAuth(s.handleRunDriftCheck))
 	mux.HandleFunc("GET /api/v1/runs/{id}/shares", s.withWriteAuth(s.handleListShares))
@@ -102,6 +107,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/services/{project}/up", s.withWriteAuth(s.handleServiceUp))
 	mux.HandleFunc("POST /api/v1/services/{project}/down", s.withWriteAuth(s.handleServiceDown))
 	mux.HandleFunc("POST /api/v1/services/{project}/restart", s.withWriteAuth(s.handleServiceRestart))
+
+	// Host-Registered Repositories & Pipeline Scaffolding.
+	mux.HandleFunc("GET /api/v1/repos", s.withAuth(s.handleListRepos))
+	mux.HandleFunc("POST /api/v1/repos", s.withWriteAuth(s.handleRegisterRepo))
+	mux.HandleFunc("DELETE /api/v1/repos/{id}", s.withWriteAuth(s.handleDeleteRepo))
+	mux.HandleFunc("POST /api/v1/repos/{id}/init", s.withWriteAuth(s.handleInitRepo))
 
 	// Redacted Native PWA Web Push (VAPID).
 	mux.HandleFunc("GET /api/v1/push/vapid-key", s.withAuth(s.handleVAPIDKey))
@@ -451,6 +462,61 @@ func (s *Server) handleRunDriftCheck(w http.ResponseWriter, r *http.Request, p a
 	}
 	res, err := brk.CheckRunDrift(r.Context(), id)
 	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleRunCheckpoint(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	id := r.PathValue("id")
+	run, err := s.Store.GetRun(r.Context(), id)
+	if err != nil || run.OwnerUID != p.UID {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "run not found or forbidden"})
+		return
+	}
+	var body struct {
+		Note string `json:"note"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	brk, err := s.ResolveBroker(p)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+		return
+	}
+	res, err := brk.CreateCheckpoint(r.Context(), id, body.Note)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleRunTeardown(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	id := r.PathValue("id")
+	run, err := s.Store.GetRun(r.Context(), id)
+	if err != nil || run.OwnerUID != p.UID {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "run not found or forbidden"})
+		return
+	}
+	var body struct {
+		Force bool `json:"force"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	brk, err := s.ResolveBroker(p)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+		return
+	}
+	res, err := brk.TeardownRun(r.Context(), id, body.Force)
+	if err != nil {
+		if strings.Contains(err.Error(), "worktree_dirty:") {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error": err.Error(),
+				"dirty": true,
+			})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -1089,4 +1155,168 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+type repoStatusDTO struct {
+	store.RegisteredRepo
+	GitValid       bool     `json:"git_valid"`
+	HasPipeline    bool     `json:"has_pipeline"`
+	HeadSHA        string   `json:"head_sha,omitempty"`
+	CurrentBranch  string   `json:"current_branch,omitempty"`
+	ActiveRuns     int      `json:"active_runs"`
+	LinkedRepos    []string `json:"linked_repos"`
+	GuardrailCount int      `json:"guardrail_count"`
+	ComposeFile    string   `json:"compose_file,omitempty"`
+}
+
+func (s *Server) enrichRepo(r store.RegisteredRepo, runs []store.Run) repoStatusDTO {
+	dto := repoStatusDTO{
+		RegisteredRepo: r,
+		LinkedRepos:    []string{},
+	}
+	if st, err := os.Stat(filepath.Join(r.LocalPath, ".git")); err == nil && (st.IsDir() || st.Mode().IsRegular()) {
+		dto.GitValid = true
+		if out, err := exec.Command("git", "-C", r.LocalPath, "rev-parse", "--short", "HEAD").Output(); err == nil {
+			dto.HeadSHA = strings.TrimSpace(string(out))
+		}
+		if out, err := exec.Command("git", "-C", r.LocalPath, "rev-parse", "--abbrev-ref", "HEAD").Output(); err == nil {
+			dto.CurrentBranch = strings.TrimSpace(string(out))
+		}
+	}
+	if _, err := os.Stat(filepath.Join(r.LocalPath, ".darkfactory", "pipeline.yaml")); err == nil {
+		dto.HasPipeline = true
+	}
+	if pCfg, err := config.LoadPipelineConfig(r.LocalPath, r.Name); err == nil {
+		dto.ComposeFile = pCfg.Compose.File
+		dto.GuardrailCount = len(pCfg.Guardrails.RequireApprovalPatterns)
+		for _, lr := range pCfg.Worktree.LinkedRepos {
+			dto.LinkedRepos = append(dto.LinkedRepos, lr.Repo)
+		}
+	}
+	for _, run := range runs {
+		if run.Repo == r.Name && run.State != "completed" && run.State != "stopped" && run.State != "failed" {
+			dto.ActiveRuns++
+		}
+	}
+	return dto
+}
+
+func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	repos, err := s.Store.ListRepos(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	runs, _ := s.Store.ListAllActiveRuns(r.Context())
+	out := make([]repoStatusDTO, 0, len(repos))
+	for _, repo := range repos {
+		out = append(out, s.enrichRepo(repo, runs))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"repos": out})
+}
+
+func (s *Server) handleRegisterRepo(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	var body struct {
+		Name          string `json:"name"`
+		LocalPath     string `json:"local_path"`
+		DefaultBranch string `json:"default_branch"`
+		DefaultRunner string `json:"default_runner"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
+		return
+	}
+	absPath, err := filepath.Abs(strings.TrimSpace(body.LocalPath))
+	if err != nil || strings.TrimSpace(body.LocalPath) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "local_path is required"})
+		return
+	}
+	if _, err := os.Stat(filepath.Join(absPath, ".git")); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("path %q is not a Git repository (.git not found)", absPath)})
+		return
+	}
+	name := strings.TrimSpace(body.Name)
+	if name == "" {
+		name = filepath.Base(absPath)
+	}
+	pCfg, _ := config.LoadPipelineConfig(absPath, name)
+	branch := strings.TrimSpace(body.DefaultBranch)
+	if branch == "" {
+		branch = pCfg.Worktree.DefaultBaseBranch
+	}
+	runner := strings.TrimSpace(body.DefaultRunner)
+	if runner == "" {
+		runner = pCfg.Models.Default
+	}
+	rec := &store.RegisteredRepo{
+		Name:          name,
+		LocalPath:     absPath,
+		DefaultBranch: branch,
+		DefaultRunner: runner,
+		OwnerUID:      p.UID,
+	}
+	if err := s.Store.UpsertRepo(r.Context(), rec); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	_ = s.Store.WriteAudit(store.AuditEntry{
+		ActorUID: p.UID,
+		Actor:    p.TailscaleLogin,
+		Action:   "repo.registered",
+		TargetID: rec.ID,
+		Metadata: map[string]any{"name": rec.Name, "local_path": rec.LocalPath},
+	})
+	runs, _ := s.Store.ListAllActiveRuns(r.Context())
+	writeJSON(w, http.StatusCreated, s.enrichRepo(*rec, runs))
+}
+
+func (s *Server) handleDeleteRepo(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	id := r.PathValue("id")
+	if err := s.Store.DeleteRepo(r.Context(), id); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	_ = s.Store.WriteAudit(store.AuditEntry{
+		ActorUID: p.UID,
+		Actor:    p.TailscaleLogin,
+		Action:   "repo.removed",
+		TargetID: id,
+	})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleInitRepo(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	id := r.PathValue("id")
+	rec, err := s.Store.GetRepoByID(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "repository not found"})
+		return
+	}
+	var body struct {
+		Force bool `json:"force"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	res, err := config.ScaffoldRepo(config.ScaffoldOptions{
+		Dir:           rec.LocalPath,
+		ServiceName:   filepath.Base(rec.Name),
+		BaseBranch:    rec.DefaultBranch,
+		DefaultRunner: rec.DefaultRunner,
+		Force:         body.Force,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	_ = s.Store.WriteAudit(store.AuditEntry{
+		ActorUID: p.UID,
+		Actor:    p.TailscaleLogin,
+		Action:   "repo.initialized",
+		TargetID: rec.ID,
+		Metadata: map[string]any{"created": res.Created, "skipped": res.Skipped},
+	})
+	runs, _ := s.Store.ListAllActiveRuns(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"scaffold": res,
+		"repo":     s.enrichRepo(rec, runs),
+	})
 }

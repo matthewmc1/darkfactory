@@ -200,6 +200,7 @@ func (s *Store) migrate() error {
 	}{
 		{1, "migrations/001_init.sql"},
 		{2, "migrations/002_service_probes.sql"},
+		{3, "migrations/003_repos.sql"},
 	}
 	for _, m := range migrations {
 		raw, err := migrationsFS.ReadFile(m.file)
@@ -959,4 +960,101 @@ func (s *Store) ListShareLinksByRun(ctx context.Context, runID string, ownerUID 
 		out = append(out, l)
 	}
 	return out, rows.Err()
+}
+
+// RegisteredRepo represents a host-registered Git repository eligible for isolated worktree runs.
+type RegisteredRepo struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	LocalPath     string `json:"local_path"`
+	DefaultBranch string `json:"default_branch"`
+	DefaultRunner string `json:"default_runner"`
+	OwnerUID      int    `json:"owner_uid"`
+	CreatedAt     string `json:"created_at"`
+}
+
+// UpsertRepo registers or updates a local Git repository in the shared host registry.
+func (s *Store) UpsertRepo(ctx context.Context, r *RegisteredRepo) error {
+	if r.ID == "" {
+		r.ID = NewID("repo")
+	}
+	if r.DefaultBranch == "" {
+		r.DefaultBranch = "main"
+	}
+	if r.DefaultRunner == "" {
+		r.DefaultRunner = "claude-max"
+	}
+	if r.CreatedAt == "" {
+		r.CreatedAt = NowUTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO registered_repos(id, name, local_path, default_branch, default_runner, owner_uid, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(name) DO UPDATE SET
+			local_path = excluded.local_path,
+			default_branch = excluded.default_branch,
+			default_runner = excluded.default_runner`,
+		r.ID, r.Name, r.LocalPath, r.DefaultBranch, r.DefaultRunner, r.OwnerUID, r.CreatedAt,
+	)
+	if err != nil {
+		return err
+	}
+	saved, err := s.GetRepoByName(ctx, r.Name)
+	if err == nil {
+		*r = saved
+	}
+	return nil
+}
+
+// GetRepoByName looks up a registered repository by canonical name (e.g. org/billing-api).
+func (s *Store) GetRepoByName(ctx context.Context, name string) (RegisteredRepo, error) {
+	var r RegisteredRepo
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, name, local_path, default_branch, default_runner, owner_uid, created_at
+		FROM registered_repos WHERE name = ?`, name).
+		Scan(&r.ID, &r.Name, &r.LocalPath, &r.DefaultBranch, &r.DefaultRunner, &r.OwnerUID, &r.CreatedAt)
+	return r, err
+}
+
+// GetRepoByID looks up a registered repository by ID.
+func (s *Store) GetRepoByID(ctx context.Context, id string) (RegisteredRepo, error) {
+	var r RegisteredRepo
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, name, local_path, default_branch, default_runner, owner_uid, created_at
+		FROM registered_repos WHERE id = ?`, id).
+		Scan(&r.ID, &r.Name, &r.LocalPath, &r.DefaultBranch, &r.DefaultRunner, &r.OwnerUID, &r.CreatedAt)
+	return r, err
+}
+
+// ListRepos returns all host-registered repositories ordered by name.
+func (s *Store) ListRepos(ctx context.Context) ([]RegisteredRepo, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, local_path, default_branch, default_runner, owner_uid, created_at
+		FROM registered_repos ORDER BY name ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RegisteredRepo
+	for rows.Next() {
+		var r RegisteredRepo
+		if err := rows.Scan(&r.ID, &r.Name, &r.LocalPath, &r.DefaultBranch, &r.DefaultRunner, &r.OwnerUID, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// DeleteRepo removes a registered repository by ID.
+func (s *Store) DeleteRepo(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM registered_repos WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return errors.New("repository not found")
+	}
+	return nil
 }

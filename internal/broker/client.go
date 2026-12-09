@@ -94,6 +94,18 @@ func (c *UnixClient) SquashWIP(ctx context.Context, req SquashReq) (string, erro
 	return res.SHA, err
 }
 
+func (c *UnixClient) CreateCheckpoint(ctx context.Context, runID, note string) (CheckpointResp, error) {
+	var res CheckpointResp
+	err := c.postJSON(ctx, "/rpc/checkpoint", map[string]string{"run_id": runID, "note": note}, &res)
+	return res, err
+}
+
+func (c *UnixClient) TeardownRun(ctx context.Context, runID string, force bool) (TeardownResp, error) {
+	var res TeardownResp
+	err := c.postJSON(ctx, "/rpc/teardown", map[string]any{"run_id": runID, "force": force}, &res)
+	return res, err
+}
+
 func (c *UnixClient) EvaluateCommand(ctx context.Context, runID, command string, enforceGate bool) (PolicyCheckResp, error) {
 	var res PolicyCheckResp
 	err := c.postJSON(ctx, "/rpc/policy-check", map[string]any{

@@ -1,11 +1,14 @@
 import { X } from 'lucide-react';
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { api } from '../api';
+import type { RegisteredRepo } from '../types';
 
 interface NewTaskModalProps {
   mode: 'task' | 'run';
   parentId?: string;
   defaultRepo?: string;
+  defaultBranch?: string;
+  repos?: RegisteredRepo[];
   onClose: () => void;
   onCreated: () => void;
 }
@@ -14,6 +17,8 @@ export function NewTaskModal({
   mode,
   parentId,
   defaultRepo = 'org/billing-api',
+  defaultBranch = 'main',
+  repos = [],
   onClose,
   onCreated,
 }: NewTaskModalProps) {
@@ -24,12 +29,20 @@ export function NewTaskModal({
   const [deps, setDeps] = useState(parentId ?? '');
   const [labels, setLabels] = useState(parentId ? 'subtask' : 'backend');
   const [runner, setRunner] = useState<'claude-max' | 'gemini-ultra'>('claude-max');
-  const [baseBranch, setBaseBranch] = useState('main');
+  const [baseBranch, setBaseBranch] = useState(defaultBranch);
   const [backend, setBackend] = useState('');
   const [isolateNetwork, setIsolateNetwork] = useState(false);
   const [priority, setPriority] = useState(1);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -83,7 +96,7 @@ export function NewTaskModal({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg rounded-t-2xl border border-[#d4d1c7] bg-white p-5 shadow-[0_24px_60px_rgba(17,17,16,0.16)] sm:rounded-xl"
+        className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-[#d4d1c7] bg-white p-5 shadow-[0_24px_60px_rgba(17,17,16,0.16)] sm:rounded-xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-4 flex items-center justify-between border-b border-[#e5e3dc] pb-3">
@@ -123,6 +136,30 @@ export function NewTaskModal({
               onChange={(e) => setRepo(e.target.value)}
               className="font-mono-code w-full rounded-lg border border-[#d4d1c7] bg-[#faf9f6] px-3 py-2 text-xs text-[#111110] focus:border-[#111110] focus:bg-white focus:outline-none"
             />
+            {repos.length > 0 && (
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {repos.map((r) => (
+                  <button
+                    key={r.id}
+                    type="button"
+                    onClick={() => {
+                      setRepo(r.name);
+                      setBaseBranch(r.default_branch || 'main');
+                      if (r.default_runner === 'gemini-ultra' || r.default_runner === 'claude-max') {
+                        setRunner(r.default_runner);
+                      }
+                    }}
+                    className={`font-mono-code rounded border px-2 py-0.5 text-[10px] transition ${
+                      repo === r.name
+                        ? 'border-[#111110] bg-[#111110] text-[#faf9f6]'
+                        : 'border-[#e5e3dc] bg-white text-[#57554e] hover:border-[#111110]'
+                    }`}
+                  >
+                    {r.name}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           <div>

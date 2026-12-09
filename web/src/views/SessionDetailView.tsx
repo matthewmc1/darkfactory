@@ -38,6 +38,7 @@ export function SessionDetailView({ runId, readOnly, onBack, onRefresh }: Sessio
   const [squashMsg, setSquashMsg] = useState('');
   const [policyCmd, setPolicyCmd] = useState('');
   const [policyResult, setPolicyResult] = useState<PolicyCheckResp | null>(null);
+  const [teardownDirty, setTeardownDirty] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [latestShareURL, setLatestShareURL] = useState('');
   const [notice, setNotice] = useState('');
@@ -211,6 +212,49 @@ export function SessionDetailView({ runId, readOnly, onBack, onRefresh }: Sessio
       onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Drift check failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCheckpoint = async () => {
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await api.checkpointRun(runId, 'manual');
+      setTeardownDirty(false);
+      setNotice(
+        res.created
+          ? `Created reversible WIP checkpoint ${res.sha}.`
+          : 'Working tree is already clean — no new WIP checkpoint needed.',
+      );
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Checkpoint failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTeardown = async (force: boolean) => {
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await api.teardownRun(runId, force);
+      setTeardownDirty(false);
+      setNotice(
+        `Worktree teardown complete (worktree removed: ${res.worktree_removed ? 'yes' : 'no'}, state: ${res.state}).`,
+      );
+      await load();
+      onRefresh();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Teardown failed';
+      if (msg.includes('worktree_dirty')) {
+        setTeardownDirty(true);
+      }
+      setError(msg);
     } finally {
       setBusy(false);
     }
@@ -453,13 +497,13 @@ export function SessionDetailView({ runId, readOnly, onBack, onRefresh }: Sessio
       {/* Tab 2: Unified Diff, Commits & WIP Squash */}
       {subTab === 'diff' && (
         <div className="space-y-4">
-          {!readOnly && (wipCount > 0 || (data.commits?.length ?? 0) > 0) && (
+          {!readOnly && (
             <form
               onSubmit={handleSquash}
               className="flex flex-col gap-2 rounded-xl border border-[#e5e3dc] bg-white p-3.5 sm:flex-row sm:items-center"
             >
               <div className="text-xs font-medium text-[#111110]">
-                Squash branch commits {wipCount > 0 ? `(${wipCount} WIP checkpoint)` : ''}
+                Branch commits {wipCount > 0 ? `(${wipCount} WIP)` : ''}
               </div>
               <input
                 value={squashMsg}
@@ -467,13 +511,23 @@ export function SessionDetailView({ runId, readOnly, onBack, onRefresh }: Sessio
                 placeholder="feat: clean PR commit message"
                 className="flex-1 rounded-lg border border-[#d4d1c7] bg-[#faf9f6] px-3 py-1.5 text-xs text-[#111110] focus:border-[#111110] focus:bg-white focus:outline-none"
               />
-              <button
-                type="submit"
-                disabled={busy || !squashMsg.trim()}
-                className="rounded-lg bg-[#111110] px-3 py-1.5 text-xs font-medium text-[#faf9f6] disabled:opacity-50"
-              >
-                Squash WIP
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleCheckpoint()}
+                  className="min-h-[38px] whitespace-nowrap rounded-lg border border-[#d4d1c7] bg-white px-3 py-1.5 text-xs font-medium text-[#111110] hover:bg-[#f3f2ec] disabled:opacity-50 sm:min-h-0"
+                >
+                  Checkpoint WIP
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy || !squashMsg.trim()}
+                  className="min-h-[38px] whitespace-nowrap rounded-lg bg-[#111110] px-3 py-1.5 text-xs font-medium text-[#faf9f6] disabled:opacity-50 sm:min-h-0"
+                >
+                  Squash WIP
+                </button>
+              </div>
             </form>
           )}
 
@@ -638,6 +692,12 @@ export function SessionDetailView({ runId, readOnly, onBack, onRefresh }: Sessio
                       {data.isolation.rootless_docker_host || 'No rootless socket detected (host docker.sock blocked)'}
                     </div>
                   </div>
+                  <div>
+                    <div className="text-[11px] text-[#8a877f]">Native PreToolUse Guard Hook</div>
+                    <div className="font-mono-code mt-0.5 break-all text-[11px] text-[#0e6b44]">
+                      {data.isolation.guard_hook_path || '.claude/settings.local.json (wired on isolated spawn)'}
+                    </div>
+                  </div>
                 </div>
 
                 <div className="space-y-3 rounded-xl border border-[#e5e3dc] bg-white p-4 text-xs">
@@ -744,6 +804,48 @@ export function SessionDetailView({ runId, readOnly, onBack, onRefresh }: Sessio
                   </div>
                 )}
               </div>
+
+              {/* Safe Worktree Teardown */}
+              {!readOnly && (
+                <div className="flex flex-col justify-between gap-3 rounded-xl border border-[#e5e3dc] bg-white p-4 text-xs sm:flex-row sm:items-center">
+                  <div>
+                    <div className="font-semibold text-[#111110]">Safe Worktree &amp; Compose Teardown</div>
+                    <p className="mt-0.5 text-[11px] text-[#57554e]">
+                      Halts the session and Compose stack, releases ports {data.isolation.port_base}–{data.isolation.port_end}, and removes the Git worktree (refusing dirty trees unless forced).
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {teardownDirty && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleCheckpoint()}
+                          className="min-h-[38px] whitespace-nowrap rounded-lg border border-[#d4d1c7] bg-white px-3 py-1.5 text-xs font-medium text-[#111110] hover:bg-[#f3f2ec] sm:min-h-0"
+                        >
+                          Checkpoint WIP First
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleTeardown(true)}
+                          className="min-h-[38px] whitespace-nowrap rounded-lg bg-[#b91c1c] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#991b1b] sm:min-h-0"
+                        >
+                          Force Teardown
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleTeardown(false)}
+                      className="min-h-[38px] whitespace-nowrap rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3 py-1.5 text-xs font-medium text-[#b91c1c] hover:bg-[#fee2e2] disabled:opacity-50 sm:min-h-0"
+                    >
+                      Tear Down Worktree
+                    </button>
+                  </div>
+                </div>
+              )}
             </>
           ) : (
             <div className="rounded-xl border border-[#e5e3dc] bg-white p-6 text-center text-xs text-[#8a877f]">
