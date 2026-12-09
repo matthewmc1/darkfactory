@@ -1,10 +1,17 @@
 import type {
+  ActionableInsight,
   Approval,
+  BlueprintSpec,
   CheckpointResp,
   DriftCheckResp,
+  FactoryProject,
   MeResponse,
   PolicyCheckResp,
+  ProjectADR,
+  ProjectIssue,
   RegisteredRepo,
+  Rollout,
+  RolloutEvent,
   Run,
   ScopeLock,
   ServiceStatus,
@@ -236,6 +243,185 @@ export const api = {
     request<{ ok: boolean }>(`/api/v1/services/${encodeURIComponent(project)}/down`, { method: 'POST' }),
   restartService: (project: string) =>
     request<{ ok: boolean }>(`/api/v1/services/${encodeURIComponent(project)}/restart`, { method: 'POST' }),
+
+  // Factory Projects, Architecture Decisions, GitHub Sync, Parallel Waves, Rollouts & Insights
+  listBlueprints: () =>
+    request<{ blueprints: BlueprintSpec[] }>('/api/v1/projects/blueprints').then((r) => r.blueprints),
+  listProjects: () =>
+    request<{ projects: FactoryProject[] }>('/api/v1/projects').then((r) => r.projects),
+  createProject: (payload: {
+    create_new: boolean;
+    name: string;
+    display_name?: string;
+    github_repo?: string;
+    local_path?: string;
+    default_branch?: string;
+    default_runner?: string;
+    blueprint?: string;
+    direction_markdown?: string;
+    design_standards?: string;
+    guardrail_profile?: string;
+    preferred_backend?: string;
+    max_parallel_runs?: number;
+    rollout_stages?: string[];
+    compose_file?: string;
+    initial_adr_title?: string;
+    initial_adr_context?: string;
+    initial_adr_decision?: string;
+    seed_starter_tasks?: boolean;
+    create_initial_rollout?: boolean;
+    health_url?: string;
+  }) =>
+    request<{
+      project: FactoryProject;
+      scaffold: { created: string[]; skipped: string[] };
+      created_tasks?: TaskItem[];
+      rollout?: Rollout;
+    }>('/api/v1/projects', { method: 'POST', body: JSON.stringify(payload) }),
+  updateProject: (
+    id: string,
+    payload: {
+      display_name?: string;
+      github_repo?: string;
+      direction_markdown?: string;
+      design_standards?: string;
+      guardrail_profile?: string;
+      preferred_backend?: string;
+      max_parallel_runs?: number;
+      sync_files?: boolean;
+    },
+  ) =>
+    request<RegisteredRepo>(`/api/v1/projects/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  syncProjectArchitecture: (id: string) =>
+    request<{ ok: boolean; updated: string[]; repo: string }>(
+      `/api/v1/projects/${encodeURIComponent(id)}/sync-architecture`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  launchParallelWave: (
+    projectId: string,
+    payload: {
+      task_ids?: string[];
+      max_tasks?: number;
+      backend?: string;
+      runner_strategy?: 'balanced' | 'claude-max' | 'gemini-ultra';
+      isolate_network?: boolean;
+    },
+  ) =>
+    request<{
+      launched: Run[];
+      skipped: Array<{ task_id: string; reason: string }>;
+      backend: string;
+      strategy: string;
+    }>(`/api/v1/projects/${encodeURIComponent(projectId)}/waves/launch`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  listProjectADRs: (projectId: string) =>
+    request<{ adrs: ProjectADR[] }>(`/api/v1/projects/${encodeURIComponent(projectId)}/adrs`).then(
+      (r) => r.adrs,
+    ),
+  createProjectADR: (
+    projectId: string,
+    payload: {
+      title: string;
+      status?: string;
+      context_markdown?: string;
+      decision_markdown?: string;
+      guardrails?: string[];
+      design_rules?: string[];
+      sync_files?: boolean;
+    },
+  ) =>
+    request<ProjectADR>(`/api/v1/projects/${encodeURIComponent(projectId)}/adrs`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateADR: (
+    id: string,
+    payload: {
+      status?: string;
+      title?: string;
+      decision_markdown?: string;
+      guardrails?: string[];
+      design_rules?: string[];
+      sync_files?: boolean;
+    },
+  ) =>
+    request<{ adr: ProjectADR; synced_files?: string[] }>(`/api/v1/adrs/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteADR: (id: string) =>
+    request<{ ok: boolean }>(`/api/v1/adrs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  listProjectIssues: (projectId: string) =>
+    request<{ issues: ProjectIssue[] }>(`/api/v1/projects/${encodeURIComponent(projectId)}/issues`).then(
+      (r) => r.issues,
+    ),
+  createProjectIssue: (
+    projectId: string,
+    payload: {
+      github_number?: number;
+      title: string;
+      body_markdown?: string;
+      priority?: number;
+      labels?: string[];
+      html_url?: string;
+    },
+  ) =>
+    request<ProjectIssue>(`/api/v1/projects/${encodeURIComponent(projectId)}/issues`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteProjectIssue: (id: string) =>
+    request<{ ok: boolean }>(`/api/v1/issues/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  syncGitHubIssues: (projectId: string) =>
+    request<{ synced: number; repo: string; issues: ProjectIssue[] }>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/github/sync`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  promoteIssueToTask: (issueId: string, scopePaths?: string[]) =>
+    request<{ task: TaskItem; issue_id: string }>(`/api/v1/issues/${encodeURIComponent(issueId)}/promote-task`, {
+      method: 'POST',
+      body: JSON.stringify({ scope_paths: scopePaths }),
+    }),
+
+  listRollouts: (repo?: string) =>
+    request<{ rollouts: Rollout[] }>(
+      repo ? `/api/v1/rollouts?repo=${encodeURIComponent(repo)}` : '/api/v1/rollouts',
+    ).then((r) => r.rollouts),
+  createRollout: (payload: {
+    repo_name: string;
+    version: string;
+    stage?: string;
+    commit_sha?: string;
+    summary?: string;
+    linked_task_ids?: string[];
+    pr_urls?: string[];
+  }) => request<Rollout>('/api/v1/rollouts', { method: 'POST', body: JSON.stringify(payload) }),
+  advanceRollout: (id: string, targetStage?: string, note?: string) =>
+    request<Rollout>(`/api/v1/rollouts/${encodeURIComponent(id)}/advance`, {
+      method: 'POST',
+      body: JSON.stringify({ target_stage: targetStage, note }),
+    }),
+  rollbackRollout: (id: string, note?: string) =>
+    request<Rollout>(`/api/v1/rollouts/${encodeURIComponent(id)}/rollback`, {
+      method: 'POST',
+      body: JSON.stringify({ note }),
+    }),
+  listRolloutTimeline: (repo?: string) =>
+    request<{ events: RolloutEvent[] }>(
+      repo ? `/api/v1/rollouts/timeline?repo=${encodeURIComponent(repo)}` : '/api/v1/rollouts/timeline',
+    ).then((r) => r.events),
+
+  listInsights: (repo?: string) =>
+    request<{ insights: ActionableInsight[] }>(
+      repo ? `/api/v1/insights?repo=${encodeURIComponent(repo)}` : '/api/v1/insights',
+    ).then((r) => r.insights),
 
   // Push
   getVAPIDKey: () => request<{ public_key: string }>('/api/v1/push/vapid-key'),

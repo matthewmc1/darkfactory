@@ -122,6 +122,16 @@ export interface RegisteredRepo {
   default_runner: 'claude-max' | 'gemini-ultra' | string;
   owner_uid: number;
   created_at: string;
+  display_name?: string;
+  github_repo?: string;
+  blueprint?: string;
+  direction_markdown?: string;
+  design_standards?: string;
+  guardrail_profile?: 'strict' | 'standard' | 'exploratory' | string;
+  preferred_backend?: 'herdr' | 'tmux' | string;
+  max_parallel_runs?: number;
+  rollout_stages?: string[];
+  updated_at?: string;
   git_valid: boolean;
   has_pipeline: boolean;
   head_sha?: string;
@@ -130,6 +140,132 @@ export interface RegisteredRepo {
   linked_repos: string[];
   guardrail_count: number;
   compose_file?: string;
+}
+
+export interface BlueprintSpec {
+  id: string;
+  label: string;
+  summary: string;
+  design_standards: string;
+  adr_title: string;
+  adr_context: string;
+  adr_decision: string;
+  adr_guardrails: string[];
+  adr_design_rules: string[];
+  compose_file?: string;
+  starter_tasks: Array<{
+    title: string;
+    spec_markdown: string;
+    priority: number;
+    labels: string[];
+    scope_paths: string[];
+  }>;
+}
+
+export interface ProjectADR {
+  id: string;
+  repo_id: string;
+  repo_name: string;
+  number: number;
+  title: string;
+  status: 'proposed' | 'accepted' | 'superseded' | string;
+  context_markdown: string;
+  decision_markdown: string;
+  guardrails: string[];
+  design_rules: string[];
+  author_login: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectIssue {
+  id: string;
+  repo_id: string;
+  repo_name: string;
+  github_number: number;
+  title: string;
+  body_markdown: string;
+  state: 'open' | 'closed' | string;
+  priority: number;
+  labels: string[];
+  html_url?: string;
+  linked_task_id?: string;
+  source: 'github' | 'manual' | string;
+  updated_at: string;
+}
+
+export interface Rollout {
+  id: string;
+  repo_name: string;
+  version: string;
+  stage: 'preview' | 'staging' | 'production' | string;
+  status: 'planned' | 'rolling_out' | 'verifying' | 'live' | 'degraded' | 'rolled_back' | string;
+  commit_sha?: string;
+  summary: string;
+  linked_task_ids: string[];
+  pr_urls: string[];
+  health_snapshot: {
+    healthy_services?: number;
+    degraded_services?: number;
+    avg_latency_ms?: number;
+    captured_at?: string;
+  };
+  created_by_login: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RolloutEvent {
+  id: number;
+  rollout_id: string;
+  repo_name: string;
+  stage: string;
+  event_type: string;
+  actor_login: string;
+  note: string;
+  metrics: {
+    healthy_services?: number;
+    degraded_services?: number;
+    avg_latency_ms?: number;
+  };
+  created_at: string;
+}
+
+export interface FactoryProject extends RegisteredRepo {
+  has_architecture_md: boolean;
+  adr_total: number;
+  adr_accepted: number;
+  adr_proposed: number;
+  open_issues: number;
+  tasks_total: number;
+  tasks_planned: number;
+  tasks_in_progress: number;
+  tasks_done: number;
+  ready_wave_task_ids: string[];
+  latest_rollout?: Rollout;
+  healthy_services: number;
+  total_services: number;
+}
+
+export interface ActionableInsight {
+  id: string;
+  severity: 'critical' | 'opportunity' | 'warning' | 'info' | string;
+  category: string;
+  repo?: string;
+  title: string;
+  detail: string;
+  action_kind:
+    | 'open_inbox'
+    | 'launch_wave'
+    | 'promote_rollout'
+    | 'promote_issue'
+    | 'accept_adr'
+    | 'sync_architecture'
+    | 'open_services'
+    | 'open_task'
+    | string;
+  action_label: string;
+  action_payload?: Record<string, unknown>;
 }
 
 export interface SessionInspectResp {
@@ -205,6 +341,9 @@ export interface TaskItem {
   lease_expires_at?: string;
   branch?: string;
   pr_url?: string;
+  github_issue_number?: number;
+  github_issue_url?: string;
+  adr_ids?: string[];
   created_by_login: string;
   created_at: string;
   updated_at: string;

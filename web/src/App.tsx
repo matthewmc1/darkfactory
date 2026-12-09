@@ -7,6 +7,7 @@ import {
   Inbox,
   KanbanSquare,
   Plus,
+  Rocket,
   Server,
   ShieldCheck,
   Wifi,
@@ -16,30 +17,35 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, wsURL } from './api';
 import { BrandMark } from './components/BrandMark';
 import { CommandPalette } from './components/CommandPalette';
+import { NewProjectWizard } from './components/NewProjectWizard';
 import { NewTaskModal } from './components/NewTaskModal';
 import type {
+  ActionableInsight,
   Approval,
   ControlEvent,
+  FactoryProject,
   MeResponse,
-  RegisteredRepo,
+  Rollout,
+  RolloutEvent,
   Run,
   ScopeLock,
   ServiceStatus,
   TaskItem,
 } from './types';
 import { InboxView } from './views/InboxView';
-import { ReposView } from './views/ReposView';
+import { ProjectsView } from './views/ProjectsView';
 import { ServicesView } from './views/ServicesView';
 import { SessionDetailView } from './views/SessionDetailView';
 import { SessionsView } from './views/SessionsView';
 import { TasksBoardView } from './views/TasksBoardView';
 
-type TabKey = 'inbox' | 'tasks' | 'sessions' | 'services' | 'repos';
+type TabKey = 'projects' | 'inbox' | 'tasks' | 'sessions' | 'services';
 
 export function App() {
-  const [tab, setTab] = useState<TabKey>('inbox');
+  const [tab, setTab] = useState<TabKey>('projects');
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [projectWizardOpen, setProjectWizardOpen] = useState(false);
   const [modalState, setModalState] = useState<{
     mode: 'task' | 'run';
     parentId?: string;
@@ -49,34 +55,54 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
 
   const [me, setMe] = useState<MeResponse | null>(null);
+  const [projects, setProjects] = useState<FactoryProject[]>([]);
+  const [insights, setInsights] = useState<ActionableInsight[]>([]);
   const [runs, setRuns] = useState<Run[]>([]);
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [locks, setLocks] = useState<ScopeLock[]>([]);
   const [services, setServices] = useState<ServiceStatus[]>([]);
-  const [repos, setRepos] = useState<RegisteredRepo[]>([]);
+  const [rollouts, setRollouts] = useState<Rollout[]>([]);
+  const [rolloutEvents, setRolloutEvents] = useState<RolloutEvent[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
   const [pushState, setPushState] = useState<'idle' | 'enabled' | 'unsupported'>('idle');
   const lastEventIdRef = useRef<number>(0);
 
   const refreshAll = useCallback(async () => {
     try {
-      const [meData, runsData, approvalsData, tasksData, locksData, svcData, reposData] = await Promise.all([
+      const [
+        meData,
+        projectsData,
+        insightsData,
+        runsData,
+        approvalsData,
+        tasksData,
+        locksData,
+        svcData,
+        rolloutsData,
+        timelineData,
+      ] = await Promise.all([
         api.me(),
+        api.listProjects().catch(() => [] as FactoryProject[]),
+        api.listInsights().catch(() => [] as ActionableInsight[]),
         api.listRuns(),
         api.listApprovals(false),
         api.listTasks(),
         api.listScopeLocks(),
         api.listServices(false),
-        api.listRepos().catch(() => [] as RegisteredRepo[]),
+        api.listRollouts().catch(() => [] as Rollout[]),
+        api.listRolloutTimeline().catch(() => [] as RolloutEvent[]),
       ]);
       setMe(meData);
+      setProjects(projectsData);
+      setInsights(insightsData);
       setRuns(runsData);
       setApprovals(approvalsData);
       setTasks(tasksData);
       setLocks(locksData);
       setServices(svcData);
-      setRepos(reposData);
+      setRollouts(rolloutsData);
+      setRolloutEvents(timelineData);
     } catch {
       // Views show specific operational errors on interaction.
     }
@@ -166,11 +192,11 @@ export function App() {
     runs.filter((r) => r.state === 'rate_limited_all').length;
 
   const navItems: Array<{ key: TabKey; label: string; icon: typeof Inbox; badge?: number }> = [
+    { key: 'projects', label: 'Projects', icon: FolderGit2, badge: projects.length },
     { key: 'inbox', label: 'Inbox', icon: Inbox, badge: pendingCount },
     { key: 'tasks', label: 'Tasks', icon: KanbanSquare, badge: tasks.filter((t) => t.status === 'planned').length },
     { key: 'sessions', label: 'Sessions', icon: Cpu, badge: runs.filter((r) => r.state === 'working').length },
     { key: 'services', label: 'Services', icon: Server, badge: services.length },
-    { key: 'repos', label: 'Repos', icon: FolderGit2, badge: repos.length },
   ];
 
   const openRun = (runId: string) => {
@@ -191,19 +217,31 @@ export function App() {
           <BrandMark />
         </div>
 
-        {/* Command Palette Trigger */}
-        <button
-          type="button"
-          onClick={() => setPaletteOpen(true)}
-          className="mt-4 flex w-full items-center justify-between rounded-lg border border-[#e5e3dc] bg-white px-2.5 py-1.5 text-xs text-[#8a877f] transition hover:border-[#d4d1c7] hover:text-[#111110]"
-        >
-          <span className="inline-flex items-center gap-1.5">
-            <Command className="h-3 w-3" /> Quick jump...
-          </span>
-          <kbd className="font-mono-code rounded border border-[#e5e3dc] bg-[#faf9f6] px-1 py-0.5 text-[10px] text-[#57554e]">
-            ⌘K
-          </kbd>
-        </button>
+        {/* Primary Launchpad CTA + Command Palette Trigger */}
+        <div className="mt-4 space-y-2">
+          {!readOnly && (
+            <button
+              type="button"
+              onClick={() => setProjectWizardOpen(true)}
+              className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#111110] px-3 py-2 text-xs font-medium text-[#faf9f6] transition hover:bg-[#2a2a28]"
+            >
+              <Rocket className="h-3.5 w-3.5 text-[#d9481e]" />
+              New Project
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setPaletteOpen(true)}
+            className="flex w-full items-center justify-between rounded-lg border border-[#e5e3dc] bg-white px-2.5 py-1.5 text-xs text-[#8a877f] transition hover:border-[#d4d1c7] hover:text-[#111110]"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <Command className="h-3 w-3" /> Quick jump...
+            </span>
+            <kbd className="font-mono-code rounded border border-[#e5e3dc] bg-[#faf9f6] px-1 py-0.5 text-[10px] text-[#57554e]">
+              ⌘K
+            </kbd>
+          </button>
+        </div>
 
         <nav className="mt-4 flex-1 space-y-0.5" aria-label="Primary navigation">
           {navItems.map((item) => {
@@ -302,17 +340,41 @@ export function App() {
             {!readOnly && (
               <button
                 type="button"
-                onClick={() => setModalState({ mode: 'run' })}
+                onClick={() => setProjectWizardOpen(true)}
                 className="inline-flex items-center gap-1 rounded-lg bg-[#111110] px-2.5 py-1.5 text-xs font-medium text-[#faf9f6]"
               >
                 <Plus className="h-3.5 w-3.5" />
-                Run
+                Project
               </button>
             )}
           </div>
         </header>
 
         <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 pb-24 md:px-8 md:pb-8">
+          {tab === 'projects' && (
+            <ProjectsView
+              projects={projects}
+              insights={insights}
+              tasks={tasks}
+              locks={locks}
+              runs={runs}
+              readOnly={Boolean(readOnly)}
+              onRefresh={() => void refreshAll()}
+              onNewProject={() => setProjectWizardOpen(true)}
+              onLaunchWorktree={(project) =>
+                setModalState({
+                  mode: 'run',
+                  defaultRepo: project.name,
+                  defaultBranch: project.default_branch,
+                })
+              }
+              onSelectRun={openRun}
+              onSelectTask={openTask}
+              onOpenInbox={() => setTab('inbox')}
+              onOpenServices={() => setTab('services')}
+            />
+          )}
+
           {tab === 'inbox' && (
             <InboxView
               approvals={approvals}
@@ -362,23 +424,11 @@ export function App() {
           {tab === 'services' && (
             <ServicesView
               services={services}
+              rollouts={rollouts}
+              rolloutEvents={rolloutEvents}
+              projects={projects}
               readOnly={Boolean(readOnly)}
               onRefresh={() => void refreshAll()}
-            />
-          )}
-
-          {tab === 'repos' && (
-            <ReposView
-              repos={repos}
-              readOnly={Boolean(readOnly)}
-              onRefresh={() => void refreshAll()}
-              onLaunchWorktree={(repo) =>
-                setModalState({
-                  mode: 'run',
-                  defaultRepo: repo.name,
-                  defaultBranch: repo.default_branch,
-                })
-              }
             />
           )}
         </main>
@@ -416,13 +466,23 @@ export function App() {
         </nav>
       </div>
 
+      {projectWizardOpen && (
+        <NewProjectWizard
+          onClose={() => setProjectWizardOpen(false)}
+          onCreated={() => {
+            setTab('projects');
+            void refreshAll();
+          }}
+        />
+      )}
+
       {modalState && (
         <NewTaskModal
           mode={modalState.mode}
           parentId={modalState.parentId}
           defaultRepo={modalState.defaultRepo}
           defaultBranch={modalState.defaultBranch}
-          repos={repos}
+          repos={projects}
           onClose={() => setModalState(null)}
           onCreated={() => void refreshAll()}
         />
@@ -430,6 +490,7 @@ export function App() {
 
       {paletteOpen && (
         <CommandPalette
+          projects={projects}
           tasks={tasks}
           runs={runs}
           services={services}
@@ -441,6 +502,7 @@ export function App() {
           }}
           onSelectTask={openTask}
           onSelectRun={openRun}
+          onNewProject={() => setProjectWizardOpen(true)}
           onNewTask={() => setModalState({ mode: 'task' })}
           onNewRun={() => setModalState({ mode: 'run' })}
         />

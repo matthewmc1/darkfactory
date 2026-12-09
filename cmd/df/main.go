@@ -37,7 +37,7 @@ import (
 	"github.com/matthewmc1/darkfactory/internal/tasks"
 )
 
-var version = "0.4.0"
+var version = "0.5.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -77,6 +77,8 @@ func main() {
 		err = cmdTask(args)
 	case "repo":
 		err = cmdRepo(args)
+	case "project":
+		err = cmdProject(args)
 	case "services":
 		err = cmdServices(args)
 	case "version", "--version", "-v":
@@ -377,17 +379,27 @@ func cmdDev(args []string) error {
 			localBrk.RepoMap["matthewmc1/darkfactory"] = cwd
 			localBrk.RepoMap[filepath.Base(cwd)] = cwd
 			_ = st.UpsertRepo(context.Background(), &store.RegisteredRepo{
-				Name:          "matthewmc1/darkfactory",
-				LocalPath:     cwd,
-				DefaultBranch: "main",
-				DefaultRunner: "claude-max",
-				OwnerUID:      uid,
+				Name:              "matthewmc1/darkfactory",
+				DisplayName:       "darkfactory",
+				GitHubRepo:        "matthewmc1/darkfactory",
+				LocalPath:         cwd,
+				DefaultBranch:     "main",
+				DefaultRunner:     "claude-max",
+				Blueprint:         "go-react-service",
+				DirectionMarkdown: "Zero-trust software factory enabling parallel isolated agent workloads over herdr & tmux, with atomic MCP scope-locks, consistent architectural guardrails, and staged rollout telemetry.",
+				DesignStandards:   "Zero-CGO static Go control plane with `-race` tests; warm-paper editorial light-mode PWA (#FAF9F6 / #FFFFFF / #111110, restrained #D9481E ember); strict secret scrubbing and native PreToolUse guard hooks.",
+				GuardrailProfile:  "strict",
+				PreferredBackend:  "herdr",
+				MaxParallelRuns:   4,
+				RolloutStages:     []string{"preview", "staging", "production"},
+				OwnerUID:          uid,
 			})
 		}
 	}
 
 	if *seed {
 		seedDevState(context.Background(), st, taskEng, uid, login, absData)
+		seedProjectGovernance(context.Background(), st, taskEng, uid, login)
 	}
 
 	srv := &gateway.Server{
@@ -563,6 +575,194 @@ func seedDevState(ctx context.Context, st *store.Store, taskEng *tasks.Engine, u
 		CommandPreview: "docker compose exec -T db psql -f migrations/004_idempotency.sql",
 		DiffStat:       " internal/payments/idempotency.go | 84 +++++++++++\n migrations/004_idempotency.sql   | 19 +++\n 2 files changed, 103 insertions(+)",
 	})
+}
+
+func seedProjectGovernance(ctx context.Context, st *store.Store, taskEng *tasks.Engine, uid int, login string) {
+	existingADRs, _ := st.ListADRs(ctx, "")
+	if len(existingADRs) > 0 {
+		return
+	}
+	caller := tasks.Caller{UID: uid, Login: login, IsHuman: true, IsAdmin: true}
+
+	// Ensure org/billing-api project metadata exists alongside workspace repo.
+	if _, err := st.GetRepoByName(ctx, "org/billing-api"); err != nil {
+		_ = st.UpsertRepo(ctx, &store.RegisteredRepo{
+			Name:              "org/billing-api",
+			DisplayName:       "billing-api",
+			GitHubRepo:        "exotherm/billing-api",
+			LocalPath:         "",
+			DefaultBranch:     "main",
+			DefaultRunner:     "claude-max",
+			Blueprint:         "multi-service-monorepo",
+			DirectionMarkdown: "High-throughput checkout & billing settlement service with idempotent APIs, zero-downtime Postgres migrations, and staged rollout verification.",
+			DesignStandards:   "Strict idempotency keys on mutating POST routes, structured JSON errors, backward-compatible SQL migrations, and staging p95 < 40ms before production promotion.",
+			GuardrailProfile:  "strict",
+			PreferredBackend:  "herdr",
+			MaxParallelRuns:   4,
+			RolloutStages:     []string{"preview", "staging", "production"},
+			OwnerUID:          uid,
+		})
+	}
+
+	// Seed ADRs, GitHub key issues, and conflict-free ready tasks for darkfactory workspace if registered.
+	if dfRepo, err := st.GetRepoByName(ctx, "matthewmc1/darkfactory"); err == nil {
+		adr1 := &store.ProjectADR{
+			RepoID:           dfRepo.ID,
+			RepoName:         dfRepo.Name,
+			Number:           1,
+			Title:            "Two-tier zero-trust broker with isolated herdr/tmux worktrees",
+			Status:           "accepted",
+			ContextMarkdown:  "Parallel agents must never share mutable checkouts, host SSH sockets, or privileged Docker daemons.",
+			DecisionMarkdown: "Provision sibling Git worktrees with deterministic 10-port blocks, scrubbed env, native PreToolUse guard hooks, and herdr/tmux session isolation.",
+			Guardrails: []string{
+				"Never bypass atomic MCP scope locks before editing shared modules.",
+				"Run `go test -race ./...` and `npm --prefix web run typecheck` before marking tasks in_review.",
+			},
+			DesignRules: []string{
+				"Maintain warm-paper editorial light mode (#FAF9F6 / #FFFFFF / #111110) with restrained #D9481E accent.",
+			},
+			AuthorLogin: login,
+		}
+		_ = st.CreateADR(ctx, adr1)
+		_ = st.CreateADR(ctx, &store.ProjectADR{
+			RepoID:           dfRepo.ID,
+			RepoName:         dfRepo.Name,
+			Number:           2,
+			Title:            "Auto-inject project ADRs & design standards into every worktree prompt",
+			Status:           "proposed",
+			ContextMarkdown:  "Running 4+ agents simultaneously across Claude Max and Gemini Ultra requires consistent design and architecture rules without manual prompt repetition.",
+			DecisionMarkdown: "Sync accepted ADRs to `.darkfactory/architecture.md` and `AGENTS.md`, and prepend the brief into every spawned worktree prompt.",
+			Guardrails: []string{
+				"Keep architecture briefs concise so context windows remain focused on task specs.",
+			},
+			DesignRules: []string{
+				"Expose live ADR governance directly in the Projects workbench and over MCP (`architecture_get_context`).",
+			},
+			AuthorLogin: login,
+		})
+
+		_ = st.UpsertProjectIssue(ctx, &store.ProjectIssue{
+			RepoID:       dfRepo.ID,
+			RepoName:     dfRepo.Name,
+			GitHubNumber: 14,
+			Title:        "Add automated herdr session health watchdog metrics",
+			BodyMarkdown: "Expose reconnect latency and PTY throughput counters from herdr-core in the Sessions telemetry strip.",
+			State:        "open",
+			Priority:     1,
+			Labels:       []string{"architecture", "herdr", "p1"},
+			HTMLURL:      "https://github.com/matthewmc1/darkfactory/issues/14",
+			Source:       "github",
+		})
+		_ = st.UpsertProjectIssue(ctx, &store.ProjectIssue{
+			RepoID:       dfRepo.ID,
+			RepoName:     dfRepo.Name,
+			GitHubNumber: 19,
+			Title:        "Document multi-engineer Tailscale ACL templates for staging rollouts",
+			BodyMarkdown: "Provide ready-to-copy Tailscale ACL snippets scoping staging preview URLs by tag.",
+			State:        "open",
+			Priority:     2,
+			Labels:       []string{"docs", "security"},
+			HTMLURL:      "https://github.com/matthewmc1/darkfactory/issues/19",
+			Source:       "github",
+		})
+
+		// Seed two conflict-free ready tasks on the real workspace repo so Launch Parallel Wave works immediately.
+		_, _ = taskEng.CreateTask(ctx, caller, tasks.CreateTaskReq{
+			ID:                "DF-201",
+			Repo:              dfRepo.Name,
+			Title:             "Add structured latency percentiles to collector summary",
+			SpecMarkdown:      "Compute p50 and p95 latency rollups across the 30-sample ring buffer in internal/services/compose.go.",
+			Priority:          1,
+			Labels:            []string{"backend", "observability"},
+			ScopePaths:        []string{"internal/services/**"},
+			GitHubIssueNumber: 14,
+			GitHubIssueURL:    "https://github.com/matthewmc1/darkfactory/issues/14",
+			ADRIDs:            []string{adr1.ID},
+		})
+		_, _ = taskEng.CreateTask(ctx, caller, tasks.CreateTaskReq{
+			ID:           "DF-202",
+			Repo:         dfRepo.Name,
+			Title:        "Add Tailscale ACL staging tag guide & verification checks",
+			SpecMarkdown: "Extend docs/SETUP.md and infra/tailscale/policy.hujson comments with multi-engineer staging preview examples.",
+			Priority:     2,
+			Labels:       []string{"docs", "security"},
+			ScopePaths:   []string{"docs/**", "infra/tailscale/**"},
+			ADRIDs:       []string{adr1.ID},
+		})
+
+		relProd := &store.Rollout{
+			RepoName:       dfRepo.Name,
+			Version:        "v0.4.0",
+			Stage:          "production",
+			Status:         "live",
+			CommitSHA:      "3fe1577",
+			Summary:        "Isolated Workload Runtime: SQLite repo registry, native PreToolUse guard hooks & safe teardown",
+			LinkedTaskIDs:  []string{},
+			PRURLs:         []string{"https://github.com/matthewmc1/darkfactory/releases/tag/v0.4.0"},
+			HealthSnapshot: map[string]any{"healthy_services": 2, "degraded_services": 0, "avg_latency_ms": 11},
+			CreatedByLogin: login,
+			CreatedAt:      time.Now().UTC().Add(-6 * time.Hour).Format(time.RFC3339Nano),
+		}
+		_ = st.CreateRollout(ctx, relProd, login, "Published v0.4.0 static binaries across Linux & macOS")
+		relNext := &store.Rollout{
+			RepoName:       dfRepo.Name,
+			Version:        "v0.5.0-rc1",
+			Stage:          "staging",
+			Status:         "verifying",
+			CommitSHA:      "HEAD",
+			Summary:        "Factory Projects launchpad, ADR governance sync, GitHub key issues & rollout tracking over time",
+			LinkedTaskIDs:  []string{"DF-201", "DF-202"},
+			HealthSnapshot: map[string]any{"healthy_services": 2, "degraded_services": 0, "avg_latency_ms": 10},
+			CreatedByLogin: login,
+			CreatedAt:      time.Now().UTC().Add(-45 * time.Minute).Format(time.RFC3339Nano),
+		}
+		_ = st.CreateRollout(ctx, relNext, login, "Promoted v0.5.0-rc1 to staging with green race & browser checks")
+	}
+
+	// Seed billing-api ADR, key issue & staged rollout progression over time.
+	if billRepo, err := st.GetRepoByName(ctx, "org/billing-api"); err == nil {
+		_ = st.CreateADR(ctx, &store.ProjectADR{
+			RepoID:           billRepo.ID,
+			RepoName:         billRepo.Name,
+			Number:           1,
+			Title:            "Enforce Idempotency-Key with 24h replay index on checkout mutations",
+			Status:           "accepted",
+			ContextMarkdown:  "Mobile retries and webhook replays can trigger duplicate charges without deterministic replay storage.",
+			DecisionMarkdown: "Require `Idempotency-Key` header on POST /v1/checkout backed by a Postgres replay table with 24-hour TTL cleanup.",
+			Guardrails: []string{
+				"Require human approval before executing schema migrations against staging/production.",
+			},
+			DesignRules: []string{
+				"Return identical HTTP status codes and receipt payloads on duplicate idempotency keys.",
+			},
+			AuthorLogin: login,
+		})
+		_ = st.UpsertProjectIssue(ctx, &store.ProjectIssue{
+			RepoID:       billRepo.ID,
+			RepoName:     billRepo.Name,
+			GitHubNumber: 42,
+			Title:        "Add dead-letter alert hook for exhausted Stripe retries",
+			BodyMarkdown: "Emit redacted webhook failure metrics when backoff attempts exceed max retries.",
+			State:        "open",
+			Priority:     1,
+			Labels:       []string{"backend", "reliability", "p1"},
+			HTMLURL:      "https://github.com/exotherm/billing-api/issues/42",
+			Source:       "github",
+		})
+		relBill := &store.Rollout{
+			RepoName:       billRepo.Name,
+			Version:        "v1.4.0",
+			Stage:          "staging",
+			Status:         "verifying",
+			CommitSHA:      "a91c4e2",
+			Summary:        "Checkout idempotency middleware & replay table rollout",
+			LinkedTaskIDs:  []string{"DF-101", "DF-101A"},
+			HealthSnapshot: map[string]any{"healthy_services": 2, "degraded_services": 0, "avg_latency_ms": 11},
+			CreatedByLogin: login,
+			CreatedAt:      time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339Nano),
+		}
+		_ = st.CreateRollout(ctx, relBill, login, "Deployed v1.4.0 to staging after passing unit suite")
+	}
 }
 
 func cmdDoctor(args []string) error {
@@ -1007,6 +1207,70 @@ func cmdRepo(args []string) error {
 		out, code, err = apiCall(http.MethodDelete, base+"/api/v1/repos/"+*id, nil)
 	default:
 		return fmt.Errorf("unknown repo subcommand %q (expected list|add|remove)", sub)
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(out))
+	if code >= 300 {
+		return fmt.Errorf("HTTP %d", code)
+	}
+	return nil
+}
+
+func cmdProject(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: df project list | new --name <org/repo> [--blueprint go-react-service] [--create] | sync-arch --id <id> | insights")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("project "+sub, flag.ExitOnError)
+	remote := fs.String("remote", "", "darkfactory gateway URL")
+	name := fs.String("name", "", "canonical project/repo name (org/repo)")
+	ghRepo := fs.String("github", "", "GitHub owner/repo")
+	localPath := fs.String("path", "", "local checkout path")
+	blueprint := fs.String("blueprint", "go-react-service", "architecture blueprint")
+	guardrail := fs.String("guardrails", "standard", "guardrail profile (strict|standard|exploratory)")
+	backend := fs.String("backend", "herdr", "preferred session backend (herdr|tmux)")
+	direction := fs.String("direction", "", "overall project direction")
+	createNew := fs.Bool("create", false, "create a brand-new local Git repository")
+	seedTasks := fs.Bool("seed-tasks", true, "seed starter conflict-free scoped tasks from blueprint")
+	id := fs.String("id", "", "project ID")
+	_ = fs.Parse(args[1:])
+
+	base := apiBaseURL(*remote)
+	var (
+		out  []byte
+		code int
+		err  error
+	)
+	switch sub {
+	case "list":
+		out, code, err = apiCall(http.MethodGet, base+"/api/v1/projects", nil)
+	case "new":
+		if *name == "" {
+			return fmt.Errorf("--name is required")
+		}
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/projects", map[string]any{
+			"create_new":             *createNew,
+			"name":                   *name,
+			"github_repo":            *ghRepo,
+			"local_path":             *localPath,
+			"blueprint":              *blueprint,
+			"guardrail_profile":      *guardrail,
+			"preferred_backend":      *backend,
+			"direction_markdown":     *direction,
+			"seed_starter_tasks":     *seedTasks,
+			"create_initial_rollout": true,
+		})
+	case "sync-arch":
+		if *id == "" {
+			return fmt.Errorf("--id is required")
+		}
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/projects/"+*id+"/sync-architecture", map[string]any{})
+	case "insights":
+		out, code, err = apiCall(http.MethodGet, base+"/api/v1/insights", nil)
+	default:
+		return fmt.Errorf("unknown project subcommand %q (expected list|new|sync-arch|insights)", sub)
 	}
 	if err != nil {
 		return err

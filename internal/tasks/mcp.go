@@ -49,6 +49,34 @@ func (b *LocalMCPBackend) Release(ctx context.Context, taskID, reason string, ne
 	return b.Engine.ReleaseTask(ctx, b.Caller, taskID, reason, needsHuman)
 }
 
+// ArchitectureContextProvider is optionally implemented by MCPBackend to expose project
+// direction, design standards, guardrail profiles, and accepted ADRs to autonomous agents.
+type ArchitectureContextProvider interface {
+	GetArchitectureContext(ctx context.Context, repo string) (map[string]any, error)
+}
+
+func (b *LocalMCPBackend) GetArchitectureContext(ctx context.Context, repo string) (map[string]any, error) {
+	out := map[string]any{
+		"repo": repo,
+	}
+	if b.Engine == nil || b.Engine.store == nil {
+		return out, nil
+	}
+	if proj, err := b.Engine.store.GetRepoByName(ctx, repo); err == nil {
+		out["display_name"] = proj.DisplayName
+		out["github_repo"] = proj.GitHubRepo
+		out["blueprint"] = proj.Blueprint
+		out["guardrail_profile"] = proj.GuardrailProfile
+		out["preferred_backend"] = proj.PreferredBackend
+		out["direction_markdown"] = proj.DirectionMarkdown
+		out["design_standards"] = proj.DesignStandards
+		out["rollout_stages"] = proj.RolloutStages
+	}
+	adrs, _ := b.Engine.store.ListADRs(ctx, repo)
+	out["adrs"] = adrs
+	return out, nil
+}
+
 type jsonRPCRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id,omitempty"`
@@ -124,7 +152,7 @@ func (s *MCPServer) handleRequest(ctx context.Context, req jsonRPCRequest) jsonR
 			},
 			"serverInfo": map[string]any{
 				"name":    "darkfactory-tasks",
-				"version": "0.3.0",
+				"version": "0.5.0",
 			},
 		}
 	case "ping":
@@ -272,6 +300,22 @@ func (s *MCPServer) dispatchTool(ctx context.Context, name string, rawArgs json.
 		}
 		return t, false
 
+	case "architecture_get_context":
+		var args struct {
+			Repo string `json:"repo"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		if prov, ok := s.backend.(ArchitectureContextProvider); ok {
+			res, err := prov.GetArchitectureContext(ctx, args.Repo)
+			if err != nil {
+				return map[string]any{"error": err.Error()}, true
+			}
+			return res, false
+		}
+		return map[string]any{"repo": args.Repo, "adrs": []any{}}, false
+
 	default:
 		return map[string]any{"error": fmt.Sprintf("unknown tool: %s", name)}, true
 	}
@@ -370,6 +414,17 @@ func mcpToolDefinitions() []map[string]any {
 					"task_id":     map[string]any{"type": "string"},
 					"reason":      map[string]any{"type": "string"},
 					"needs_human": map[string]any{"type": "boolean"},
+				},
+			},
+		},
+		{
+			"name":        "architecture_get_context",
+			"description": "Retrieve the project's overall direction, consistent design standards, guardrail profile, and accepted Architecture Decision Records (ADRs).",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"repo"},
+				"properties": map[string]any{
+					"repo": map[string]any{"type": "string"},
 				},
 			},
 		},

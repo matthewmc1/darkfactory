@@ -258,11 +258,54 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 		run.LinkedWorktrees = linkedWorktrees
 	}
 
-	// Write prompt, MCP server wiring, and native PreToolUse guard hooks into isolated worktree.
+	// Write prompt (enriched with project Direction, Design Standards, and Accepted ADRs),
+	// MCP server wiring, and native PreToolUse guard hooks into isolated worktree.
 	stateDir := filepath.Join(worktreePath, ".darkfactory", "state", run.ID)
 	_ = os.MkdirAll(stateDir, 0o750)
+	var projGuardrails []string
+	preferredBackend := req.Backend
+	promptText := req.Prompt
+	if b.Store != nil {
+		if proj, err := b.Store.GetRepoByName(ctx, req.Repo); err == nil {
+			if preferredBackend == "" && proj.PreferredBackend != "" {
+				preferredBackend = proj.PreferredBackend
+			}
+			projGuardrails = config.GuardrailProfilePatterns(proj.GuardrailProfile)
+			adrs, _ := b.Store.ListADRs(ctx, req.Repo)
+			var accepted []config.ArchitectureADRDoc
+			for _, a := range adrs {
+				if a.Status == "accepted" {
+					accepted = append(accepted, config.ArchitectureADRDoc{
+						Number:           a.Number,
+						Title:            a.Title,
+						Status:           a.Status,
+						ContextMarkdown:  a.ContextMarkdown,
+						DecisionMarkdown: a.DecisionMarkdown,
+						Guardrails:       a.Guardrails,
+						DesignRules:      a.DesignRules,
+					})
+				}
+			}
+			if proj.DirectionMarkdown != "" || proj.DesignStandards != "" || len(accepted) > 0 {
+				archBrief := config.RenderArchitectureBrief(config.ArchitectureSyncSpec{
+					ProjectName:       proj.DisplayName,
+					GitHubRepo:        proj.GitHubRepo,
+					BaseBranch:        proj.DefaultBranch,
+					Blueprint:         proj.Blueprint,
+					GuardrailProfile:  proj.GuardrailProfile,
+					PreferredBackend:  proj.PreferredBackend,
+					DirectionMarkdown: proj.DirectionMarkdown,
+					DesignStandards:   proj.DesignStandards,
+					AcceptedADRs:      accepted,
+				})
+				_ = os.MkdirAll(filepath.Join(worktreePath, ".darkfactory"), 0o750)
+				_ = os.WriteFile(filepath.Join(worktreePath, ".darkfactory", "architecture.md"), []byte(archBrief), 0o644)
+				promptText = archBrief + "\n---\n\n## Task Prompt\n" + req.Prompt
+			}
+		}
+	}
 	promptFile := filepath.Join(stateDir, "prompt.md")
-	_ = os.WriteFile(promptFile, []byte(req.Prompt+"\n"), 0o600)
+	_ = os.WriteFile(promptFile, []byte(promptText+"\n"), 0o600)
 	_ = harness.WriteWorktreeMCPConfig(worktreePath, b.DFBinary, b.BrokerSocket, run.ID)
 	guardHookPath, _ := harness.WriteWorktreeGuardHooks(worktreePath, b.DFBinary, b.PublicBaseURL, run.ID)
 
@@ -283,8 +326,8 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 	}
 	cleanEnv, scrubbedKeys := sandbox.ScrubEnv(os.Environ(), isolatedInject)
 
-	// Merge global + repo guardrail patterns.
-	approvalPatterns := mergeUniqueStrings(b.GlobalApprovalPatterns, pCfg.Guardrails.RequireApprovalPatterns)
+	// Merge global + project profile + repo pipeline guardrail patterns.
+	approvalPatterns := mergeUniqueStrings(b.GlobalApprovalPatterns, mergeUniqueStrings(projGuardrails, pCfg.Guardrails.RequireApprovalPatterns))
 
 	// Build runner launch command (fallback to interactive shell in --dev / simulate mode if claude/agy isn't installed locally).
 	launchCmd := adapter.BuildLaunchCmd(harness.LaunchSpec{
@@ -354,7 +397,7 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 		b.runSetupCommands(ctx, run, bwrapCfg, cleanEnv, pCfg.Worktree.SetupCommands)
 	}
 
-	if be, err := b.selectBackend(req.Backend); err == nil {
+	if be, err := b.selectBackend(preferredBackend); err == nil {
 		handle, err := be.CreateSession(ctx, mux.CreateSessionReq{
 			Name:    run.ID,
 			Workdir: worktreePath,

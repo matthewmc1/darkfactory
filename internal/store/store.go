@@ -201,8 +201,15 @@ func (s *Store) migrate() error {
 		{1, "migrations/001_init.sql"},
 		{2, "migrations/002_service_probes.sql"},
 		{3, "migrations/003_repos.sql"},
+		{4, "migrations/004_projects_arch_rollouts.sql"},
 	}
 	for _, m := range migrations {
+		if m.version > 1 {
+			var applied int
+			if err := s.db.QueryRow(`SELECT COUNT(1) FROM schema_migrations WHERE version = ?`, m.version).Scan(&applied); err == nil && applied > 0 {
+				continue
+			}
+		}
 		raw, err := migrationsFS.ReadFile(m.file)
 		if err != nil {
 			return fmt.Errorf("read migration %03d: %w", m.version, err)
@@ -962,19 +969,28 @@ func (s *Store) ListShareLinksByRun(ctx context.Context, runID string, ownerUID 
 	return out, rows.Err()
 }
 
-// RegisteredRepo represents a host-registered Git repository eligible for isolated worktree runs.
+// RegisteredRepo represents a host-registered Git repository and factory Project configuration.
 type RegisteredRepo struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	LocalPath     string `json:"local_path"`
-	DefaultBranch string `json:"default_branch"`
-	DefaultRunner string `json:"default_runner"`
-	OwnerUID      int    `json:"owner_uid"`
-	CreatedAt     string `json:"created_at"`
+	ID                string   `json:"id"`
+	Name              string   `json:"name"`
+	LocalPath         string   `json:"local_path"`
+	DefaultBranch     string   `json:"default_branch"`
+	DefaultRunner     string   `json:"default_runner"`
+	OwnerUID          int      `json:"owner_uid"`
+	CreatedAt         string   `json:"created_at"`
+	DisplayName       string   `json:"display_name,omitempty"`
+	GitHubRepo        string   `json:"github_repo,omitempty"`
+	Blueprint         string   `json:"blueprint,omitempty"`
+	DirectionMarkdown string   `json:"direction_markdown,omitempty"`
+	DesignStandards   string   `json:"design_standards,omitempty"`
+	GuardrailProfile  string   `json:"guardrail_profile,omitempty"`
+	PreferredBackend  string   `json:"preferred_backend,omitempty"`
+	MaxParallelRuns   int      `json:"max_parallel_runs"`
+	RolloutStages     []string `json:"rollout_stages"`
+	UpdatedAt         string   `json:"updated_at,omitempty"`
 }
 
-// UpsertRepo registers or updates a local Git repository in the shared host registry.
-func (s *Store) UpsertRepo(ctx context.Context, r *RegisteredRepo) error {
+func normalizeRepoDefaults(r *RegisteredRepo) {
 	if r.ID == "" {
 		r.ID = NewID("repo")
 	}
@@ -984,17 +1000,124 @@ func (s *Store) UpsertRepo(ctx context.Context, r *RegisteredRepo) error {
 	if r.DefaultRunner == "" {
 		r.DefaultRunner = "claude-max"
 	}
+	if r.DisplayName == "" {
+		r.DisplayName = r.Name
+	}
+	if r.Blueprint == "" {
+		r.Blueprint = "custom"
+	}
+	if r.GuardrailProfile == "" {
+		r.GuardrailProfile = "standard"
+	}
+	if r.PreferredBackend == "" {
+		r.PreferredBackend = "herdr"
+	}
+	if r.MaxParallelRuns <= 0 {
+		r.MaxParallelRuns = 4
+	}
+	if len(r.RolloutStages) == 0 {
+		r.RolloutStages = []string{"preview", "staging", "production"}
+	}
 	if r.CreatedAt == "" {
 		r.CreatedAt = NowUTC()
 	}
+	if r.UpdatedAt == "" {
+		r.UpdatedAt = NowUTC()
+	}
+}
+
+func scanRegisteredRepo(scan func(dest ...any) error) (RegisteredRepo, error) {
+	var r RegisteredRepo
+	var stagesRaw string
+	err := scan(
+		&r.ID, &r.Name, &r.LocalPath, &r.DefaultBranch, &r.DefaultRunner, &r.OwnerUID, &r.CreatedAt,
+		&r.DisplayName, &r.GitHubRepo, &r.Blueprint, &r.DirectionMarkdown, &r.DesignStandards,
+		&r.GuardrailProfile, &r.PreferredBackend, &r.MaxParallelRuns, &stagesRaw, &r.UpdatedAt,
+	)
+	if err != nil {
+		return RegisteredRepo{}, err
+	}
+	_ = json.Unmarshal([]byte(stagesRaw), &r.RolloutStages)
+	if len(r.RolloutStages) == 0 {
+		r.RolloutStages = []string{"preview", "staging", "production"}
+	}
+	if r.DisplayName == "" {
+		r.DisplayName = r.Name
+	}
+	if r.PreferredBackend == "" {
+		r.PreferredBackend = "herdr"
+	}
+	if r.GuardrailProfile == "" {
+		r.GuardrailProfile = "standard"
+	}
+	if r.MaxParallelRuns <= 0 {
+		r.MaxParallelRuns = 4
+	}
+	return r, nil
+}
+
+const registeredRepoCols = `id, name, local_path, default_branch, default_runner, owner_uid, created_at,
+	display_name, github_repo, blueprint, direction_markdown, design_standards,
+	guardrail_profile, preferred_backend, max_parallel_runs, rollout_stages_json, updated_at`
+
+// UpsertRepo registers or updates a local Git repository / project in the shared host registry.
+func (s *Store) UpsertRepo(ctx context.Context, r *RegisteredRepo) error {
+	if existing, err := s.GetRepoByName(ctx, r.Name); err == nil {
+		// Preserve richer project metadata when a plain repo registration omits them.
+		if r.DisplayName == "" {
+			r.DisplayName = existing.DisplayName
+		}
+		if r.GitHubRepo == "" {
+			r.GitHubRepo = existing.GitHubRepo
+		}
+		if r.Blueprint == "" {
+			r.Blueprint = existing.Blueprint
+		}
+		if r.DirectionMarkdown == "" {
+			r.DirectionMarkdown = existing.DirectionMarkdown
+		}
+		if r.DesignStandards == "" {
+			r.DesignStandards = existing.DesignStandards
+		}
+		if r.GuardrailProfile == "" {
+			r.GuardrailProfile = existing.GuardrailProfile
+		}
+		if r.PreferredBackend == "" {
+			r.PreferredBackend = existing.PreferredBackend
+		}
+		if r.MaxParallelRuns <= 0 {
+			r.MaxParallelRuns = existing.MaxParallelRuns
+		}
+		if len(r.RolloutStages) == 0 {
+			r.RolloutStages = existing.RolloutStages
+		}
+	}
+	normalizeRepoDefaults(r)
+	r.UpdatedAt = NowUTC()
+	stagesRaw, _ := json.Marshal(r.RolloutStages)
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO registered_repos(id, name, local_path, default_branch, default_runner, owner_uid, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO registered_repos(
+			id, name, local_path, default_branch, default_runner, owner_uid, created_at,
+			display_name, github_repo, blueprint, direction_markdown, design_standards,
+			guardrail_profile, preferred_backend, max_parallel_runs, rollout_stages_json, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(name) DO UPDATE SET
 			local_path = excluded.local_path,
 			default_branch = excluded.default_branch,
-			default_runner = excluded.default_runner`,
+			default_runner = excluded.default_runner,
+			display_name = excluded.display_name,
+			github_repo = excluded.github_repo,
+			blueprint = excluded.blueprint,
+			direction_markdown = excluded.direction_markdown,
+			design_standards = excluded.design_standards,
+			guardrail_profile = excluded.guardrail_profile,
+			preferred_backend = excluded.preferred_backend,
+			max_parallel_runs = excluded.max_parallel_runs,
+			rollout_stages_json = excluded.rollout_stages_json,
+			updated_at = excluded.updated_at`,
 		r.ID, r.Name, r.LocalPath, r.DefaultBranch, r.DefaultRunner, r.OwnerUID, r.CreatedAt,
+		r.DisplayName, r.GitHubRepo, r.Blueprint, r.DirectionMarkdown, r.DesignStandards,
+		r.GuardrailProfile, r.PreferredBackend, r.MaxParallelRuns, string(stagesRaw), r.UpdatedAt,
 	)
 	if err != nil {
 		return err
@@ -1006,39 +1129,54 @@ func (s *Store) UpsertRepo(ctx context.Context, r *RegisteredRepo) error {
 	return nil
 }
 
+// UpdateRepoProjectMetadata updates editable project governance, direction, and isolation fields by ID.
+func (s *Store) UpdateRepoProjectMetadata(ctx context.Context, r *RegisteredRepo) error {
+	normalizeRepoDefaults(r)
+	r.UpdatedAt = NowUTC()
+	stagesRaw, _ := json.Marshal(r.RolloutStages)
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE registered_repos SET
+			display_name = ?, github_repo = ?, blueprint = ?, default_branch = ?, default_runner = ?,
+			direction_markdown = ?, design_standards = ?, guardrail_profile = ?, preferred_backend = ?,
+			max_parallel_runs = ?, rollout_stages_json = ?, updated_at = ?
+		WHERE id = ?`,
+		r.DisplayName, r.GitHubRepo, r.Blueprint, r.DefaultBranch, r.DefaultRunner,
+		r.DirectionMarkdown, r.DesignStandards, r.GuardrailProfile, r.PreferredBackend,
+		r.MaxParallelRuns, string(stagesRaw), r.UpdatedAt, r.ID,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return errors.New("project not found")
+	}
+	return nil
+}
+
 // GetRepoByName looks up a registered repository by canonical name (e.g. org/billing-api).
 func (s *Store) GetRepoByName(ctx context.Context, name string) (RegisteredRepo, error) {
-	var r RegisteredRepo
-	err := s.db.QueryRowContext(ctx, `
-		SELECT id, name, local_path, default_branch, default_runner, owner_uid, created_at
-		FROM registered_repos WHERE name = ?`, name).
-		Scan(&r.ID, &r.Name, &r.LocalPath, &r.DefaultBranch, &r.DefaultRunner, &r.OwnerUID, &r.CreatedAt)
-	return r, err
+	row := s.db.QueryRowContext(ctx, `SELECT `+registeredRepoCols+` FROM registered_repos WHERE name = ?`, name)
+	return scanRegisteredRepo(row.Scan)
 }
 
 // GetRepoByID looks up a registered repository by ID.
 func (s *Store) GetRepoByID(ctx context.Context, id string) (RegisteredRepo, error) {
-	var r RegisteredRepo
-	err := s.db.QueryRowContext(ctx, `
-		SELECT id, name, local_path, default_branch, default_runner, owner_uid, created_at
-		FROM registered_repos WHERE id = ?`, id).
-		Scan(&r.ID, &r.Name, &r.LocalPath, &r.DefaultBranch, &r.DefaultRunner, &r.OwnerUID, &r.CreatedAt)
-	return r, err
+	row := s.db.QueryRowContext(ctx, `SELECT `+registeredRepoCols+` FROM registered_repos WHERE id = ?`, id)
+	return scanRegisteredRepo(row.Scan)
 }
 
 // ListRepos returns all host-registered repositories ordered by name.
 func (s *Store) ListRepos(ctx context.Context) ([]RegisteredRepo, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, local_path, default_branch, default_runner, owner_uid, created_at
-		FROM registered_repos ORDER BY name ASC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+registeredRepoCols+` FROM registered_repos ORDER BY name ASC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []RegisteredRepo
 	for rows.Next() {
-		var r RegisteredRepo
-		if err := rows.Scan(&r.ID, &r.Name, &r.LocalPath, &r.DefaultBranch, &r.DefaultRunner, &r.OwnerUID, &r.CreatedAt); err != nil {
+		r, err := scanRegisteredRepo(rows.Scan)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -1057,4 +1195,544 @@ func (s *Store) DeleteRepo(ctx context.Context, id string) error {
 		return errors.New("repository not found")
 	}
 	return nil
+}
+
+// ProjectADR represents an Architecture Decision Record enforced across parallel worktrees.
+type ProjectADR struct {
+	ID               string   `json:"id"`
+	RepoID           string   `json:"repo_id"`
+	RepoName         string   `json:"repo_name"`
+	Number           int      `json:"number"`
+	Title            string   `json:"title"`
+	Status           string   `json:"status"` // proposed | accepted | superseded
+	ContextMarkdown  string   `json:"context_markdown"`
+	DecisionMarkdown string   `json:"decision_markdown"`
+	Guardrails       []string `json:"guardrails"`
+	DesignRules      []string `json:"design_rules"`
+	AuthorLogin      string   `json:"author_login"`
+	CreatedAt        string   `json:"created_at"`
+	UpdatedAt        string   `json:"updated_at"`
+}
+
+func (s *Store) CreateADR(ctx context.Context, a *ProjectADR) error {
+	if a.ID == "" {
+		a.ID = NewID("adr")
+	}
+	if a.Status == "" {
+		a.Status = "proposed"
+	}
+	if a.Number <= 0 {
+		var maxNum int
+		_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(number), 0) FROM project_adrs WHERE repo_name = ?`, a.RepoName).Scan(&maxNum)
+		a.Number = maxNum + 1
+	}
+	now := NowUTC()
+	if a.CreatedAt == "" {
+		a.CreatedAt = now
+	}
+	a.UpdatedAt = now
+	if a.Guardrails == nil {
+		a.Guardrails = []string{}
+	}
+	if a.DesignRules == nil {
+		a.DesignRules = []string{}
+	}
+	gRaw, _ := json.Marshal(a.Guardrails)
+	dRaw, _ := json.Marshal(a.DesignRules)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO project_adrs(
+			id, repo_id, repo_name, number, title, status, context_markdown, decision_markdown,
+			guardrails_json, design_rules_json, author_login, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.ID, a.RepoID, a.RepoName, a.Number, a.Title, a.Status, a.ContextMarkdown, a.DecisionMarkdown,
+		string(gRaw), string(dRaw), a.AuthorLogin, a.CreatedAt, a.UpdatedAt,
+	)
+	if err != nil {
+		return err
+	}
+	_, _ = s.AppendEvent(ctx, -1, "", "adr_created", a)
+	return nil
+}
+
+func (s *Store) ListADRs(ctx context.Context, repoName string) ([]ProjectADR, error) {
+	q := `SELECT id, repo_id, repo_name, number, title, status, context_markdown, decision_markdown,
+	             guardrails_json, design_rules_json, author_login, created_at, updated_at
+	      FROM project_adrs`
+	var args []any
+	if repoName != "" {
+		q += ` WHERE repo_name = ?`
+		args = append(args, repoName)
+	}
+	q += ` ORDER BY repo_name ASC, number ASC`
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ProjectADR
+	for rows.Next() {
+		var a ProjectADR
+		var gRaw, dRaw string
+		if err := rows.Scan(&a.ID, &a.RepoID, &a.RepoName, &a.Number, &a.Title, &a.Status,
+			&a.ContextMarkdown, &a.DecisionMarkdown, &gRaw, &dRaw, &a.AuthorLogin, &a.CreatedAt, &a.UpdatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(gRaw), &a.Guardrails)
+		_ = json.Unmarshal([]byte(dRaw), &a.DesignRules)
+		if a.Guardrails == nil {
+			a.Guardrails = []string{}
+		}
+		if a.DesignRules == nil {
+			a.DesignRules = []string{}
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetADR(ctx context.Context, id string) (ProjectADR, error) {
+	var a ProjectADR
+	var gRaw, dRaw string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, repo_id, repo_name, number, title, status, context_markdown, decision_markdown,
+		       guardrails_json, design_rules_json, author_login, created_at, updated_at
+		FROM project_adrs WHERE id = ?`, id).
+		Scan(&a.ID, &a.RepoID, &a.RepoName, &a.Number, &a.Title, &a.Status,
+			&a.ContextMarkdown, &a.DecisionMarkdown, &gRaw, &dRaw, &a.AuthorLogin, &a.CreatedAt, &a.UpdatedAt)
+	if err != nil {
+		return ProjectADR{}, err
+	}
+	_ = json.Unmarshal([]byte(gRaw), &a.Guardrails)
+	_ = json.Unmarshal([]byte(dRaw), &a.DesignRules)
+	if a.Guardrails == nil {
+		a.Guardrails = []string{}
+	}
+	if a.DesignRules == nil {
+		a.DesignRules = []string{}
+	}
+	return a, nil
+}
+
+func (s *Store) UpdateADR(ctx context.Context, a *ProjectADR) error {
+	a.UpdatedAt = NowUTC()
+	if a.Guardrails == nil {
+		a.Guardrails = []string{}
+	}
+	if a.DesignRules == nil {
+		a.DesignRules = []string{}
+	}
+	gRaw, _ := json.Marshal(a.Guardrails)
+	dRaw, _ := json.Marshal(a.DesignRules)
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE project_adrs SET
+			title = ?, status = ?, context_markdown = ?, decision_markdown = ?,
+			guardrails_json = ?, design_rules_json = ?, updated_at = ?
+		WHERE id = ?`,
+		a.Title, a.Status, a.ContextMarkdown, a.DecisionMarkdown,
+		string(gRaw), string(dRaw), a.UpdatedAt, a.ID,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return errors.New("adr not found")
+	}
+	_, _ = s.AppendEvent(ctx, -1, "", "adr_updated", a)
+	return nil
+}
+
+func (s *Store) DeleteADR(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM project_adrs WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return errors.New("adr not found")
+	}
+	return nil
+}
+
+// ProjectIssue tracks a key GitHub issue or architectural risk linked to a project.
+type ProjectIssue struct {
+	ID           string   `json:"id"`
+	RepoID       string   `json:"repo_id"`
+	RepoName     string   `json:"repo_name"`
+	GitHubNumber int      `json:"github_number"`
+	Title        string   `json:"title"`
+	BodyMarkdown string   `json:"body_markdown"`
+	State        string   `json:"state"` // open | closed
+	Priority     int      `json:"priority"`
+	Labels       []string `json:"labels"`
+	HTMLURL      string   `json:"html_url,omitempty"`
+	LinkedTaskID string   `json:"linked_task_id,omitempty"`
+	Source       string   `json:"source"` // github | manual
+	UpdatedAt    string   `json:"updated_at"`
+}
+
+func (s *Store) UpsertProjectIssue(ctx context.Context, iss *ProjectIssue) error {
+	if iss.ID == "" {
+		if iss.GitHubNumber > 0 {
+			// Deterministic ID for GitHub-synced issues prevents duplicate imports.
+			var existingID string
+			if err := s.db.QueryRowContext(ctx,
+				`SELECT id FROM project_issues WHERE repo_name = ? AND github_number = ?`,
+				iss.RepoName, iss.GitHubNumber,
+			).Scan(&existingID); err == nil && existingID != "" {
+				iss.ID = existingID
+			}
+		}
+		if iss.ID == "" {
+			iss.ID = NewID("iss")
+		}
+	}
+	if iss.State == "" {
+		iss.State = "open"
+	}
+	if iss.Source == "" {
+		iss.Source = "manual"
+	}
+	if iss.Labels == nil {
+		iss.Labels = []string{}
+	}
+	iss.UpdatedAt = NowUTC()
+	labelsRaw, _ := json.Marshal(iss.Labels)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO project_issues(
+			id, repo_id, repo_name, github_number, title, body_markdown, state,
+			priority, labels_json, html_url, linked_task_id, source, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			title = excluded.title,
+			body_markdown = excluded.body_markdown,
+			state = excluded.state,
+			priority = excluded.priority,
+			labels_json = excluded.labels_json,
+			html_url = excluded.html_url,
+			linked_task_id = CASE WHEN excluded.linked_task_id <> '' THEN excluded.linked_task_id ELSE project_issues.linked_task_id END,
+			source = excluded.source,
+			updated_at = excluded.updated_at`,
+		iss.ID, iss.RepoID, iss.RepoName, iss.GitHubNumber, iss.Title, iss.BodyMarkdown, iss.State,
+		iss.Priority, string(labelsRaw), iss.HTMLURL, iss.LinkedTaskID, iss.Source, iss.UpdatedAt,
+	)
+	if err != nil {
+		return err
+	}
+	_, _ = s.AppendEvent(ctx, -1, "", "issue_upserted", iss)
+	return nil
+}
+
+func (s *Store) ListProjectIssues(ctx context.Context, repoName string) ([]ProjectIssue, error) {
+	q := `SELECT id, repo_id, repo_name, github_number, title, body_markdown, state,
+	             priority, labels_json, html_url, linked_task_id, source, updated_at
+	      FROM project_issues`
+	var args []any
+	if repoName != "" {
+		q += ` WHERE repo_name = ?`
+		args = append(args, repoName)
+	}
+	q += ` ORDER BY CASE WHEN state = 'open' THEN 0 ELSE 1 END, priority ASC, updated_at DESC`
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ProjectIssue
+	for rows.Next() {
+		var iss ProjectIssue
+		var labelsRaw string
+		if err := rows.Scan(&iss.ID, &iss.RepoID, &iss.RepoName, &iss.GitHubNumber, &iss.Title,
+			&iss.BodyMarkdown, &iss.State, &iss.Priority, &labelsRaw, &iss.HTMLURL,
+			&iss.LinkedTaskID, &iss.Source, &iss.UpdatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(labelsRaw), &iss.Labels)
+		if iss.Labels == nil {
+			iss.Labels = []string{}
+		}
+		out = append(out, iss)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetProjectIssue(ctx context.Context, id string) (ProjectIssue, error) {
+	var iss ProjectIssue
+	var labelsRaw string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, repo_id, repo_name, github_number, title, body_markdown, state,
+		       priority, labels_json, html_url, linked_task_id, source, updated_at
+		FROM project_issues WHERE id = ?`, id).
+		Scan(&iss.ID, &iss.RepoID, &iss.RepoName, &iss.GitHubNumber, &iss.Title,
+			&iss.BodyMarkdown, &iss.State, &iss.Priority, &labelsRaw, &iss.HTMLURL,
+			&iss.LinkedTaskID, &iss.Source, &iss.UpdatedAt)
+	if err != nil {
+		return ProjectIssue{}, err
+	}
+	_ = json.Unmarshal([]byte(labelsRaw), &iss.Labels)
+	if iss.Labels == nil {
+		iss.Labels = []string{}
+	}
+	return iss, nil
+}
+
+func (s *Store) LinkIssueToTask(ctx context.Context, issueID, taskID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE project_issues SET linked_task_id = ?, updated_at = ? WHERE id = ?`, taskID, NowUTC(), issueID)
+	return err
+}
+
+func (s *Store) DeleteProjectIssue(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM project_issues WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return errors.New("issue not found")
+	}
+	return nil
+}
+
+// Rollout tracks a service/release deployment progressing across environments over time.
+type Rollout struct {
+	ID             string         `json:"id"`
+	RepoName       string         `json:"repo_name"`
+	Version        string         `json:"version"`
+	Stage          string         `json:"stage"`  // preview | staging | production
+	Status         string         `json:"status"` // planned | rolling_out | verifying | live | degraded | rolled_back
+	CommitSHA      string         `json:"commit_sha,omitempty"`
+	Summary        string         `json:"summary"`
+	LinkedTaskIDs  []string       `json:"linked_task_ids"`
+	PRURLs         []string       `json:"pr_urls"`
+	HealthSnapshot map[string]any `json:"health_snapshot"`
+	CreatedByLogin string         `json:"created_by_login"`
+	CreatedAt      string         `json:"created_at"`
+	UpdatedAt      string         `json:"updated_at"`
+}
+
+// RolloutEvent records chronological deployment transitions and health telemetry over time.
+type RolloutEvent struct {
+	ID         int64          `json:"id"`
+	RolloutID  string         `json:"rollout_id"`
+	RepoName   string         `json:"repo_name"`
+	Stage      string         `json:"stage"`
+	EventType  string         `json:"event_type"` // created | promoted | verified | live | rolled_back | degraded
+	ActorLogin string         `json:"actor_login"`
+	Note       string         `json:"note"`
+	Metrics    map[string]any `json:"metrics"`
+	CreatedAt  string         `json:"created_at"`
+}
+
+func (s *Store) CreateRollout(ctx context.Context, r *Rollout, actor, note string) error {
+	if r.ID == "" {
+		r.ID = NewID("rel")
+	}
+	if r.Stage == "" {
+		r.Stage = "preview"
+	}
+	if r.Status == "" {
+		r.Status = "verifying"
+	}
+	now := NowUTC()
+	if r.CreatedAt == "" {
+		r.CreatedAt = now
+	}
+	r.UpdatedAt = now
+	if r.LinkedTaskIDs == nil {
+		r.LinkedTaskIDs = []string{}
+	}
+	if r.PRURLs == nil {
+		r.PRURLs = []string{}
+	}
+	if r.HealthSnapshot == nil {
+		r.HealthSnapshot = map[string]any{}
+	}
+	tRaw, _ := json.Marshal(r.LinkedTaskIDs)
+	pRaw, _ := json.Marshal(r.PRURLs)
+	hRaw, _ := json.Marshal(r.HealthSnapshot)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO rollouts(
+			id, repo_name, version, stage, status, commit_sha, summary,
+			linked_task_ids_json, pr_urls_json, health_snapshot_json,
+			created_by_login, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.ID, r.RepoName, r.Version, r.Stage, r.Status, r.CommitSHA, r.Summary,
+		string(tRaw), string(pRaw), string(hRaw), r.CreatedByLogin, r.CreatedAt, r.UpdatedAt,
+	)
+	if err != nil {
+		return err
+	}
+	if note == "" {
+		note = fmt.Sprintf("Started rollout %s in %s", r.Version, r.Stage)
+	}
+	_ = s.AppendRolloutEvent(ctx, RolloutEvent{
+		RolloutID:  r.ID,
+		RepoName:   r.RepoName,
+		Stage:      r.Stage,
+		EventType:  "created",
+		ActorLogin: actor,
+		Note:       note,
+		Metrics:    r.HealthSnapshot,
+		CreatedAt:  r.CreatedAt,
+	})
+	_, _ = s.AppendEvent(ctx, -1, "", "rollout_created", r)
+	return nil
+}
+
+func (s *Store) GetRollout(ctx context.Context, id string) (Rollout, error) {
+	var r Rollout
+	var tRaw, pRaw, hRaw string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, repo_name, version, stage, status, commit_sha, summary,
+		       linked_task_ids_json, pr_urls_json, health_snapshot_json,
+		       created_by_login, created_at, updated_at
+		FROM rollouts WHERE id = ?`, id).
+		Scan(&r.ID, &r.RepoName, &r.Version, &r.Stage, &r.Status, &r.CommitSHA, &r.Summary,
+			&tRaw, &pRaw, &hRaw, &r.CreatedByLogin, &r.CreatedAt, &r.UpdatedAt)
+	if err != nil {
+		return Rollout{}, err
+	}
+	_ = json.Unmarshal([]byte(tRaw), &r.LinkedTaskIDs)
+	_ = json.Unmarshal([]byte(pRaw), &r.PRURLs)
+	_ = json.Unmarshal([]byte(hRaw), &r.HealthSnapshot)
+	if r.LinkedTaskIDs == nil {
+		r.LinkedTaskIDs = []string{}
+	}
+	if r.PRURLs == nil {
+		r.PRURLs = []string{}
+	}
+	if r.HealthSnapshot == nil {
+		r.HealthSnapshot = map[string]any{}
+	}
+	return r, nil
+}
+
+func (s *Store) ListRollouts(ctx context.Context, repoName string) ([]Rollout, error) {
+	q := `SELECT id, repo_name, version, stage, status, commit_sha, summary,
+	             linked_task_ids_json, pr_urls_json, health_snapshot_json,
+	             created_by_login, created_at, updated_at
+	      FROM rollouts`
+	var args []any
+	if repoName != "" {
+		q += ` WHERE repo_name = ?`
+		args = append(args, repoName)
+	}
+	q += ` ORDER BY updated_at DESC`
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Rollout
+	for rows.Next() {
+		var r Rollout
+		var tRaw, pRaw, hRaw string
+		if err := rows.Scan(&r.ID, &r.RepoName, &r.Version, &r.Stage, &r.Status, &r.CommitSHA, &r.Summary,
+			&tRaw, &pRaw, &hRaw, &r.CreatedByLogin, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(tRaw), &r.LinkedTaskIDs)
+		_ = json.Unmarshal([]byte(pRaw), &r.PRURLs)
+		_ = json.Unmarshal([]byte(hRaw), &r.HealthSnapshot)
+		if r.LinkedTaskIDs == nil {
+			r.LinkedTaskIDs = []string{}
+		}
+		if r.PRURLs == nil {
+			r.PRURLs = []string{}
+		}
+		if r.HealthSnapshot == nil {
+			r.HealthSnapshot = map[string]any{}
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateRolloutStage(ctx context.Context, id, stage, status, actor, note, eventType string, snapshot map[string]any) (Rollout, error) {
+	r, err := s.GetRollout(ctx, id)
+	if err != nil {
+		return Rollout{}, err
+	}
+	if stage != "" {
+		r.Stage = stage
+	}
+	if status != "" {
+		r.Status = status
+	}
+	if snapshot != nil {
+		r.HealthSnapshot = snapshot
+	}
+	r.UpdatedAt = NowUTC()
+	hRaw, _ := json.Marshal(r.HealthSnapshot)
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE rollouts SET stage = ?, status = ?, health_snapshot_json = ?, updated_at = ?
+		WHERE id = ?`, r.Stage, r.Status, string(hRaw), r.UpdatedAt, r.ID); err != nil {
+		return Rollout{}, err
+	}
+	if eventType == "" {
+		eventType = "promoted"
+	}
+	_ = s.AppendRolloutEvent(ctx, RolloutEvent{
+		RolloutID:  r.ID,
+		RepoName:   r.RepoName,
+		Stage:      r.Stage,
+		EventType:  eventType,
+		ActorLogin: actor,
+		Note:       note,
+		Metrics:    r.HealthSnapshot,
+		CreatedAt:  r.UpdatedAt,
+	})
+	_, _ = s.AppendEvent(ctx, -1, "", "rollout_updated", r)
+	return r, nil
+}
+
+func (s *Store) AppendRolloutEvent(ctx context.Context, ev RolloutEvent) error {
+	if ev.CreatedAt == "" {
+		ev.CreatedAt = NowUTC()
+	}
+	if ev.Metrics == nil {
+		ev.Metrics = map[string]any{}
+	}
+	mRaw, _ := json.Marshal(ev.Metrics)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO rollout_events(rollout_id, repo_name, stage, event_type, actor_login, note, metrics_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		ev.RolloutID, ev.RepoName, ev.Stage, ev.EventType, ev.ActorLogin, ev.Note, string(mRaw), ev.CreatedAt,
+	)
+	return err
+}
+
+func (s *Store) ListRolloutEvents(ctx context.Context, repoName string, limit int) ([]RolloutEvent, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	q := `SELECT id, rollout_id, repo_name, stage, event_type, actor_login, note, metrics_json, created_at
+	      FROM rollout_events`
+	var args []any
+	if repoName != "" {
+		q += ` WHERE repo_name = ?`
+		args = append(args, repoName)
+	}
+	q += ` ORDER BY created_at DESC, id DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RolloutEvent
+	for rows.Next() {
+		var ev RolloutEvent
+		var mRaw string
+		if err := rows.Scan(&ev.ID, &ev.RolloutID, &ev.RepoName, &ev.Stage, &ev.EventType,
+			&ev.ActorLogin, &ev.Note, &mRaw, &ev.CreatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(mRaw), &ev.Metrics)
+		if ev.Metrics == nil {
+			ev.Metrics = map[string]any{}
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
 }

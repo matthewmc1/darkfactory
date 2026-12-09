@@ -198,11 +198,27 @@ export function TaskDetailDrawer({
       >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-[#e5e3dc] bg-[#faf9f6] px-5 py-3.5">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="font-mono-code text-xs font-semibold text-[#111110]">{taskId}</span>
             {task && (
               <span className="font-mono-code text-xs text-[#8a877f]">· {task.repo}</span>
             )}
+            {task?.github_issue_number ? (
+              task.github_issue_url ? (
+                <a
+                  href={task.github_issue_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-mono-code rounded border border-[#d4d1c7] bg-white px-1.5 py-0.5 text-[10px] font-medium text-[#111110] hover:border-[#111110]"
+                >
+                  GH #{task.github_issue_number}
+                </a>
+              ) : (
+                <span className="font-mono-code rounded border border-[#d4d1c7] bg-white px-1.5 py-0.5 text-[10px] font-medium text-[#111110]">
+                  GH #{task.github_issue_number}
+                </span>
+              )
+            ) : null}
           </div>
           <div className="flex items-center gap-2">
             {!readOnly && task && !editing && (

@@ -285,6 +285,27 @@ export function TasksBoardView({
                       {t.repo}
                     </span>
                     <span className="font-mono-code text-[10px] font-medium text-[#8a877f]">P{t.priority}</span>
+                    {t.github_issue_number ? (
+                      t.github_issue_url ? (
+                        <a
+                          href={t.github_issue_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="font-mono-code rounded border border-[#d4d1c7] bg-white px-1.5 py-0.5 text-[10px] font-medium text-[#111110] hover:border-[#111110]"
+                        >
+                          GH #{t.github_issue_number}
+                        </a>
+                      ) : (
+                        <span className="font-mono-code rounded border border-[#d4d1c7] bg-white px-1.5 py-0.5 text-[10px] font-medium text-[#111110]">
+                          GH #{t.github_issue_number}
+                        </span>
+                      )
+                    ) : null}
+                    {t.adr_ids && t.adr_ids.length > 0 && (
+                      <span className="font-mono-code rounded border border-[#bbf7d0] bg-[#ecfdf5] px-1.5 py-0.5 text-[10px] font-medium text-[#0e6b44]">
+                        {t.adr_ids.length} ADR{t.adr_ids.length > 1 ? 's' : ''}
+                      </span>
+                    )}
                     {t.depends_on.length > 0 && (
                       <span className="font-mono-code text-[10px] text-[#9a4d09]">
                         after {t.depends_on.join(', ')}

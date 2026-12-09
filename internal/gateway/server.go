@@ -114,6 +114,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/repos/{id}", s.withWriteAuth(s.handleDeleteRepo))
 	mux.HandleFunc("POST /api/v1/repos/{id}/init", s.withWriteAuth(s.handleInitRepo))
 
+	// Factory Projects, Architecture Decisions (ADRs), GitHub Sync, Parallel Waves, Rollouts & Insights.
+	s.registerProjectRoutes(mux)
+
 	// Redacted Native PWA Web Push (VAPID).
 	mux.HandleFunc("GET /api/v1/push/vapid-key", s.withAuth(s.handleVAPIDKey))
 	mux.HandleFunc("POST /api/v1/push/subscribe", s.withWriteAuth(s.handlePushSubscribe))

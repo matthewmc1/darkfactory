@@ -1,16 +1,18 @@
-import { Cpu, FolderGit2, Inbox, KanbanSquare, Plus, Search, Server, X } from 'lucide-react';
+import { Cpu, FolderGit2, Inbox, KanbanSquare, Plus, Rocket, Search, Server, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { Run, ServiceStatus, TaskItem } from '../types';
+import type { FactoryProject, Run, ServiceStatus, TaskItem } from '../types';
 
 interface CommandPaletteProps {
+  projects: FactoryProject[];
   tasks: TaskItem[];
   runs: Run[];
   services: ServiceStatus[];
   readOnly: boolean;
   onClose: () => void;
-  onNavigate: (tab: 'inbox' | 'tasks' | 'sessions' | 'services' | 'repos') => void;
+  onNavigate: (tab: 'projects' | 'inbox' | 'tasks' | 'sessions' | 'services') => void;
   onSelectTask: (taskId: string) => void;
   onSelectRun: (runId: string) => void;
+  onNewProject: () => void;
   onNewTask: () => void;
   onNewRun: () => void;
 }
@@ -25,6 +27,7 @@ interface PaletteItem {
 }
 
 export function CommandPalette({
+  projects,
   tasks,
   runs,
   services,
@@ -33,6 +36,7 @@ export function CommandPalette({
   onNavigate,
   onSelectTask,
   onSelectRun,
+  onNewProject,
   onNewTask,
   onNewRun,
 }: CommandPaletteProps) {
@@ -51,17 +55,31 @@ export function CommandPalette({
 
   const items = useMemo<PaletteItem[]>(() => {
     const base: PaletteItem[] = [
+      { id: 'nav-projects', section: 'Navigate', title: 'Go to Factory Projects & Architecture', icon: FolderGit2, action: () => { onNavigate('projects'); onClose(); } },
       { id: 'nav-inbox', section: 'Navigate', title: 'Go to Triage Inbox', icon: Inbox, action: () => { onNavigate('inbox'); onClose(); } },
       { id: 'nav-tasks', section: 'Navigate', title: 'Go to Shared Tasks', icon: KanbanSquare, action: () => { onNavigate('tasks'); onClose(); } },
       { id: 'nav-sessions', section: 'Navigate', title: 'Go to Agent Sessions', icon: Cpu, action: () => { onNavigate('sessions'); onClose(); } },
-      { id: 'nav-services', section: 'Navigate', title: 'Go to Connected Services', icon: Server, action: () => { onNavigate('services'); onClose(); } },
-      { id: 'nav-repos', section: 'Navigate', title: 'Go to Registered Repositories', icon: FolderGit2, action: () => { onNavigate('repos'); onClose(); } },
+      { id: 'nav-services', section: 'Navigate', title: 'Go to Services & Rollouts', icon: Server, action: () => { onNavigate('services'); onClose(); } },
     ];
     if (!readOnly) {
       base.unshift(
+        { id: 'act-project', section: 'Actions', title: 'Start new factory project', subtitle: 'Bootstrap repo, ADRs, guardrails & parallel waves', icon: Rocket, action: () => { onClose(); onNewProject(); } },
         { id: 'act-task', section: 'Actions', title: 'Create planned shared task', subtitle: 'Assign repo, scope locks & DAG dependencies', icon: Plus, action: () => { onClose(); onNewTask(); } },
         { id: 'act-run', section: 'Actions', title: 'Launch isolated agent session', subtitle: 'Start Claude Pro Max or Gemini Ultra worktree run', icon: Plus, action: () => { onClose(); onNewRun(); } },
       );
+    }
+    for (const p of projects) {
+      base.push({
+        id: `proj-${p.id}`,
+        section: 'Projects',
+        title: p.display_name || p.name,
+        subtitle: `${p.github_repo || p.name} · ${p.adr_accepted} ADRs · ${p.ready_wave_task_ids.length} wave-ready`,
+        icon: FolderGit2,
+        action: () => {
+          onNavigate('projects');
+          onClose();
+        },
+      });
     }
     for (const t of tasks) {
       base.push({
@@ -108,7 +126,7 @@ export function CommandPalette({
     return base
       .filter((it) => `${it.title} ${it.subtitle ?? ''} ${it.section}`.toLowerCase().includes(q))
       .slice(0, 12);
-  }, [tasks, runs, services, readOnly, query, onNavigate, onSelectTask, onSelectRun, onNewTask, onNewRun, onClose]);
+  }, [projects, tasks, runs, services, readOnly, query, onNavigate, onSelectTask, onSelectRun, onNewProject, onNewTask, onNewRun, onClose]);
 
   useEffect(() => {
     setActiveIndex(0);

@@ -66,11 +66,14 @@ type Task struct {
 	ClaimedByRunID string       `json:"claimed_by_run_id,omitempty"`
 	LeaseMode      string       `json:"lease_mode"`
 	LeaseExpiresAt string       `json:"lease_expires_at,omitempty"`
-	Branch         string       `json:"branch,omitempty"`
-	PRURL          string       `json:"pr_url,omitempty"`
-	CreatedByLogin string       `json:"created_by_login"`
-	CreatedAt      string       `json:"created_at"`
-	UpdatedAt      string       `json:"updated_at"`
+	Branch            string       `json:"branch,omitempty"`
+	PRURL             string       `json:"pr_url,omitempty"`
+	GitHubIssueNumber int          `json:"github_issue_number,omitempty"`
+	GitHubIssueURL    string       `json:"github_issue_url,omitempty"`
+	ADRIDs            []string     `json:"adr_ids"`
+	CreatedByLogin    string       `json:"created_by_login"`
+	CreatedAt         string       `json:"created_at"`
+	UpdatedAt         string       `json:"updated_at"`
 }
 
 // ScopeLock represents an active file/module lock held by a claimed task.
@@ -119,15 +122,18 @@ type DriftConflict struct {
 
 // CreateTaskReq defines inputs to create a new task or subtask.
 type CreateTaskReq struct {
-	ID           string   `json:"id,omitempty"`
-	ParentID     string   `json:"parent_id,omitempty"`
-	Repo         string   `json:"repo"`
-	Title        string   `json:"title"`
-	SpecMarkdown string   `json:"spec_markdown"`
-	Priority     int      `json:"priority"`
-	Labels       []string `json:"labels,omitempty"`
-	ScopePaths   []string `json:"scope_paths,omitempty"`
-	DependsOn    []string `json:"depends_on,omitempty"`
+	ID                string   `json:"id,omitempty"`
+	ParentID          string   `json:"parent_id,omitempty"`
+	Repo              string   `json:"repo"`
+	Title             string   `json:"title"`
+	SpecMarkdown      string   `json:"spec_markdown"`
+	Priority          int      `json:"priority"`
+	Labels            []string `json:"labels,omitempty"`
+	ScopePaths        []string `json:"scope_paths,omitempty"`
+	DependsOn         []string `json:"depends_on,omitempty"`
+	GitHubIssueNumber int      `json:"github_issue_number,omitempty"`
+	GitHubIssueURL    string   `json:"github_issue_url,omitempty"`
+	ADRIDs            []string `json:"adr_ids,omitempty"`
 }
 
 // TransitionReq advances a task's workflow status and labels.
@@ -142,15 +148,19 @@ type TransitionReq struct {
 
 // UpdateTaskReq edits mutable task fields (title, spec, priority, labels, scopes, DAG dependencies).
 type UpdateTaskReq struct {
-	Title        *string  `json:"title,omitempty"`
-	SpecMarkdown *string  `json:"spec_markdown,omitempty"`
-	Priority     *int     `json:"priority,omitempty"`
-	Labels       []string `json:"labels,omitempty"`
-	ScopePaths   []string `json:"scope_paths,omitempty"`
-	DependsOn    []string `json:"depends_on,omitempty"`
-	UpdateScopes bool     `json:"update_scopes,omitempty"`
-	UpdateDeps   bool     `json:"update_deps,omitempty"`
-	UpdateLabels bool     `json:"update_labels,omitempty"`
+	Title             *string  `json:"title,omitempty"`
+	SpecMarkdown      *string  `json:"spec_markdown,omitempty"`
+	Priority          *int     `json:"priority,omitempty"`
+	Labels            []string `json:"labels,omitempty"`
+	ScopePaths        []string `json:"scope_paths,omitempty"`
+	DependsOn         []string `json:"depends_on,omitempty"`
+	GitHubIssueNumber *int     `json:"github_issue_number,omitempty"`
+	GitHubIssueURL    *string  `json:"github_issue_url,omitempty"`
+	ADRIDs            []string `json:"adr_ids,omitempty"`
+	UpdateScopes      bool     `json:"update_scopes,omitempty"`
+	UpdateDeps        bool     `json:"update_deps,omitempty"`
+	UpdateLabels      bool     `json:"update_labels,omitempty"`
+	UpdateADRs        bool     `json:"update_adrs,omitempty"`
 }
 
 // Engine coordinates host-wide atomic task leases, DAG dependencies, and scope locks.
@@ -195,6 +205,11 @@ func (e *Engine) CreateTask(ctx context.Context, caller Caller, req CreateTaskRe
 
 	labelsRaw, _ := json.Marshal(labels)
 	scopesRaw, _ := json.Marshal(scopes)
+	adrIDs := req.ADRIDs
+	if adrIDs == nil {
+		adrIDs = []string{}
+	}
+	adrsRaw, _ := json.Marshal(adrIDs)
 
 	conn, err := e.store.DB().Conn(ctx)
 	if err != nil {
@@ -219,10 +234,12 @@ func (e *Engine) CreateTask(ctx context.Context, caller Caller, req CreateTaskRe
 	if _, err := conn.ExecContext(ctx, `
 		INSERT INTO tasks(
 			id, parent_id, repo, title, spec_markdown, status, priority,
-			labels_json, scope_paths_json, lease_mode, created_by_login, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			labels_json, scope_paths_json, lease_mode, github_issue_number, github_issue_url,
+			adr_ids_json, created_by_login, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, parentNullable, req.Repo, req.Title, req.SpecMarkdown, StatusPlanned, req.Priority,
-		string(labelsRaw), string(scopesRaw), LeaseNone, caller.Login, now, now,
+		string(labelsRaw), string(scopesRaw), LeaseNone, req.GitHubIssueNumber, strings.TrimSpace(req.GitHubIssueURL),
+		string(adrsRaw), caller.Login, now, now,
 	); err != nil {
 		return Task{}, fmt.Errorf("insert task: %w", err)
 	}
@@ -283,7 +300,9 @@ func (e *Engine) GetTask(ctx context.Context, id string) (Task, error) {
 		SELECT id, COALESCE(parent_id, ''), repo, title, spec_markdown, status, priority,
 		       labels_json, scope_paths_json, claimed_by_uid, COALESCE(claimed_by_login, ''),
 		       COALESCE(claimed_by_run_id, ''), lease_mode, COALESCE(lease_expires_at, ''),
-		       COALESCE(branch, ''), COALESCE(pr_url, ''), created_by_login, created_at, updated_at
+		       COALESCE(branch, ''), COALESCE(pr_url, ''),
+		       COALESCE(github_issue_number, 0), COALESCE(github_issue_url, ''), COALESCE(adr_ids_json, '[]'),
+		       created_by_login, created_at, updated_at
 		FROM tasks WHERE id = ?`, id)
 	t, err := scanTask(row)
 	if err != nil {
@@ -301,7 +320,9 @@ func (e *Engine) ListTasks(ctx context.Context, repo, status, label string) ([]T
 		SELECT id, COALESCE(parent_id, ''), repo, title, spec_markdown, status, priority,
 		       labels_json, scope_paths_json, claimed_by_uid, COALESCE(claimed_by_login, ''),
 		       COALESCE(claimed_by_run_id, ''), lease_mode, COALESCE(lease_expires_at, ''),
-		       COALESCE(branch, ''), COALESCE(pr_url, ''), created_by_login, created_at, updated_at
+		       COALESCE(branch, ''), COALESCE(pr_url, ''),
+		       COALESCE(github_issue_number, 0), COALESCE(github_issue_url, ''), COALESCE(adr_ids_json, '[]'),
+		       created_by_login, created_at, updated_at
 		FROM tasks WHERE 1=1`
 	var args []any
 	if repo != "" {
@@ -407,7 +428,9 @@ func (e *Engine) ClaimTask(ctx context.Context, caller Caller, taskID string, le
 		SELECT id, COALESCE(parent_id, ''), repo, title, spec_markdown, status, priority,
 		       labels_json, scope_paths_json, claimed_by_uid, COALESCE(claimed_by_login, ''),
 		       COALESCE(claimed_by_run_id, ''), lease_mode, COALESCE(lease_expires_at, ''),
-		       COALESCE(branch, ''), COALESCE(pr_url, ''), created_by_login, created_at, updated_at
+		       COALESCE(branch, ''), COALESCE(pr_url, ''),
+		       COALESCE(github_issue_number, 0), COALESCE(github_issue_url, ''), COALESCE(adr_ids_json, '[]'),
+		       created_by_login, created_at, updated_at
 		FROM tasks WHERE id = ?`, taskID)
 	t, err := scanTask(row)
 	if err != nil {
@@ -1030,8 +1053,25 @@ func (e *Engine) UpdateTask(ctx context.Context, caller Caller, taskID string, r
 		}
 	}
 
+	ghNum := t.GitHubIssueNumber
+	if req.GitHubIssueNumber != nil {
+		ghNum = *req.GitHubIssueNumber
+	}
+	ghURL := t.GitHubIssueURL
+	if req.GitHubIssueURL != nil {
+		ghURL = strings.TrimSpace(*req.GitHubIssueURL)
+	}
+	adrs := t.ADRIDs
+	if req.UpdateADRs || req.ADRIDs != nil {
+		adrs = req.ADRIDs
+		if adrs == nil {
+			adrs = []string{}
+		}
+	}
+
 	labelsRaw, _ := json.Marshal(labels)
 	scopesRaw, _ := json.Marshal(scopes)
+	adrsRaw, _ := json.Marshal(adrs)
 	nowStr := e.nowFn().Format(time.RFC3339Nano)
 
 	conn, err := e.store.DB().Conn(ctx)
@@ -1050,9 +1090,10 @@ func (e *Engine) UpdateTask(ctx context.Context, caller Caller, taskID string, r
 	}()
 
 	if _, err := conn.ExecContext(ctx, `
-		UPDATE tasks SET title = ?, spec_markdown = ?, priority = ?, labels_json = ?, scope_paths_json = ?, updated_at = ?
+		UPDATE tasks SET title = ?, spec_markdown = ?, priority = ?, labels_json = ?, scope_paths_json = ?,
+		                 github_issue_number = ?, github_issue_url = ?, adr_ids_json = ?, updated_at = ?
 		WHERE id = ?`,
-		title, spec, prio, string(labelsRaw), string(scopesRaw), nowStr, taskID,
+		title, spec, prio, string(labelsRaw), string(scopesRaw), ghNum, ghURL, string(adrsRaw), nowStr, taskID,
 	); err != nil {
 		return Task{}, err
 	}
@@ -1129,7 +1170,9 @@ func (e *Engine) ListSubtasks(ctx context.Context, parentID string) ([]Task, err
 		SELECT id, COALESCE(parent_id, ''), repo, title, spec_markdown, status, priority,
 		       labels_json, scope_paths_json, claimed_by_uid, COALESCE(claimed_by_login, ''),
 		       COALESCE(claimed_by_run_id, ''), lease_mode, COALESCE(lease_expires_at, ''),
-		       COALESCE(branch, ''), COALESCE(pr_url, ''), created_by_login, created_at, updated_at
+		       COALESCE(branch, ''), COALESCE(pr_url, ''),
+		       COALESCE(github_issue_number, 0), COALESCE(github_issue_url, ''), COALESCE(adr_ids_json, '[]'),
+		       created_by_login, created_at, updated_at
 		FROM tasks WHERE parent_id = ? ORDER BY priority ASC, created_at ASC`, parentID)
 	if err != nil {
 		return nil, err
@@ -1386,15 +1429,59 @@ type taskScanner interface {
 	Scan(dest ...any) error
 }
 
+// TasksScopeOverlap reports whether two tasks declare overlapping file/module scope globs in the same repo.
+func TasksScopeOverlap(a, b Task) bool {
+	for _, ra := range a.ScopePaths {
+		sa := ParseScopeSpec(ra, a.Repo)
+		for _, rb := range b.ScopePaths {
+			sb := ParseScopeSpec(rb, b.Repo)
+			if sa.Repo == sb.Repo && GlobsOverlap(sa.PathGlob, sb.PathGlob) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ComputeParallelWave selects a greedy maximal conflict-free set of ready tasks that can be
+// launched simultaneously in isolated herdr/tmux worktrees with zero scope-lock collisions.
+func (e *Engine) ComputeParallelWave(ctx context.Context, repo string, maxTasks int) ([]Task, error) {
+	ready, err := e.ListReadyTasks(ctx, repo, nil)
+	if err != nil {
+		return nil, err
+	}
+	if maxTasks <= 0 {
+		maxTasks = 4
+	}
+	var wave []Task
+	for _, cand := range ready {
+		if len(wave) >= maxTasks {
+			break
+		}
+		conflict := false
+		for _, chosen := range wave {
+			if TasksScopeOverlap(cand, chosen) {
+				conflict = true
+				break
+			}
+		}
+		if !conflict {
+			wave = append(wave, cand)
+		}
+	}
+	return wave, nil
+}
+
 func scanTask(rs taskScanner) (Task, error) {
 	var t Task
-	var labelsRaw, scopesRaw string
+	var labelsRaw, scopesRaw, adrsRaw string
 	var uid sql.NullInt64
 	err := rs.Scan(
 		&t.ID, &t.ParentID, &t.Repo, &t.Title, &t.SpecMarkdown, &t.Status, &t.Priority,
 		&labelsRaw, &scopesRaw, &uid, &t.ClaimedByLogin, &t.ClaimedByRunID,
-		&t.LeaseMode, &t.LeaseExpiresAt, &t.Branch, &t.PRURL, &t.CreatedByLogin,
-		&t.CreatedAt, &t.UpdatedAt,
+		&t.LeaseMode, &t.LeaseExpiresAt, &t.Branch, &t.PRURL,
+		&t.GitHubIssueNumber, &t.GitHubIssueURL, &adrsRaw,
+		&t.CreatedByLogin, &t.CreatedAt, &t.UpdatedAt,
 	)
 	if err != nil {
 		return Task{}, err
@@ -1405,11 +1492,15 @@ func scanTask(rs taskScanner) (Task, error) {
 	}
 	_ = json.Unmarshal([]byte(labelsRaw), &t.Labels)
 	_ = json.Unmarshal([]byte(scopesRaw), &t.ScopePaths)
+	_ = json.Unmarshal([]byte(adrsRaw), &t.ADRIDs)
 	if t.Labels == nil {
 		t.Labels = []string{}
 	}
 	if t.ScopePaths == nil {
 		t.ScopePaths = []string{}
+	}
+	if t.ADRIDs == nil {
+		t.ADRIDs = []string{}
 	}
 	return t, nil
 }
