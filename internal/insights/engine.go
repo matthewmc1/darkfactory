@@ -6,22 +6,27 @@ import (
 	"path/filepath"
 	"sort"
 
+	"github.com/matthewmc1/darkfactory/internal/harness"
 	"github.com/matthewmc1/darkfactory/internal/services"
 	"github.com/matthewmc1/darkfactory/internal/store"
 	"github.com/matthewmc1/darkfactory/internal/tasks"
+	"github.com/matthewmc1/darkfactory/internal/vcs"
 )
 
-// ActionableInsight is a prioritized, concrete recommendation computed from live factory state.
+// ActionableInsight is a prioritized, concrete recommendation computed from live factory state,
+// enriched with ready-to-launch AGY, Pi, Claude, Codex, OpenCode, and herdr/tmux handoffs.
 type ActionableInsight struct {
-	ID            string         `json:"id"`
-	Severity      string         `json:"severity"` // critical | warning | opportunity | info
-	Category      string         `json:"category"` // approval | service_health | parallelism | rollout | scope_contention | github | architecture
-	Repo          string         `json:"repo,omitempty"`
-	Title         string         `json:"title"`
-	Detail        string         `json:"detail"`
-	ActionKind    string         `json:"action_kind"` // open_inbox | launch_wave | promote_rollout | promote_issue | accept_adr | sync_architecture | open_services | open_task
-	ActionLabel   string         `json:"action_label"`
-	ActionPayload map[string]any `json:"action_payload,omitempty"`
+	ID            string                 `json:"id"`
+	Severity      string                 `json:"severity"` // critical | warning | opportunity | info
+	Category      string                 `json:"category"` // approval | service_health | merge_train | parallelism | rollout | scope_contention | github | architecture
+	Repo          string                 `json:"repo,omitempty"`
+	ClientName    string                 `json:"client_name,omitempty"`
+	Title         string                 `json:"title"`
+	Detail        string                 `json:"detail"`
+	ActionKind    string                 `json:"action_kind"` // open_inbox | open_train | run_merge_train | launch_wave | promote_rollout | promote_issue | accept_adr | sync_architecture | open_services | open_task
+	ActionLabel   string                 `json:"action_label"`
+	ActionPayload map[string]any         `json:"action_payload,omitempty"`
+	Handoff       *harness.HandoffBundle `json:"handoff,omitempty"`
 }
 
 // Snapshot holds the live factory state fed into Compute.
@@ -35,11 +40,63 @@ type Snapshot struct {
 	Issues    []store.ProjectIssue
 	Rollouts  []store.Rollout
 	Services  []services.ServiceStatus
+	Changes   []store.ChangeUnit
 }
 
 // Compute derives deterministic, actionable insights ordered by urgency and impact.
 func Compute(snap Snapshot) []ActionableInsight {
 	var out []ActionableInsight
+
+	repoMeta := make(map[string]store.RegisteredRepo, len(snap.Repos))
+	for _, r := range snap.Repos {
+		repoMeta[r.Name] = r
+	}
+	runByID := make(map[string]store.Run, len(snap.Runs))
+	for _, r := range snap.Runs {
+		runByID[r.ID] = r
+	}
+
+	makeHandoff := func(repo, taskID, runID, title, brief string) *harness.HandoffBundle {
+		var workdir, client, backend, branch string
+		if rm, ok := repoMeta[repo]; ok {
+			workdir = rm.LocalPath
+			client = rm.ClientName
+			backend = rm.PreferredBackend
+			branch = rm.DefaultBranch
+		}
+		if runID != "" {
+			if rn, ok := runByID[runID]; ok {
+				if rn.WorktreePath != "" {
+					workdir = rn.WorktreePath
+				}
+				if rn.Backend != "" {
+					backend = rn.Backend
+				}
+				if rn.Branch != "" {
+					branch = rn.Branch
+				}
+			}
+		}
+		b := harness.BuildHandoffBundle(harness.HandoffTarget{
+			Repo:        repo,
+			ClientName:  client,
+			Workdir:     workdir,
+			Branch:      branch,
+			TaskID:      taskID,
+			RunID:       runID,
+			Backend:     backend,
+			Title:       title,
+			PromptBrief: brief,
+		})
+		return &b
+	}
+
+	clientFor := func(repo string) string {
+		if rm, ok := repoMeta[repo]; ok && rm.ClientName != "" {
+			return rm.ClientName
+		}
+		return ""
+	}
 
 	// 1. Pending human approvals blocking active sessions.
 	for _, a := range snap.Approvals {
@@ -47,17 +104,15 @@ func Compute(snap Snapshot) []ActionableInsight {
 			continue
 		}
 		repo := ""
-		for _, r := range snap.Runs {
-			if r.ID == a.RunID {
-				repo = r.Repo
-				break
-			}
+		if rn, ok := runByID[a.RunID]; ok {
+			repo = rn.Repo
 		}
 		out = append(out, ActionableInsight{
 			ID:          "ins_apr_" + a.ID,
 			Severity:    "critical",
 			Category:    "approval",
 			Repo:        repo,
+			ClientName:  clientFor(repo),
 			Title:       fmt.Sprintf("Approval gate pausing session %s", a.RunID),
 			Detail:      fmt.Sprintf("%s — lease is held safely in approval_hold until you approve or steer.", a.Summary),
 			ActionKind:  "open_inbox",
@@ -66,10 +121,34 @@ func Compute(snap Snapshot) []ActionableInsight {
 				"approval_id": a.ID,
 				"run_id":      a.RunID,
 			},
+			Handoff: makeHandoff(repo, "", a.RunID, a.Summary, fmt.Sprintf("Inspect approval gate %s (%s) before resuming session %s.", a.ID, a.Summary, a.RunID)),
 		})
 	}
 
-	// 2. Degraded services that need attention or rollback.
+	// 2. Tier-2 Architectural Oversight changes waiting on the Merge Train.
+	for _, ch := range snap.Changes {
+		if ch.TrainState != vcs.TrainNeedsArchitect {
+			continue
+		}
+		out = append(out, ActionableInsight{
+			ID:          "ins_archgate_" + ch.ChangeID,
+			Severity:    "critical",
+			Category:    "merge_train",
+			Repo:        ch.RepoName,
+			ClientName:  clientFor(ch.RepoName),
+			Title:       fmt.Sprintf("Tier-2 change %s requires architectural sign-off", ch.ChangeID),
+			Detail:      fmt.Sprintf("%s (%s) touches high-risk boundaries; inspect intent or open in AGY/Pi before queuing.", ch.Title, ch.RepoName),
+			ActionKind:  "open_train",
+			ActionLabel: "Review Change",
+			ActionPayload: map[string]any{
+				"change_id": ch.ChangeID,
+				"repo":      ch.RepoName,
+			},
+			Handoff: makeHandoff(ch.RepoName, ch.TaskID, ch.RunID, ch.Title, fmt.Sprintf("Perform Tier-2 architectural review of change %s (%s): %s", ch.ChangeID, ch.Title, ch.IntentSummary)),
+		})
+	}
+
+	// 3. Degraded services that need attention or rollback.
 	for _, svc := range snap.Services {
 		if svc.Status != "degraded" {
 			continue
@@ -79,6 +158,7 @@ func Compute(snap Snapshot) []ActionableInsight {
 			Severity:    "critical",
 			Category:    "service_health",
 			Repo:        svc.Repo,
+			ClientName:  clientFor(svc.Repo),
 			Title:       fmt.Sprintf("Service %s is degraded", svc.Name),
 			Detail:      fmt.Sprintf("Latest probe returned HTTP %d (%dms). Inspect logs or roll back the active release.", svc.HTTPCode, svc.LatencyMS),
 			ActionKind:  "open_services",
@@ -87,6 +167,48 @@ func Compute(snap Snapshot) []ActionableInsight {
 				"service_id": svc.ID,
 				"repo":       svc.Repo,
 			},
+			Handoff: makeHandoff(svc.Repo, "", svc.RunID, svc.Name, fmt.Sprintf("Diagnose degraded service %s (HTTP %d, %dms).", svc.Name, svc.HTTPCode, svc.LatencyMS)),
+		})
+	}
+
+	// 4. Queued Speculative Merge Train batches ready to land atomically.
+	queuedByRepo := map[string][]store.ChangeUnit{}
+	for _, ch := range snap.Changes {
+		if ch.TrainState == vcs.TrainQueued {
+			queuedByRepo[ch.RepoName] = append(queuedByRepo[ch.RepoName], ch)
+		}
+	}
+	for repoName, list := range queuedByRepo {
+		if len(list) == 0 {
+			continue
+		}
+		cids := make([]string, 0, len(list))
+		hasConflict := false
+		for _, c := range list {
+			cids = append(cids, c.ChangeID)
+			if c.ConflictState == "first_class_conflict" {
+				hasConflict = true
+			}
+		}
+		detail := fmt.Sprintf("%d disjoint change unit(s) (%v) queued for speculative batch verification and atomic landing.", len(list), cids)
+		if hasConflict {
+			detail += " Includes a first-class conflict that binary bisect will safely isolate without blocking clean changes."
+		}
+		out = append(out, ActionableInsight{
+			ID:          "ins_train_" + repoName,
+			Severity:    "opportunity",
+			Category:    "merge_train",
+			Repo:        repoName,
+			ClientName:  clientFor(repoName),
+			Title:       fmt.Sprintf("Speculative Merge Train ready (%d change%s in %s)", len(list), pluralS(len(list)), repoName),
+			Detail:      detail,
+			ActionKind:  "run_merge_train",
+			ActionLabel: fmt.Sprintf("Run Speculative Batch (%d)", len(list)),
+			ActionPayload: map[string]any{
+				"repo":       repoName,
+				"change_ids": cids,
+			},
+			Handoff: makeHandoff(repoName, "", "", "Speculative Merge Train", fmt.Sprintf("Inspect queued Change-ID stack %v in %s before landing speculative batch.", cids, repoName)),
 		})
 	}
 
@@ -94,10 +216,6 @@ func Compute(snap Snapshot) []ActionableInsight {
 	taskStatus := make(map[string]string, len(snap.Tasks))
 	for _, t := range snap.Tasks {
 		taskStatus[t.ID] = t.Status
-	}
-	repoMeta := make(map[string]store.RegisteredRepo, len(snap.Repos))
-	for _, r := range snap.Repos {
-		repoMeta[r.Name] = r
 	}
 
 	readyByRepo := map[string][]tasks.Task{}
@@ -115,7 +233,6 @@ func Compute(snap Snapshot) []ActionableInsight {
 		if !depsDone {
 			continue
 		}
-		// Check overlap against currently active scope locks.
 		var conflictingLock *tasks.ScopeLock
 		for _, raw := range t.ScopePaths {
 			sp := tasks.ParseScopeSpec(raw, t.Repo)
@@ -135,23 +252,25 @@ func Compute(snap Snapshot) []ActionableInsight {
 				Severity:    "warning",
 				Category:    "scope_contention",
 				Repo:        t.Repo,
+				ClientName:  clientFor(t.Repo),
 				Title:       fmt.Sprintf("%s queued behind scope lock on %s", t.ID, conflictingLock.PathGlob),
 				Detail:      fmt.Sprintf("%q overlaps active task %s (%s). Split scope_paths or wait for the active worktree to finish.", t.Title, conflictingLock.TaskID, conflictingLock.RunID),
 				ActionKind:  "open_task",
 				ActionLabel: "Inspect Task",
 				ActionPayload: map[string]any{
-					"task_id":            t.ID,
-					"blocking_task_id":   conflictingLock.TaskID,
-					"blocking_run_id":    conflictingLock.RunID,
-					"overlapping_glob":   conflictingLock.PathGlob,
+					"task_id":          t.ID,
+					"blocking_task_id": conflictingLock.TaskID,
+					"blocking_run_id":  conflictingLock.RunID,
+					"overlapping_glob": conflictingLock.PathGlob,
 				},
+				Handoff: makeHandoff(t.Repo, t.ID, "", t.Title, fmt.Sprintf("Review scope overlap for %s (%s) against active lock %s.", t.ID, t.Title, conflictingLock.PathGlob)),
 			})
 			continue
 		}
 		readyByRepo[t.Repo] = append(readyByRepo[t.Repo], t)
 	}
 
-	// 3. Parallel wave opportunities per repo (pairwise conflict-free ready tasks).
+	// 5. Parallel wave opportunities per repo (pairwise conflict-free ready tasks).
 	for repoName, cands := range readyByRepo {
 		maxWave := 4
 		backend := "herdr"
@@ -191,8 +310,9 @@ func Compute(snap Snapshot) []ActionableInsight {
 				Severity:    "opportunity",
 				Category:    "parallelism",
 				Repo:        repoName,
+				ClientName:  clientFor(repoName),
 				Title:       fmt.Sprintf("%d conflict-free tasks ready for parallel %s wave", len(wave), backend),
-				Detail:      fmt.Sprintf("Tasks %v in %s declare disjoint scope_paths and can run simultaneously on isolated worktrees with zero merge contention.", ids, repoName),
+				Detail:      fmt.Sprintf("Tasks %v in %s declare disjoint scope_paths and can run across AGY, Claude Max & Pi with zero merge contention.", ids, repoName),
 				ActionKind:  "launch_wave",
 				ActionLabel: fmt.Sprintf("Launch %d in Parallel", len(wave)),
 				ActionPayload: map[string]any{
@@ -201,11 +321,12 @@ func Compute(snap Snapshot) []ActionableInsight {
 					"task_ids": ids,
 					"backend":  backend,
 				},
+				Handoff: makeHandoff(repoName, ids[0], "", fmt.Sprintf("Parallel wave %v", ids), fmt.Sprintf("Coordinate parallel wave %v in %s following AGENTS.md and accepted ADRs.", ids, repoName)),
 			})
 		}
 	}
 
-	// 4. Rollout promotion readiness (verifying/rolling_out rollout with healthy probes).
+	// 6. Rollout promotion readiness.
 	degradedRepos := map[string]bool{}
 	healthyServicesCount := 0
 	for _, svc := range snap.Services {
@@ -231,6 +352,7 @@ func Compute(snap Snapshot) []ActionableInsight {
 			Severity:    "opportunity",
 			Category:    "rollout",
 			Repo:        rel.RepoName,
+			ClientName:  clientFor(rel.RepoName),
 			Title:       fmt.Sprintf("Rollout %s (%s) ready to promote to %s", rel.Version, rel.RepoName, nextStage),
 			Detail:      fmt.Sprintf("Current %s stage has zero degraded probes (%d healthy services monitored). Promote when verification looks clean.", rel.Stage, healthyServicesCount),
 			ActionKind:  "promote_rollout",
@@ -240,10 +362,11 @@ func Compute(snap Snapshot) []ActionableInsight {
 				"next_stage": nextStage,
 				"repo":       rel.RepoName,
 			},
+			Handoff: makeHandoff(rel.RepoName, "", "", rel.Version, fmt.Sprintf("Verify staging telemetry and promote %s %s to %s.", rel.RepoName, rel.Version, nextStage)),
 		})
 	}
 
-	// 5. Key P0/P1 GitHub issues without a linked scoped task.
+	// 7. Key P0/P1 GitHub issues without a linked scoped task.
 	for _, iss := range snap.Issues {
 		if iss.State != "open" || iss.LinkedTaskID != "" || iss.Priority > 1 {
 			continue
@@ -257,18 +380,20 @@ func Compute(snap Snapshot) []ActionableInsight {
 			Severity:    "opportunity",
 			Category:    "github",
 			Repo:        iss.RepoName,
+			ClientName:  clientFor(iss.RepoName),
 			Title:       fmt.Sprintf("Key GitHub issue untracked: %s", ref),
-			Detail:      fmt.Sprintf("P%d issue in %s is open with no scoped darkfactory task yet. Promote it to a scoped task to dispatch an isolated agent.", iss.Priority, iss.RepoName),
+			Detail:      fmt.Sprintf("P%d issue in %s is open with no scoped darkfactory task yet. Promote it to a scoped task or open directly in AGY/Pi.", iss.Priority, iss.RepoName),
 			ActionKind:  "promote_issue",
 			ActionLabel: "Create Scoped Task",
 			ActionPayload: map[string]any{
 				"issue_id": iss.ID,
 				"repo":     iss.RepoName,
 			},
+			Handoff: makeHandoff(iss.RepoName, "", "", ref, fmt.Sprintf("Investigate and design fix for GitHub issue %s in %s: %s", ref, iss.RepoName, iss.BodyMarkdown)),
 		})
 	}
 
-	// 6. Proposed ADRs awaiting ratification so parallel agents inherit consistent guardrails.
+	// 8. Proposed ADRs awaiting ratification.
 	for _, adr := range snap.ADRs {
 		if adr.Status != "proposed" {
 			continue
@@ -278,18 +403,20 @@ func Compute(snap Snapshot) []ActionableInsight {
 			Severity:    "info",
 			Category:    "architecture",
 			Repo:        adr.RepoName,
+			ClientName:  clientFor(adr.RepoName),
 			Title:       fmt.Sprintf("ADR-%03d awaiting acceptance in %s", adr.Number, adr.RepoName),
-			Detail:      fmt.Sprintf("%q is still proposed. Accepting and syncing it updates AGENTS.md and automatically injects its guardrails into future worktrees.", adr.Title),
+			Detail:      fmt.Sprintf("%q is still proposed. Accepting updates AGENTS.md and injects guardrails across AGY, Claude, and Pi.", adr.Title),
 			ActionKind:  "accept_adr",
 			ActionLabel: "Accept & Sync ADR",
 			ActionPayload: map[string]any{
 				"adr_id": adr.ID,
 				"repo":   adr.RepoName,
 			},
+			Handoff: makeHandoff(adr.RepoName, "", "", fmt.Sprintf("ADR-%03d %s", adr.Number, adr.Title), fmt.Sprintf("Review proposed ADR-%03d (%s): %s", adr.Number, adr.Title, adr.DecisionMarkdown)),
 		})
 	}
 
-	// 7. Registered repositories missing factory architecture/pipeline scaffolding on disk.
+	// 9. Registered repositories missing factory architecture/pipeline scaffolding on disk.
 	for _, r := range snap.Repos {
 		if r.LocalPath == "" {
 			continue
@@ -305,14 +432,16 @@ func Compute(snap Snapshot) []ActionableInsight {
 				Severity:    "warning",
 				Category:    "architecture",
 				Repo:        r.Name,
+				ClientName:  r.ClientName,
 				Title:       fmt.Sprintf("Sync factory architecture & guardrails to %s", r.Name),
-				Detail:      "Repository is missing `.darkfactory/architecture.md` or `.darkfactory/pipeline.yaml`. Syncing ensures Claude and Antigravity sessions follow identical standards.",
+				Detail:      "Repository is missing `.darkfactory/architecture.md` or `.darkfactory/pipeline.yaml`. Syncing ensures AGY, Claude, and Pi share identical rules.",
 				ActionKind:  "sync_architecture",
 				ActionLabel: "Sync Architecture",
 				ActionPayload: map[string]any{
 					"repo_id": r.ID,
 					"repo":    r.Name,
 				},
+				Handoff: makeHandoff(r.Name, "", "", "Sync Architecture", fmt.Sprintf("Review and harmonize AGENTS.md and .darkfactory/architecture.md for %s.", r.Name)),
 			})
 		}
 	}
@@ -342,4 +471,11 @@ func nextRolloutStage(stage string) string {
 	default:
 		return ""
 	}
+}
+
+func pluralS(n int) string {
+	if n == 1 {
+		return ""
+	}
+	return "s"
 }

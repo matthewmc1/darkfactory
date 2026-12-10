@@ -1,8 +1,10 @@
 import {
   Bell,
+  Building2,
   Command,
   Cpu,
   FolderGit2,
+  GitMerge,
   HardDrive,
   Inbox,
   KanbanSquare,
@@ -13,7 +15,7 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, wsURL } from './api';
 import { BrandMark } from './components/BrandMark';
 import { CommandPalette } from './components/CommandPalette';
@@ -22,9 +24,12 @@ import { NewTaskModal } from './components/NewTaskModal';
 import type {
   ActionableInsight,
   Approval,
+  ChangeUnit,
   ControlEvent,
   FactoryProject,
+  HarnessCatalog,
   MeResponse,
+  MergeBatch,
   Rollout,
   RolloutEvent,
   Run,
@@ -32,6 +37,7 @@ import type {
   ServiceStatus,
   TaskItem,
 } from './types';
+import { ChangesView } from './views/ChangesView';
 import { InboxView } from './views/InboxView';
 import { ProjectsView } from './views/ProjectsView';
 import { ServicesView } from './views/ServicesView';
@@ -39,10 +45,11 @@ import { SessionDetailView } from './views/SessionDetailView';
 import { SessionsView } from './views/SessionsView';
 import { TasksBoardView } from './views/TasksBoardView';
 
-type TabKey = 'projects' | 'inbox' | 'tasks' | 'sessions' | 'services';
+type TabKey = 'projects' | 'train' | 'tasks' | 'sessions' | 'services' | 'inbox';
 
 export function App() {
   const [tab, setTab] = useState<TabKey>('projects');
+  const [activeClient, setActiveClient] = useState<string>('');
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [projectWizardOpen, setProjectWizardOpen] = useState(false);
@@ -51,12 +58,16 @@ export function App() {
     parentId?: string;
     defaultRepo?: string;
     defaultBranch?: string;
+    defaultRunner?: string;
   } | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
 
   const [me, setMe] = useState<MeResponse | null>(null);
   const [projects, setProjects] = useState<FactoryProject[]>([]);
   const [insights, setInsights] = useState<ActionableInsight[]>([]);
+  const [catalog, setCatalog] = useState<HarnessCatalog | null>(null);
+  const [changes, setChanges] = useState<ChangeUnit[]>([]);
+  const [batches, setBatches] = useState<MergeBatch[]>([]);
   const [runs, setRuns] = useState<Run[]>([]);
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
@@ -74,6 +85,9 @@ export function App() {
         meData,
         projectsData,
         insightsData,
+        catalogData,
+        changesData,
+        batchesData,
         runsData,
         approvalsData,
         tasksData,
@@ -85,6 +99,9 @@ export function App() {
         api.me(),
         api.listProjects().catch(() => [] as FactoryProject[]),
         api.listInsights().catch(() => [] as ActionableInsight[]),
+        api.listHarnesses().catch(() => null),
+        api.listChanges().catch(() => [] as ChangeUnit[]),
+        api.listMergeBatches().catch(() => [] as MergeBatch[]),
         api.listRuns(),
         api.listApprovals(false),
         api.listTasks(),
@@ -96,6 +113,9 @@ export function App() {
       setMe(meData);
       setProjects(projectsData);
       setInsights(insightsData);
+      if (catalogData) setCatalog(catalogData);
+      setChanges(changesData);
+      setBatches(batchesData);
       setRuns(runsData);
       setApprovals(approvalsData);
       setTasks(tasksData);
@@ -114,7 +134,6 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [refreshAll]);
 
-  // Global Cmd+K / Ctrl+K command palette shortcut.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -126,7 +145,6 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  // Auto-reconnecting WebSocket with since_event_id replay across cellular/Wi-Fi handoffs.
   useEffect(() => {
     if (typeof WebSocket === 'undefined') return;
     let active = true;
@@ -186,18 +204,84 @@ export function App() {
     }
   };
 
+  // Global Client Portfolio Scoping across every single screen
+  const clients = useMemo(() => {
+    const set = new Set<string>();
+    projects.forEach((p) => set.add(p.client_name || 'Exotherm Platform'));
+    return Array.from(set).sort();
+  }, [projects]);
+
+  const scopedProjects = useMemo(
+    () =>
+      activeClient
+        ? projects.filter((p) => (p.client_name || 'Exotherm Platform') === activeClient)
+        : projects,
+    [projects, activeClient],
+  );
+  const scopedRepoSet = useMemo(() => new Set(scopedProjects.map((p) => p.name)), [scopedProjects]);
+
+  const scopedInsights = useMemo(
+    () =>
+      activeClient
+        ? insights.filter((i) => !i.repo || scopedRepoSet.has(i.repo) || i.client_name === activeClient)
+        : insights,
+    [insights, activeClient, scopedRepoSet],
+  );
+  const scopedChanges = useMemo(
+    () => (activeClient ? changes.filter((c) => scopedRepoSet.has(c.repo_name)) : changes),
+    [changes, activeClient, scopedRepoSet],
+  );
+  const scopedBatches = useMemo(
+    () =>
+      activeClient
+        ? batches.filter((b) => b.repo_name === 'multi-repo' || scopedRepoSet.has(b.repo_name))
+        : batches,
+    [batches, activeClient, scopedRepoSet],
+  );
+  const scopedTasks = useMemo(
+    () => (activeClient ? tasks.filter((t) => scopedRepoSet.has(t.repo)) : tasks),
+    [tasks, activeClient, scopedRepoSet],
+  );
+  const scopedLocks = useMemo(
+    () => (activeClient ? locks.filter((l) => scopedRepoSet.has(l.repo)) : locks),
+    [locks, activeClient, scopedRepoSet],
+  );
+  const scopedRuns = useMemo(
+    () => (activeClient ? runs.filter((r) => scopedRepoSet.has(r.repo)) : runs),
+    [runs, activeClient, scopedRepoSet],
+  );
+  const scopedServices = useMemo(
+    () => (activeClient ? services.filter((s) => !s.repo || scopedRepoSet.has(s.repo)) : services),
+    [services, activeClient, scopedRepoSet],
+  );
+  const scopedRollouts = useMemo(
+    () => (activeClient ? rollouts.filter((r) => scopedRepoSet.has(r.repo_name)) : rollouts),
+    [rollouts, activeClient, scopedRepoSet],
+  );
+  const scopedRolloutEvents = useMemo(
+    () => (activeClient ? rolloutEvents.filter((e) => scopedRepoSet.has(e.repo_name)) : rolloutEvents),
+    [rolloutEvents, activeClient, scopedRepoSet],
+  );
+
   const readOnly = me?.principal.role === 'share_viewer';
   const pendingCount =
     approvals.filter((a) => a.status === 'pending').length +
-    runs.filter((r) => r.state === 'rate_limited_all').length;
+    scopedChanges.filter((c) => c.train_state === 'needs_architect').length +
+    scopedRuns.filter((r) => r.state === 'rate_limited_all').length;
+  const trainQueuedCount = scopedChanges.filter(
+    (c) => c.train_state === 'queued' || c.train_state === 'needs_architect',
+  ).length;
 
-  const navItems: Array<{ key: TabKey; label: string; icon: typeof Inbox; badge?: number }> = [
-    { key: 'projects', label: 'Projects', icon: FolderGit2, badge: projects.length },
-    { key: 'inbox', label: 'Inbox', icon: Inbox, badge: pendingCount },
-    { key: 'tasks', label: 'Tasks', icon: KanbanSquare, badge: tasks.filter((t) => t.status === 'planned').length },
-    { key: 'sessions', label: 'Sessions', icon: Cpu, badge: runs.filter((r) => r.state === 'working').length },
-    { key: 'services', label: 'Services', icon: Server, badge: services.length },
+  const navItems: Array<{ key: TabKey; label: string; mobileLabel: string; icon: typeof Inbox; badge?: number }> = [
+    { key: 'projects', label: 'Projects', mobileLabel: 'Projects', icon: FolderGit2, badge: scopedProjects.length },
+    { key: 'train', label: 'Merge Train', mobileLabel: 'Train', icon: GitMerge, badge: trainQueuedCount },
+    { key: 'tasks', label: 'Tasks', mobileLabel: 'Tasks', icon: KanbanSquare, badge: scopedTasks.filter((t) => t.status === 'planned').length },
+    { key: 'sessions', label: 'Sessions', mobileLabel: 'Sessions', icon: Cpu, badge: scopedRuns.filter((r) => r.state === 'working').length },
+    { key: 'services', label: 'Services', mobileLabel: 'Services', icon: Server, badge: scopedServices.length },
+    { key: 'inbox', label: 'Oversight Inbox', mobileLabel: 'Inbox', icon: Inbox, badge: pendingCount },
   ];
+
+  const mobileNavItems = navItems.slice(0, 5);
 
   const openRun = (runId: string) => {
     setSelectedRunId(runId);
@@ -212,13 +296,40 @@ export function App() {
   return (
     <div className="flex min-h-screen bg-[#faf9f6] text-[#111110]">
       {/* Desktop Left Navigation Rail */}
-      <aside className="sticky top-0 hidden h-screen w-60 shrink-0 flex-col border-r border-[#e5e3dc] bg-[#f4f3ee]/80 px-3.5 py-4 md:flex">
+      <aside className="sticky top-0 hidden h-screen w-64 shrink-0 flex-col border-r border-[#e5e3dc] bg-[#f4f3ee]/85 px-3.5 py-4 md:flex">
         <div className="px-1.5">
           <BrandMark />
         </div>
 
+        {/* Global Client Portfolio Switcher */}
+        {clients.length > 0 && (
+          <div className="mt-4">
+            <label
+              htmlFor="client-switcher"
+              className="mb-1 flex items-center gap-1 px-1 text-[10px] font-semibold uppercase tracking-[0.08em] text-[#8a877f]"
+            >
+              <Building2 className="h-3 w-3" />
+              Client Portfolio
+            </label>
+            <select
+              id="client-switcher"
+              aria-label="Filter by client portfolio"
+              value={activeClient}
+              onChange={(e) => setActiveClient(e.target.value)}
+              className="w-full rounded-lg border border-[#e5e3dc] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111110] focus:border-[#111110] focus:outline-none"
+            >
+              <option value="">All Clients ({projects.length} repos)</option>
+              {clients.map((cl) => (
+                <option key={cl} value={cl}>
+                  {cl}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
         {/* Primary Launchpad CTA + Command Palette Trigger */}
-        <div className="mt-4 space-y-2">
+        <div className="mt-3 space-y-2">
           {!readOnly && (
             <button
               type="button"
@@ -281,8 +392,28 @@ export function App() {
           })}
         </nav>
 
-        {/* Bottom Telemetry & Identity Strip */}
-        <div className="space-y-2 border-t border-[#e5e3dc] pt-3 text-xs">
+        {/* Bottom Harness Ecosystem, Telemetry & Identity Strip */}
+        <div className="space-y-2.5 border-t border-[#e5e3dc] pt-3 text-xs">
+          {catalog && (
+            <div className="rounded-lg border border-[#e5e3dc] bg-white/80 px-2.5 py-2">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8a877f]">
+                Agent Harnesses
+              </div>
+              <div className="mt-1.5 flex flex-wrap gap-1">
+                {catalog.harnesses.map((h) => (
+                  <span
+                    key={h.id}
+                    title={h.installed ? `${h.name} installed on host` : `${h.name} (CLI handoff ready)`}
+                    className="font-mono-code inline-flex items-center gap-1 rounded border border-[#e5e3dc] bg-[#faf9f6] px-1.5 py-0.5 text-[10px] text-[#57554e]"
+                  >
+                    <span className={`h-1.5 w-1.5 rounded-full ${h.installed ? 'bg-[#10b981]' : 'bg-[#d4d1c7]'}`} />
+                    {h.short_label}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
           {!readOnly && (
             <button
               type="button"
@@ -320,15 +451,28 @@ export function App() {
 
       {/* Main Content Area */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Clean Mobile Header */}
+        {/* Clean Mobile Header with Oversight Inbox Bell */}
         <header className="sticky top-0 z-30 flex items-center justify-between border-b border-[#e5e3dc] bg-[#faf9f6]/95 px-4 py-2.5 backdrop-blur-md md:hidden">
           <BrandMark compact />
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             {readOnly && (
               <span className="rounded border border-[#fde68a] bg-[#fffbeb] px-1.5 py-0.5 text-[10px] font-medium text-[#9a4d09]">
                 Read-only
               </span>
             )}
+            <button
+              type="button"
+              onClick={() => setTab('inbox')}
+              aria-label="Open Oversight Inbox"
+              className="relative rounded-lg border border-[#d4d1c7] bg-white p-1.5 text-[#57554e]"
+            >
+              <Inbox className="h-4 w-4" />
+              {pendingCount > 0 && (
+                <span className="absolute -top-1 -right-1 rounded-full bg-[#d9481e] px-1 text-[9px] font-bold text-white">
+                  {pendingCount}
+                </span>
+              )}
+            </button>
             <button
               type="button"
               onClick={() => setPaletteOpen(true)}
@@ -350,48 +494,73 @@ export function App() {
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 pb-24 md:px-8 md:pb-8">
+        <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-7 pb-24 md:px-10 md:pb-10">
           {tab === 'projects' && (
             <ProjectsView
-              projects={projects}
-              insights={insights}
-              tasks={tasks}
-              locks={locks}
-              runs={runs}
+              projects={scopedProjects}
+              insights={scopedInsights}
+              tasks={scopedTasks}
+              locks={scopedLocks}
+              runs={scopedRuns}
+              catalog={catalog}
+              activeClient={activeClient}
               readOnly={Boolean(readOnly)}
               onRefresh={() => void refreshAll()}
               onNewProject={() => setProjectWizardOpen(true)}
-              onLaunchWorktree={(project) =>
+              onLaunchWorktree={(project, preferredRunner) =>
                 setModalState({
                   mode: 'run',
                   defaultRepo: project.name,
                   defaultBranch: project.default_branch,
+                  defaultRunner: preferredRunner || project.default_runner,
                 })
               }
               onSelectRun={openRun}
               onSelectTask={openTask}
               onOpenInbox={() => setTab('inbox')}
               onOpenServices={() => setTab('services')}
+              onOpenTrain={() => setTab('train')}
+            />
+          )}
+
+          {tab === 'train' && (
+            <ChangesView
+              changes={scopedChanges}
+              batches={scopedBatches}
+              projects={scopedProjects}
+              catalog={catalog}
+              activeClient={activeClient}
+              readOnly={Boolean(readOnly)}
+              onRefresh={() => void refreshAll()}
+              onSelectTask={openTask}
+              onSelectRun={openRun}
             />
           )}
 
           {tab === 'inbox' && (
             <InboxView
               approvals={approvals}
-              runs={runs}
-              tasks={tasks}
-              services={services}
+              changes={scopedChanges}
+              runs={scopedRuns}
+              tasks={scopedTasks}
+              services={scopedServices}
+              catalog={catalog}
+              activeClient={activeClient}
               readOnly={Boolean(readOnly)}
               onRefresh={() => void refreshAll()}
               onSelectRun={openRun}
               onSelectTask={openTask}
+              onOpenTrain={() => setTab('train')}
             />
           )}
 
           {tab === 'tasks' && (
             <TasksBoardView
-              tasks={tasks}
-              locks={locks}
+              tasks={scopedTasks}
+              locks={scopedLocks}
+              projects={scopedProjects}
+              catalog={catalog}
+              activeClient={activeClient}
               readOnly={Boolean(readOnly)}
               selectedTaskId={selectedTaskId}
               onSelectTask={setSelectedTaskId}
@@ -400,6 +569,7 @@ export function App() {
                 setModalState({ mode: 'task', parentId, defaultRepo })
               }
               onSelectRun={openRun}
+              onOpenTrain={() => setTab('train')}
             />
           )}
 
@@ -407,13 +577,16 @@ export function App() {
             (selectedRunId ? (
               <SessionDetailView
                 runId={selectedRunId}
+                catalog={catalog}
                 readOnly={Boolean(readOnly)}
                 onBack={() => setSelectedRunId(null)}
                 onRefresh={() => void refreshAll()}
               />
             ) : (
               <SessionsView
-                runs={runs}
+                runs={scopedRuns}
+                catalog={catalog}
+                activeClient={activeClient}
                 readOnly={Boolean(readOnly)}
                 onSelectRun={setSelectedRunId}
                 onNewRun={() => setModalState({ mode: 'run' })}
@@ -423,22 +596,23 @@ export function App() {
 
           {tab === 'services' && (
             <ServicesView
-              services={services}
-              rollouts={rollouts}
-              rolloutEvents={rolloutEvents}
-              projects={projects}
+              services={scopedServices}
+              rollouts={scopedRollouts}
+              rolloutEvents={scopedRolloutEvents}
+              projects={scopedProjects}
+              activeClient={activeClient}
               readOnly={Boolean(readOnly)}
               onRefresh={() => void refreshAll()}
             />
           )}
         </main>
 
-        {/* Mobile Bottom Tab Bar */}
+        {/* Clean 5-Tab Mobile Bottom Bar */}
         <nav
           aria-label="Mobile navigation"
           className="safe-pb fixed right-0 bottom-0 left-0 z-30 grid grid-cols-5 border-t border-[#e5e3dc] bg-white/95 px-1.5 pt-1.5 backdrop-blur-md md:hidden"
         >
-          {navItems.map((item) => {
+          {mobileNavItems.map((item) => {
             const Icon = item.icon;
             const active = tab === item.key;
             return (
@@ -454,10 +628,10 @@ export function App() {
                 }`}
               >
                 <Icon className={`h-4 w-4 ${active ? 'text-[#111110]' : 'text-[#8a877f]'}`} />
-                <span>{item.label}</span>
-                {item.key === 'inbox' && pendingCount > 0 && (
-                  <span className="absolute top-0.5 right-4 rounded-full bg-[#d9481e] px-1.5 text-[9px] font-bold text-white">
-                    {pendingCount}
+                <span>{item.mobileLabel}</span>
+                {item.key === 'train' && trainQueuedCount > 0 && (
+                  <span className="absolute top-0.5 right-3 rounded-full bg-[#111110] px-1 text-[9px] font-bold text-[#faf9f6]">
+                    {trainQueuedCount}
                   </span>
                 )}
               </button>
@@ -482,6 +656,7 @@ export function App() {
           parentId={modalState.parentId}
           defaultRepo={modalState.defaultRepo}
           defaultBranch={modalState.defaultBranch}
+          defaultRunner={modalState.defaultRunner}
           repos={projects}
           onClose={() => setModalState(null)}
           onCreated={() => void refreshAll()}
@@ -490,10 +665,11 @@ export function App() {
 
       {paletteOpen && (
         <CommandPalette
-          projects={projects}
-          tasks={tasks}
-          runs={runs}
-          services={services}
+          projects={scopedProjects}
+          changes={scopedChanges}
+          tasks={scopedTasks}
+          runs={scopedRuns}
+          services={scopedServices}
           readOnly={Boolean(readOnly)}
           onClose={() => setPaletteOpen(false)}
           onNavigate={(nextTab) => {

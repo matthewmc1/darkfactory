@@ -198,4 +198,39 @@ func TestProjectsArchitectureWaveRolloutAndInsightsFlow(t *testing.T) {
 	if tl.Code != http.StatusOK || !strings.Contains(tl.Body.String(), `"Staging probes healthy"`) {
 		t.Fatalf("timeline check failed: %d %s", tl.Code, tl.Body.String())
 	}
+
+	// 7. Verify Multi-Harness Discovery Catalog & Speculative Merge Train with Binary Bisect.
+	hRes := doJSON(http.MethodGet, "/api/v1/harnesses", nil)
+	if hRes.Code != http.StatusOK || !strings.Contains(hRes.Body.String(), `"pi"`) || !strings.Contains(hRes.Body.String(), `"agy"`) {
+		t.Fatalf("harnesses catalog check failed: %d %s", hRes.Code, hRes.Body.String())
+	}
+
+	ch1 := doJSON(http.MethodPost, "/api/v1/changes", map[string]any{
+		"repo_name":      created.Project.Name,
+		"title":          "Update architecture README notes",
+		"intent_summary": "Clarify setup steps",
+		"author_harness": "pi",
+		"scope_paths":    []string{"docs/README.md"},
+	})
+	if ch1.Code != http.StatusCreated || !strings.Contains(ch1.Body.String(), `"tier0_auto"`) {
+		t.Fatalf("create tier0 change failed: %d %s", ch1.Code, ch1.Body.String())
+	}
+	ch2 := doJSON(http.MethodPost, "/api/v1/changes", map[string]any{
+		"repo_name":         created.Project.Name,
+		"title":             "Conflicting policy tweak",
+		"intent_summary":    "Demonstrate non-blocking conflict bisect",
+		"author_harness":    "gemini-ultra",
+		"scope_paths":       []string{"internal/api/handler.go"},
+		"simulate_conflict": true,
+	})
+	if ch2.Code != http.StatusCreated || !strings.Contains(ch2.Body.String(), `"first_class_conflict"`) {
+		t.Fatalf("create conflicted change failed: %d %s", ch2.Code, ch2.Body.String())
+	}
+	var conflictedCh store.ChangeUnit
+	_ = json.Unmarshal(ch2.Body.Bytes(), &conflictedCh)
+
+	trainRes := doJSON(http.MethodPost, "/api/v1/changes/train/run", map[string]any{"repo_name": created.Project.Name})
+	if trainRes.Code != http.StatusOK || !strings.Contains(trainRes.Body.String(), `"partial_landed"`) || !strings.Contains(trainRes.Body.String(), conflictedCh.ChangeID) {
+		t.Fatalf("speculative merge train bisect failed: %d %s", trainRes.Code, trainRes.Body.String())
+	}
 }

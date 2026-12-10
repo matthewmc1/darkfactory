@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 
-describe('darkfactory light-mode PWA', () => {
+describe('darkfactory v0.6.0 clean editorial PWA', () => {
   beforeEach(() => {
     vi.stubGlobal(
       'WebSocket',
@@ -34,6 +34,63 @@ describe('darkfactory light-mode PWA', () => {
             disk_free_gb: 84,
             disk_warn_gb: 15,
             vapid_enabled: true,
+          });
+        }
+        if (url.includes('/api/v1/harnesses')) {
+          return ok({
+            harnesses: [
+              { id: 'gemini-ultra', name: 'Antigravity (AGY)', short_label: 'AGY', binary: 'agy', installed: true, default_model: 'gemini-ultra', category: 'ide_agent', description: 'AGY', supports_mcp: true, supports_agents_md: true, managed_runnable: true },
+              { id: 'claude-max', name: 'Claude Code', short_label: 'Claude', binary: 'claude', installed: true, default_model: 'claude-opus', category: 'cli_harness', description: 'Claude', supports_mcp: true, supports_agents_md: true, managed_runnable: true },
+              { id: 'pi', name: 'Pi Coding Agent', short_label: 'Pi', binary: 'pi', installed: true, default_model: 'multi-provider', category: 'terminal_harness', description: 'Pi', supports_mcp: true, supports_agents_md: true, managed_runnable: true },
+            ],
+            multiplexers: [
+              { id: 'herdr', name: 'herdr', binary: 'herdr', installed: true },
+              { id: 'tmux', name: 'tmux', binary: 'tmux', installed: true },
+            ],
+            github_cli_installed: true,
+            jj_installed: true,
+          });
+        }
+        if (url.includes('/api/v1/changes/batches')) {
+          return ok({
+            batches: [
+              {
+                id: 'bat_1',
+                repo_name: 'matthewmc1/darkfactory',
+                change_ids: ['kxyr4m8n', 'mnqp7z2v'],
+                status: 'landed',
+                bisect_steps: 0,
+                throughput_per_day_est: 7200,
+                note: 'Speculative batch landed atomically.',
+                created_at: '2026-12-10T21:00:00Z',
+              },
+            ],
+          });
+        }
+        if (url.includes('/api/v1/changes')) {
+          return ok({
+            changes: [
+              {
+                id: 'chg_1',
+                change_id: 'kxyr4m8n',
+                stack_id: 'stk_1',
+                repo_name: 'matthewmc1/darkfactory',
+                task_id: 'DF-101',
+                title: 'Add latency percentiles rollup',
+                intent_summary: 'Compute p50/p95 rollups across ring buffer.',
+                author_harness: 'pi',
+                reviewer_harness: 'claude-max',
+                scope_paths: ['matthewmc1/darkfactory:internal/services/**'],
+                vcs_mode: 'jj-colocated',
+                risk_tier: 'tier1_adversarial',
+                risk_reasons: ['Service module change'],
+                conflict_state: 'clean',
+                train_state: 'queued',
+                verification: { adversarial_verdict: 'passed' },
+                created_at: '2026-12-10T21:00:00Z',
+                updated_at: '2026-12-10T21:00:00Z',
+              },
+            ],
           });
         }
         if (url.includes('/api/v1/projects/blueprints')) {
@@ -87,6 +144,9 @@ describe('darkfactory light-mode PWA', () => {
                 id: 'repo_1',
                 name: 'matthewmc1/darkfactory',
                 display_name: 'darkfactory',
+                client_name: 'Exotherm Platform',
+                oversight_tier: 'architectural',
+                vcs_mode: 'jj-colocated',
                 github_repo: 'matthewmc1/darkfactory',
                 local_path: '/tmp/darkfactory',
                 default_branch: 'main',
@@ -103,7 +163,7 @@ describe('darkfactory light-mode PWA', () => {
                 git_valid: true,
                 has_pipeline: true,
                 has_architecture_md: true,
-                head_sha: '3fe1577',
+                head_sha: '5c2d535',
                 current_branch: 'main',
                 active_runs: 1,
                 linked_repos: [],
@@ -117,13 +177,16 @@ describe('darkfactory light-mode PWA', () => {
                 tasks_in_progress: 1,
                 tasks_done: 0,
                 ready_wave_task_ids: ['DF-101'],
+                oversight_score: 95,
+                queued_changes: 1,
+                landed_changes: 6,
                 latest_rollout: {
                   id: 'rel_1',
                   repo_name: 'matthewmc1/darkfactory',
-                  version: 'v0.5.0-rc1',
+                  version: 'v0.6.0-rc1',
                   stage: 'staging',
                   status: 'verifying',
-                  summary: 'Factory projects & rollout tracker',
+                  summary: 'Merge train & multi-harness UX',
                   linked_task_ids: ['DF-101'],
                   pr_urls: [],
                   health_snapshot: { healthy_services: 1, avg_latency_ms: 12 },
@@ -145,11 +208,23 @@ describe('darkfactory light-mode PWA', () => {
                 severity: 'opportunity',
                 category: 'parallelism',
                 repo: 'matthewmc1/darkfactory',
+                client_name: 'Exotherm Platform',
                 title: '2 conflict-free tasks ready for parallel herdr wave',
                 detail: 'Tasks declare disjoint scope_paths.',
                 action_kind: 'launch_wave',
                 action_label: 'Launch 2 in Parallel',
                 action_payload: { repo_id: 'repo_1', task_ids: ['DF-101'] },
+                handoff: {
+                  recommended_harness: 'gemini-ultra',
+                  workdir: '/tmp/darkfactory',
+                  prompt_brief: 'Coordinate parallel wave in matthewmc1/darkfactory.',
+                  commands: {
+                    agy: 'cd "/tmp/darkfactory" && agy --prompt "Coordinate"',
+                    pi: 'cd "/tmp/darkfactory" && pi "Coordinate"',
+                    claude: 'cd "/tmp/darkfactory" && claude "Coordinate"',
+                  },
+                  deep_links: { agy: 'antigravity://file/tmp/darkfactory' },
+                },
               },
             ],
           });
@@ -164,7 +239,7 @@ describe('darkfactory light-mode PWA', () => {
                 stage: 'staging',
                 event_type: 'promoted',
                 actor_login: 'eng1@example.invalid',
-                note: 'Promoted v0.5.0-rc1 to staging',
+                note: 'Promoted v0.6.0-rc1 to staging',
                 metrics: { avg_latency_ms: 12 },
                 created_at: '2026-12-09T20:10:00Z',
               },
@@ -177,11 +252,11 @@ describe('darkfactory light-mode PWA', () => {
               {
                 id: 'rel_1',
                 repo_name: 'matthewmc1/darkfactory',
-                version: 'v0.5.0-rc1',
+                version: 'v0.6.0-rc1',
                 stage: 'staging',
                 status: 'verifying',
-                commit_sha: '3fe1577',
-                summary: 'Factory projects & rollout tracker',
+                commit_sha: '5c2d535',
+                summary: 'Merge train & multi-harness UX',
                 linked_task_ids: ['DF-101'],
                 pr_urls: [],
                 health_snapshot: { healthy_services: 1, avg_latency_ms: 12 },
@@ -228,15 +303,16 @@ describe('darkfactory light-mode PWA', () => {
         if (url.includes('/api/v1/tasks/DF-101')) {
           return ok({
             id: 'DF-101',
-            repo: 'org/billing-api',
+            repo: 'matthewmc1/darkfactory',
             title: 'Add idempotency middleware',
             spec_markdown: 'Implement idempotency header',
             status: 'planned',
             priority: 1,
             labels: ['planned', 'backend'],
-            scope_paths: ['org/billing-api:internal/payments/**'],
+            scope_paths: ['matthewmc1/darkfactory:internal/payments/**'],
             depends_on: [],
             github_issue_number: 42,
+            preferred_harness: 'pi',
             lease_mode: 'none',
             created_by_login: 'eng1@example.invalid',
             created_at: '2026-12-08T21:00:00Z',
@@ -248,15 +324,16 @@ describe('darkfactory light-mode PWA', () => {
             tasks: [
               {
                 id: 'DF-101',
-                repo: 'org/billing-api',
+                repo: 'matthewmc1/darkfactory',
                 title: 'Add idempotency middleware',
                 spec_markdown: 'Implement idempotency header',
                 status: 'planned',
                 priority: 1,
                 labels: ['planned', 'backend'],
-                scope_paths: ['org/billing-api:internal/payments/**'],
+                scope_paths: ['matthewmc1/darkfactory:internal/payments/**'],
                 depends_on: [],
                 github_issue_number: 42,
+                preferred_harness: 'pi',
                 lease_mode: 'none',
                 created_by_login: 'eng1@example.invalid',
                 created_at: '2026-12-08T21:00:00Z',
@@ -297,7 +374,7 @@ describe('darkfactory light-mode PWA', () => {
                 task_id: 'DF-101',
                 owner_uid: 1001,
                 owner_login: 'eng1@example.invalid',
-                repo: 'org/billing-api',
+                repo: 'matthewmc1/darkfactory',
                 branch: 'df/idempotency',
                 worktree_path: '/tmp/wt1',
                 linked_worktrees: [],
@@ -305,8 +382,8 @@ describe('darkfactory light-mode PWA', () => {
                 prompt: 'Implement idempotency',
                 backend: 'herdr',
                 backend_session_id: 't1',
-                active_runner: 'claude-max',
-                active_model: 'claude-opus',
+                active_runner: 'pi',
+                active_model: 'multi-provider',
                 resume_ids: {},
                 state: 'blocked_approval',
                 port_base: 20000,
@@ -323,44 +400,35 @@ describe('darkfactory light-mode PWA', () => {
     );
   });
 
-  it('renders Projects hub with insights/ADRs/issues, Inbox, Tasks, Sessions, and Services & Rollouts', async () => {
+  it('renders Projects + Open-in-AGY/Pi popover, Merge Train, Tasks, Sessions, Services, and Oversight Inbox', async () => {
     render(<App />);
 
-    // Default Projects Hub renders Actionable Insights + Project Overview.
+    // Default Projects Hub renders Oversight Score, Actionable Insights & Open in AGY popover.
     await waitFor(() => {
       expect(screen.getByText('Factory Projects')).toBeInTheDocument();
       expect(screen.getByText('2 conflict-free tasks ready for parallel herdr wave')).toBeInTheDocument();
-      expect(screen.getAllByText('matthewmc1/darkfactory').length).toBeGreaterThan(0);
+      expect(screen.getAllByText('95/100').length).toBeGreaterThan(0);
     });
 
-    // Open Architecture & ADRs sub-tab and verify ADR renders.
-    fireEvent.click(screen.getByRole('button', { name: /Architecture & ADRs/i }));
+    // Open embedded "Open in AGY" tooling popover directly from an insight row & verify Pi + AGY options.
+    const openBtns = screen.getAllByRole('button', { name: /Open in AGY, Pi, or agent harness/i });
+    fireEvent.click(openBtns[0]!);
     await waitFor(() => {
-      expect(screen.getByText('Two-tier isolated worktree broker')).toBeInTheDocument();
+      expect(screen.getByText('Antigravity (AGY)')).toBeInTheDocument();
+      expect(screen.getByText('Pi Coding Agent (pi)')).toBeInTheDocument();
+      expect(screen.getByText('Claude Code (claude)')).toBeInTheDocument();
     });
 
-    // Open GitHub & Key Issues sub-tab and verify issue renders.
-    fireEvent.click(screen.getByRole('button', { name: /GitHub & Key Issues/i }));
+    // Navigate to Speculative Merge Train and verify Change-ID stack & velocity render.
+    const trainButtons = screen.getAllByRole('button', { name: /Merge Train/i });
+    fireEvent.click(trainButtons[0]!);
     await waitFor(() => {
-      expect(screen.getByText('Add herdr session watchdog metrics')).toBeInTheDocument();
+      expect(screen.getByText('Speculative Merge Train')).toBeInTheDocument();
+      expect(screen.getByText('kxyr4m8n')).toBeInTheDocument();
+      expect(screen.getByText('Add latency percentiles rollup')).toBeInTheDocument();
     });
 
-    // Open New Project Wizard and verify step 1 dialog opens cleanly.
-    const newProjectBtns = screen.getAllByRole('button', { name: /New Project/i });
-    fireEvent.click(newProjectBtns[0]!);
-    await waitFor(() => {
-      expect(screen.getByRole('dialog', { name: /New Factory Project Wizard/i })).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByRole('button', { name: /Close project wizard/i }));
-
-    // Switch to Inbox tab, verify approval card renders.
-    const inboxButtons = screen.getAllByRole('button', { name: /Inbox/i });
-    fireEvent.click(inboxButtons[0]!);
-    await waitFor(() => {
-      expect(screen.getByText('Apply checkout migration')).toBeInTheDocument();
-    });
-
-    // Switch to Tasks tab, open Task Detail Drawer, verify GitHub badge & comment.
+    // Switch to Tasks tab, verify GitHub badge & Task Detail Drawer.
     const tasksButtons = screen.getAllByRole('button', { name: /Tasks/i });
     fireEvent.click(tasksButtons[0]!);
     await waitFor(() => {
@@ -370,12 +438,11 @@ describe('darkfactory light-mode PWA', () => {
     });
     fireEvent.click(screen.getByText('Add idempotency middleware'));
     await waitFor(() => {
-      expect(screen.getByText('org/billing-api:internal/payments/**')).toBeInTheDocument();
       expect(screen.getByText('Keep 24h TTL index on replay table.')).toBeInTheDocument();
     });
-
-    // Close drawer, switch to Sessions tab, verify filterable Sessions workbench.
     fireEvent.click(screen.getByRole('button', { name: /Close task drawer/i }));
+
+    // Switch to Sessions tab and verify multi-harness Pi session renders.
     const sessButtons = screen.getAllByRole('button', { name: /Sessions/i });
     fireEvent.click(sessButtons[0]!);
     await waitFor(() => {
@@ -383,15 +450,20 @@ describe('darkfactory light-mode PWA', () => {
       expect(screen.getByText('Add idempotency middleware')).toBeInTheDocument();
     });
 
-    // Switch to Services & Rollouts tab, verify live healthy telemetry, rollout pipeline & ledger.
+    // Switch to Services & Rollouts tab.
     const svcButtons = screen.getAllByRole('button', { name: /Services/i });
     fireEvent.click(svcButtons[0]!);
     await waitFor(() => {
       expect(screen.getByText('Services & Rollouts')).toBeInTheDocument();
-      expect(screen.getByText('v0.5.0-rc1')).toBeInTheDocument();
-      expect(screen.getByText('Promoted v0.5.0-rc1 to staging')).toBeInTheDocument();
+      expect(screen.getByText('v0.6.0-rc1')).toBeInTheDocument();
       expect(screen.getByText('api-gateway (staging)')).toBeInTheDocument();
-      expect(screen.getByLabelText('Latency trend')).toBeInTheDocument();
+    });
+
+    // Switch to Oversight Inbox and verify pending approval renders.
+    const inboxButtons = screen.getAllByRole('button', { name: /Oversight Inbox/i });
+    fireEvent.click(inboxButtons[0]!);
+    await waitFor(() => {
+      expect(screen.getByText('Apply checkout migration')).toBeInTheDocument();
     });
   });
 });

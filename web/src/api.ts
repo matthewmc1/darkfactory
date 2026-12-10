@@ -2,10 +2,13 @@ import type {
   ActionableInsight,
   Approval,
   BlueprintSpec,
+  ChangeUnit,
   CheckpointResp,
   DriftCheckResp,
   FactoryProject,
+  HarnessCatalog,
   MeResponse,
+  MergeBatch,
   PolicyCheckResp,
   ProjectADR,
   ProjectIssue,
@@ -161,6 +164,8 @@ export const api = {
     labels: string[];
     scope_paths: string[];
     depends_on: string[];
+    preferred_harness?: string;
+    github_issue_number?: number;
   }) => request<TaskItem>('/api/v1/tasks', { method: 'POST', body: JSON.stringify(payload) }),
   updateTask: (
     id: string,
@@ -253,6 +258,9 @@ export const api = {
     create_new: boolean;
     name: string;
     display_name?: string;
+    client_name?: string;
+    oversight_tier?: string;
+    vcs_mode?: string;
     github_repo?: string;
     local_path?: string;
     default_branch?: string;
@@ -282,6 +290,9 @@ export const api = {
     id: string,
     payload: {
       display_name?: string;
+      client_name?: string;
+      oversight_tier?: string;
+      vcs_mode?: string;
       github_repo?: string;
       direction_markdown?: string;
       design_standards?: string;
@@ -306,7 +317,7 @@ export const api = {
       task_ids?: string[];
       max_tasks?: number;
       backend?: string;
-      runner_strategy?: 'balanced' | 'claude-max' | 'gemini-ultra';
+      runner_strategy?: 'balanced' | 'multi-harness' | 'claude-max' | 'gemini-ultra' | 'pi' | 'codex' | 'opencode';
       isolate_network?: boolean;
     },
   ) =>
@@ -422,6 +433,58 @@ export const api = {
     request<{ insights: ActionableInsight[] }>(
       repo ? `/api/v1/insights?repo=${encodeURIComponent(repo)}` : '/api/v1/insights',
     ).then((r) => r.insights),
+
+  // Multi-Harness Catalog & Speculative Merge Train (Change-ID Stacks)
+  listHarnesses: () => request<HarnessCatalog>('/api/v1/harnesses'),
+  listChanges: (repo?: string) =>
+    request<{ changes: ChangeUnit[] }>(
+      repo ? `/api/v1/changes?repo=${encodeURIComponent(repo)}` : '/api/v1/changes',
+    ).then((r) => r.changes),
+  createChange: (payload: {
+    repo_name?: string;
+    task_id?: string;
+    run_id?: string;
+    stack_id?: string;
+    parent_change_id?: string;
+    title?: string;
+    intent_summary?: string;
+    author_harness?: string;
+    scope_paths?: string[];
+    simulate_conflict?: boolean;
+  }) => request<ChangeUnit>('/api/v1/changes', { method: 'POST', body: JSON.stringify(payload) }),
+  reviewChange: (
+    id: string,
+    payload: { mode?: 'adversarial' | 'architect_approve' | 'reject'; reviewer_harness?: string; note?: string },
+  ) =>
+    request<ChangeUnit>(`/api/v1/changes/${encodeURIComponent(id)}/review`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  resolveChangeConflict: (id: string) =>
+    request<ChangeUnit>(`/api/v1/changes/${encodeURIComponent(id)}/resolve-conflict`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  runMergeTrain: (repoName?: string) =>
+    request<{
+      batch: MergeBatch;
+      outcome: {
+        landed_ids: string[];
+        evicted_change_id?: string;
+        bisect_steps: number;
+        status: string;
+        estimated_per_day: number;
+        summary: string;
+      };
+      landed: ChangeUnit[];
+    }>('/api/v1/changes/train/run', {
+      method: 'POST',
+      body: JSON.stringify({ repo_name: repoName || '' }),
+    }),
+  listMergeBatches: (repo?: string) =>
+    request<{ batches: MergeBatch[] }>(
+      repo ? `/api/v1/changes/batches?repo=${encodeURIComponent(repo)}` : '/api/v1/changes/batches',
+    ).then((r) => r.batches),
 
   // Push
   getVAPIDKey: () => request<{ public_key: string }>('/api/v1/push/vapid-key'),

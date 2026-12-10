@@ -1,6 +1,7 @@
 import { X } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { api } from '../api';
+import { ALL_HARNESS_OPTIONS } from './ui';
 import type { RegisteredRepo } from '../types';
 
 interface NewTaskModalProps {
@@ -8,6 +9,7 @@ interface NewTaskModalProps {
   parentId?: string;
   defaultRepo?: string;
   defaultBranch?: string;
+  defaultRunner?: string;
   repos?: RegisteredRepo[];
   onClose: () => void;
   onCreated: () => void;
@@ -18,6 +20,7 @@ export function NewTaskModal({
   parentId,
   defaultRepo = 'org/billing-api',
   defaultBranch = 'main',
+  defaultRunner = 'claude-max',
   repos = [],
   onClose,
   onCreated,
@@ -28,7 +31,7 @@ export function NewTaskModal({
   const [scopes, setScopes] = useState('internal/payments/**');
   const [deps, setDeps] = useState(parentId ?? '');
   const [labels, setLabels] = useState(parentId ? 'subtask' : 'backend');
-  const [runner, setRunner] = useState<'claude-max' | 'gemini-ultra'>('claude-max');
+  const [runner, setRunner] = useState<string>(defaultRunner || 'claude-max');
   const [baseBranch, setBaseBranch] = useState(defaultBranch);
   const [backend, setBackend] = useState('');
   const [isolateNetwork, setIsolateNetwork] = useState(false);
@@ -68,6 +71,7 @@ export function NewTaskModal({
             .split(',')
             .map((s) => s.trim())
             .filter(Boolean),
+          preferred_harness: runner,
         });
       } else {
         await api.spawnRun({
@@ -145,7 +149,7 @@ export function NewTaskModal({
                     onClick={() => {
                       setRepo(r.name);
                       setBaseBranch(r.default_branch || 'main');
-                      if (r.default_runner === 'gemini-ultra' || r.default_runner === 'claude-max') {
+                      if (r.default_runner) {
                         setRunner(r.default_runner);
                       }
                     }}
@@ -246,24 +250,38 @@ export function NewTaskModal({
                   </select>
                 </div>
               </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-[#57554e]">Preferred Agent Harness</label>
+                <select
+                  value={runner}
+                  onChange={(e) => setRunner(e.target.value)}
+                  className="w-full rounded-lg border border-[#d4d1c7] bg-[#faf9f6] px-3 py-2 text-xs text-[#111110]"
+                >
+                  {ALL_HARNESS_OPTIONS.map((h) => (
+                    <option key={h.id} value={h.id}>
+                      {h.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </>
           ) : (
             <div className="space-y-3">
               <div>
-                <label className="mb-1 block text-xs font-medium text-[#57554e]">Initial Model Runner</label>
-                <div className="grid grid-cols-2 gap-2">
-                  {(['claude-max', 'gemini-ultra'] as const).map((r) => (
+                <label className="mb-1 block text-xs font-medium text-[#57554e]">Initial Agent Harness</label>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  {ALL_HARNESS_OPTIONS.map((h) => (
                     <button
-                      key={r}
+                      key={h.id}
                       type="button"
-                      onClick={() => setRunner(r)}
-                      className={`rounded-lg border px-3 py-2 text-xs font-medium transition ${
-                        runner === r
+                      onClick={() => setRunner(h.id)}
+                      className={`rounded-lg border px-2.5 py-2 text-xs font-medium transition ${
+                        runner === h.id
                           ? 'border-[#111110] bg-[#111110] text-[#faf9f6]'
                           : 'border-[#d4d1c7] bg-[#faf9f6] text-[#57554e] hover:border-[#111110]'
                       }`}
                     >
-                      {r === 'claude-max' ? 'Claude Pro Max (claude)' : 'Gemini Ultra (agy)'}
+                      {h.short}
                     </button>
                   ))}
                 </div>

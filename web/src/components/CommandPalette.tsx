@@ -1,15 +1,16 @@
-import { Cpu, FolderGit2, Inbox, KanbanSquare, Plus, Rocket, Search, Server, X } from 'lucide-react';
+import { Cpu, FolderGit2, GitMerge, Inbox, KanbanSquare, Plus, Rocket, Search, Server, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { FactoryProject, Run, ServiceStatus, TaskItem } from '../types';
+import type { ChangeUnit, FactoryProject, Run, ServiceStatus, TaskItem } from '../types';
 
 interface CommandPaletteProps {
   projects: FactoryProject[];
+  changes?: ChangeUnit[];
   tasks: TaskItem[];
   runs: Run[];
   services: ServiceStatus[];
   readOnly: boolean;
   onClose: () => void;
-  onNavigate: (tab: 'projects' | 'inbox' | 'tasks' | 'sessions' | 'services') => void;
+  onNavigate: (tab: 'projects' | 'train' | 'inbox' | 'tasks' | 'sessions' | 'services') => void;
   onSelectTask: (taskId: string) => void;
   onSelectRun: (runId: string) => void;
   onNewProject: () => void;
@@ -28,6 +29,7 @@ interface PaletteItem {
 
 export function CommandPalette({
   projects,
+  changes = [],
   tasks,
   runs,
   services,
@@ -55,11 +57,12 @@ export function CommandPalette({
 
   const items = useMemo<PaletteItem[]>(() => {
     const base: PaletteItem[] = [
-      { id: 'nav-projects', section: 'Navigate', title: 'Go to Factory Projects & Architecture', icon: FolderGit2, action: () => { onNavigate('projects'); onClose(); } },
-      { id: 'nav-inbox', section: 'Navigate', title: 'Go to Triage Inbox', icon: Inbox, action: () => { onNavigate('inbox'); onClose(); } },
-      { id: 'nav-tasks', section: 'Navigate', title: 'Go to Shared Tasks', icon: KanbanSquare, action: () => { onNavigate('tasks'); onClose(); } },
-      { id: 'nav-sessions', section: 'Navigate', title: 'Go to Agent Sessions', icon: Cpu, action: () => { onNavigate('sessions'); onClose(); } },
-      { id: 'nav-services', section: 'Navigate', title: 'Go to Services & Rollouts', icon: Server, action: () => { onNavigate('services'); onClose(); } },
+      { id: 'nav-projects', section: 'Navigate', title: 'Go to Factory Projects & Oversight', icon: FolderGit2, action: () => { onNavigate('projects'); onClose(); } },
+      { id: 'nav-train', section: 'Navigate', title: 'Go to Speculative Merge Train (Change-ID Stacks)', icon: GitMerge, action: () => { onNavigate('train'); onClose(); } },
+      { id: 'nav-tasks', section: 'Navigate', title: 'Go to Shared Agentic Tasks', icon: KanbanSquare, action: () => { onNavigate('tasks'); onClose(); } },
+      { id: 'nav-sessions', section: 'Navigate', title: 'Go to Multi-Harness Sessions', icon: Cpu, action: () => { onNavigate('sessions'); onClose(); } },
+      { id: 'nav-services', section: 'Navigate', title: 'Go to Services & Rollouts Over Time', icon: Server, action: () => { onNavigate('services'); onClose(); } },
+      { id: 'nav-inbox', section: 'Navigate', title: 'Go to Triage Oversight Inbox', icon: Inbox, action: () => { onNavigate('inbox'); onClose(); } },
     ];
     if (!readOnly) {
       base.unshift(
@@ -121,12 +124,25 @@ export function CommandPalette({
         },
       });
     }
+    for (const c of changes) {
+      base.push({
+        id: `chg-${c.id}`,
+        section: 'Merge Train',
+        title: `${c.change_id} · ${c.title}`,
+        subtitle: `${c.repo_name} · ${c.risk_tier} · ${c.train_state}`,
+        icon: GitMerge,
+        action: () => {
+          onNavigate('train');
+          onClose();
+        },
+      });
+    }
     const q = query.trim().toLowerCase();
     if (!q) return base.slice(0, 12);
     return base
       .filter((it) => `${it.title} ${it.subtitle ?? ''} ${it.section}`.toLowerCase().includes(q))
       .slice(0, 12);
-  }, [projects, tasks, runs, services, readOnly, query, onNavigate, onSelectTask, onSelectRun, onNewProject, onNewTask, onNewRun, onClose]);
+  }, [projects, changes, tasks, runs, services, readOnly, query, onNavigate, onSelectTask, onSelectRun, onNewProject, onNewTask, onNewRun, onClose]);
 
   useEffect(() => {
     setActiveIndex(0);

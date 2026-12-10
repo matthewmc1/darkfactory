@@ -152,7 +152,7 @@ func (s *MCPServer) handleRequest(ctx context.Context, req jsonRPCRequest) jsonR
 			},
 			"serverInfo": map[string]any{
 				"name":    "darkfactory-tasks",
-				"version": "0.5.0",
+				"version": "0.6.0",
 			},
 		}
 	case "ping":

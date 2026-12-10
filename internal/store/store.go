@@ -202,6 +202,7 @@ func (s *Store) migrate() error {
 		{2, "migrations/002_service_probes.sql"},
 		{3, "migrations/003_repos.sql"},
 		{4, "migrations/004_projects_arch_rollouts.sql"},
+		{5, "migrations/005_clients_harnesses.sql"},
 	}
 	for _, m := range migrations {
 		if m.version > 1 {
@@ -988,6 +989,9 @@ type RegisteredRepo struct {
 	MaxParallelRuns   int      `json:"max_parallel_runs"`
 	RolloutStages     []string `json:"rollout_stages"`
 	UpdatedAt         string   `json:"updated_at,omitempty"`
+	ClientName        string   `json:"client_name,omitempty"`
+	OversightTier     string   `json:"oversight_tier,omitempty"`
+	VCSMode           string   `json:"vcs_mode,omitempty"`
 }
 
 func normalizeRepoDefaults(r *RegisteredRepo) {
@@ -1018,6 +1022,15 @@ func normalizeRepoDefaults(r *RegisteredRepo) {
 	if len(r.RolloutStages) == 0 {
 		r.RolloutStages = []string{"preview", "staging", "production"}
 	}
+	if r.ClientName == "" {
+		r.ClientName = "Exotherm Platform"
+	}
+	if r.OversightTier == "" {
+		r.OversightTier = "architectural"
+	}
+	if r.VCSMode == "" {
+		r.VCSMode = "git-worktree"
+	}
 	if r.CreatedAt == "" {
 		r.CreatedAt = NowUTC()
 	}
@@ -1033,6 +1046,7 @@ func scanRegisteredRepo(scan func(dest ...any) error) (RegisteredRepo, error) {
 		&r.ID, &r.Name, &r.LocalPath, &r.DefaultBranch, &r.DefaultRunner, &r.OwnerUID, &r.CreatedAt,
 		&r.DisplayName, &r.GitHubRepo, &r.Blueprint, &r.DirectionMarkdown, &r.DesignStandards,
 		&r.GuardrailProfile, &r.PreferredBackend, &r.MaxParallelRuns, &stagesRaw, &r.UpdatedAt,
+		&r.ClientName, &r.OversightTier, &r.VCSMode,
 	)
 	if err != nil {
 		return RegisteredRepo{}, err
@@ -1053,12 +1067,22 @@ func scanRegisteredRepo(scan func(dest ...any) error) (RegisteredRepo, error) {
 	if r.MaxParallelRuns <= 0 {
 		r.MaxParallelRuns = 4
 	}
+	if r.ClientName == "" {
+		r.ClientName = "Exotherm Platform"
+	}
+	if r.OversightTier == "" {
+		r.OversightTier = "architectural"
+	}
+	if r.VCSMode == "" {
+		r.VCSMode = "git-worktree"
+	}
 	return r, nil
 }
 
 const registeredRepoCols = `id, name, local_path, default_branch, default_runner, owner_uid, created_at,
 	display_name, github_repo, blueprint, direction_markdown, design_standards,
-	guardrail_profile, preferred_backend, max_parallel_runs, rollout_stages_json, updated_at`
+	guardrail_profile, preferred_backend, max_parallel_runs, rollout_stages_json, updated_at,
+	client_name, oversight_tier, vcs_mode`
 
 // UpsertRepo registers or updates a local Git repository / project in the shared host registry.
 func (s *Store) UpsertRepo(ctx context.Context, r *RegisteredRepo) error {
@@ -1091,6 +1115,15 @@ func (s *Store) UpsertRepo(ctx context.Context, r *RegisteredRepo) error {
 		if len(r.RolloutStages) == 0 {
 			r.RolloutStages = existing.RolloutStages
 		}
+		if r.ClientName == "" {
+			r.ClientName = existing.ClientName
+		}
+		if r.OversightTier == "" {
+			r.OversightTier = existing.OversightTier
+		}
+		if r.VCSMode == "" {
+			r.VCSMode = existing.VCSMode
+		}
 	}
 	normalizeRepoDefaults(r)
 	r.UpdatedAt = NowUTC()
@@ -1099,8 +1132,9 @@ func (s *Store) UpsertRepo(ctx context.Context, r *RegisteredRepo) error {
 		INSERT INTO registered_repos(
 			id, name, local_path, default_branch, default_runner, owner_uid, created_at,
 			display_name, github_repo, blueprint, direction_markdown, design_standards,
-			guardrail_profile, preferred_backend, max_parallel_runs, rollout_stages_json, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			guardrail_profile, preferred_backend, max_parallel_runs, rollout_stages_json, updated_at,
+			client_name, oversight_tier, vcs_mode
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(name) DO UPDATE SET
 			local_path = excluded.local_path,
 			default_branch = excluded.default_branch,
@@ -1114,10 +1148,14 @@ func (s *Store) UpsertRepo(ctx context.Context, r *RegisteredRepo) error {
 			preferred_backend = excluded.preferred_backend,
 			max_parallel_runs = excluded.max_parallel_runs,
 			rollout_stages_json = excluded.rollout_stages_json,
-			updated_at = excluded.updated_at`,
+			updated_at = excluded.updated_at,
+			client_name = excluded.client_name,
+			oversight_tier = excluded.oversight_tier,
+			vcs_mode = excluded.vcs_mode`,
 		r.ID, r.Name, r.LocalPath, r.DefaultBranch, r.DefaultRunner, r.OwnerUID, r.CreatedAt,
 		r.DisplayName, r.GitHubRepo, r.Blueprint, r.DirectionMarkdown, r.DesignStandards,
 		r.GuardrailProfile, r.PreferredBackend, r.MaxParallelRuns, string(stagesRaw), r.UpdatedAt,
+		r.ClientName, r.OversightTier, r.VCSMode,
 	)
 	if err != nil {
 		return err
@@ -1138,11 +1176,12 @@ func (s *Store) UpdateRepoProjectMetadata(ctx context.Context, r *RegisteredRepo
 		UPDATE registered_repos SET
 			display_name = ?, github_repo = ?, blueprint = ?, default_branch = ?, default_runner = ?,
 			direction_markdown = ?, design_standards = ?, guardrail_profile = ?, preferred_backend = ?,
-			max_parallel_runs = ?, rollout_stages_json = ?, updated_at = ?
+			max_parallel_runs = ?, rollout_stages_json = ?, updated_at = ?,
+			client_name = ?, oversight_tier = ?, vcs_mode = ?
 		WHERE id = ?`,
 		r.DisplayName, r.GitHubRepo, r.Blueprint, r.DefaultBranch, r.DefaultRunner,
 		r.DirectionMarkdown, r.DesignStandards, r.GuardrailProfile, r.PreferredBackend,
-		r.MaxParallelRuns, string(stagesRaw), r.UpdatedAt, r.ID,
+		r.MaxParallelRuns, string(stagesRaw), r.UpdatedAt, r.ClientName, r.OversightTier, r.VCSMode, r.ID,
 	)
 	if err != nil {
 		return err

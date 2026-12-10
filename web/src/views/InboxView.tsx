@@ -1,34 +1,45 @@
-import { AlertTriangle, Check, CheckCircle2, RefreshCw, ShieldAlert, X } from 'lucide-react';
+import { AlertTriangle, Check, CheckCircle2, RefreshCw, ShieldAlert, ShieldCheck, X } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../api';
-import type { Approval, Run, ServiceStatus, TaskItem } from '../types';
+import { OpenInHarnessPopover } from '../components/OpenInHarnessPopover';
+import { PageHeader } from '../components/ui';
+import type { Approval, ChangeUnit, HarnessCatalog, Run, ServiceStatus, TaskItem } from '../types';
 
 interface InboxViewProps {
   approvals: Approval[];
+  changes?: ChangeUnit[];
   runs: Run[];
   tasks: TaskItem[];
   services: ServiceStatus[];
+  catalog?: HarnessCatalog | null;
+  activeClient?: string;
   readOnly: boolean;
   onRefresh: () => void;
   onSelectRun: (runId: string) => void;
   onSelectTask: (taskId: string) => void;
+  onOpenTrain?: () => void;
 }
 
 export function InboxView({
   approvals,
+  changes = [],
   runs,
   tasks,
   services,
+  catalog = null,
+  activeClient = '',
   readOnly,
   onRefresh,
   onSelectRun,
   onSelectTask,
+  onOpenTrain,
 }: InboxViewProps) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [error, setError] = useState('');
 
   const pendingApprovals = approvals.filter((a) => a.status === 'pending');
+  const architectChanges = changes.filter((c) => c.train_state === 'needs_architect');
   const rateLimitedRuns = runs.filter((r) => r.state === 'rate_limited_all');
   const flaggedTasks = tasks.filter(
     (t) => t.lease_mode === 'stale' || t.labels.includes('scope-drift'),
@@ -48,25 +59,38 @@ export function InboxView({
     }
   };
 
+  const approveTier2 = async (ch: ChangeUnit) => {
+    setBusyId(ch.id);
+    setError('');
+    try {
+      await api.reviewChange(ch.id, { mode: 'architect_approve', note: notes[ch.id] ?? '' });
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to approve architectural gate');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const totalAttention =
     pendingApprovals.length +
+    architectChanges.length +
     rateLimitedRuns.length +
     flaggedTasks.length +
     degradedServices.length;
 
   return (
     <div className="space-y-5">
-      <div className="flex items-end justify-between gap-3 border-b border-[#e5e3dc] pb-4">
-        <div className="min-w-0">
-          <h1 className="text-xl font-semibold tracking-[-0.03em] text-[#111110]">Triage Inbox</h1>
-          <p className="mt-0.5 text-xs text-[#57554e]">
-            Human-in-the-loop gates requiring a decision before agents proceed.
-          </p>
-        </div>
-        <span className="tabular-nums shrink-0 whitespace-nowrap rounded-md border border-[#e5e3dc] bg-white px-2.5 py-1 text-xs font-medium text-[#57554e]">
-          {totalAttention} needing action
-        </span>
-      </div>
+      <PageHeader
+        eyebrow={activeClient ? `${activeClient} · Architectural & Command Oversight` : 'Human-in-the-Loop Oversight'}
+        title="Triage Inbox"
+        subtitle="High-risk Tier-2 architectural gates, command approvals, scope-drift alerts, and circuit breakers requiring explicit sign-off."
+        actions={
+          <span className="tabular-nums shrink-0 whitespace-nowrap rounded-md border border-[#e5e3dc] bg-white px-2.5 py-1 text-xs font-medium text-[#57554e]">
+            {totalAttention} needing action
+          </span>
+        }
+      />
 
       {error && (
         <div className="rounded-lg border border-[#fecaca] bg-[#fef2f2] p-3 text-xs text-[#b91c1c]">
@@ -86,29 +110,109 @@ export function InboxView({
         </div>
       )}
 
+      {architectChanges.map((ch) => (
+        <article
+          key={ch.id}
+          className="overflow-visible rounded-xl border border-[#d4d1c7] bg-white shadow-[0_1px_2px_rgba(17,17,16,0.04)]"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-t-xl border-b border-[#e5e3dc] bg-[#faf9f6] px-4 py-2.5">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-3.5 w-3.5 text-[#d9481e]" />
+              <span className="font-mono-code text-[11px] font-semibold uppercase tracking-wider text-[#111110]">
+                Tier-2 Architectural Oversight · {ch.change_id}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="font-mono-code text-xs text-[#57554e]">{ch.repo_name}</span>
+              <OpenInHarnessPopover
+                compact
+                label="Open in AGY"
+                catalog={catalog}
+                repo={ch.repo_name}
+                taskId={ch.task_id}
+                runId={ch.run_id}
+                title={ch.title}
+                promptBrief={ch.intent_summary}
+              />
+            </div>
+          </div>
+          <div className="p-4">
+            <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-[#111110]">{ch.title}</h2>
+            <p className="mt-1 text-xs leading-relaxed text-[#57554e]">{ch.intent_summary}</p>
+            {ch.risk_reasons.length > 0 && (
+              <div className="mt-2 rounded-lg border border-[#fde68a] bg-[#fffbeb] px-3 py-2 text-[11px] text-[#9a4d09]">
+                {ch.risk_reasons.join(' · ')}
+              </div>
+            )}
+            {!readOnly && (
+              <div className="mt-4 flex flex-col gap-2.5 border-t border-[#e5e3dc] pt-3.5 sm:flex-row sm:items-center">
+                <input
+                  value={notes[ch.id] ?? ''}
+                  onChange={(e) => setNotes((prev) => ({ ...prev, [ch.id]: e.target.value }))}
+                  placeholder="Optional architectural oversight note..."
+                  className="flex-1 rounded-lg border border-[#d4d1c7] bg-[#faf9f6] px-3 py-2 text-xs text-[#111110]"
+                />
+                <div className="flex items-center gap-2">
+                  {onOpenTrain && (
+                    <button
+                      type="button"
+                      onClick={onOpenTrain}
+                      className="rounded-lg border border-[#d4d1c7] bg-white px-3 py-2 text-xs font-medium text-[#57554e] hover:text-[#111110]"
+                    >
+                      View on Train
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={busyId === ch.id}
+                    onClick={() => void approveTier2(ch)}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#111110] px-4 py-2 text-xs font-medium text-[#faf9f6] hover:bg-[#2a2a28] disabled:opacity-50 sm:min-h-0"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    Approve &amp; Queue Train
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </article>
+      ))}
+
       {pendingApprovals.map((ap) => {
         const run = runs.find((r) => r.id === ap.run_id);
         return (
           <article
             key={ap.id}
-            className="overflow-hidden rounded-xl border border-[#d4d1c7] bg-white shadow-[0_1px_2px_rgba(17,17,16,0.04)]"
+            className="overflow-visible rounded-xl border border-[#d4d1c7] bg-white shadow-[0_1px_2px_rgba(17,17,16,0.04)]"
           >
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e5e3dc] bg-[#faf9f6] px-4 py-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-t-xl border-b border-[#e5e3dc] bg-[#faf9f6] px-4 py-2.5">
               <div className="flex items-center gap-2">
                 <ShieldAlert className="h-3.5 w-3.5 text-[#d9481e]" />
                 <span className="font-mono-code text-[11px] font-semibold uppercase tracking-wider text-[#111110]">
                   Approval · {ap.kind.replace('_', ' ')}
                 </span>
               </div>
-              {run && (
-                <button
-                  type="button"
-                  onClick={() => onSelectRun(run.id)}
-                  className="font-mono-code text-xs text-[#57554e] hover:text-[#111110] hover:underline"
-                >
-                  {run.repo} @ {run.branch}
-                </button>
-              )}
+              <div className="flex items-center gap-2">
+                {run && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectRun(run.id)}
+                    className="font-mono-code text-xs text-[#57554e] hover:text-[#111110] hover:underline"
+                  >
+                    {run.repo} @ {run.branch}
+                  </button>
+                )}
+                <OpenInHarnessPopover
+                  compact
+                  label="Open in AGY"
+                  catalog={catalog}
+                  repo={run?.repo}
+                  workdir={run?.worktree_path}
+                  runId={ap.run_id}
+                  title={ap.summary}
+                  promptBrief={ap.command_preview ? `${ap.summary} (${ap.command_preview})` : ap.summary}
+                />
+              </div>
             </div>
 
             <div className="p-4">

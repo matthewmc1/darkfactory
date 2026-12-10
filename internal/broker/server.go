@@ -22,6 +22,7 @@ import (
 	"github.com/matthewmc1/darkfactory/internal/harness/antigravity"
 	"github.com/matthewmc1/darkfactory/internal/harness/claude"
 	"github.com/matthewmc1/darkfactory/internal/harness/failover"
+	"github.com/matthewmc1/darkfactory/internal/harness/generic"
 	"github.com/matthewmc1/darkfactory/internal/mux"
 	"github.com/matthewmc1/darkfactory/internal/sandbox"
 	"github.com/matthewmc1/darkfactory/internal/services"
@@ -62,6 +63,9 @@ func NewLocalBroker(
 	adapters := map[string]harness.AgentAdapter{
 		harness.RunnerClaudeMax:   claude.NewAdapter(),
 		harness.RunnerGeminiUltra: antigravity.NewAdapter(),
+		harness.RunnerPi:          generic.NewPiAdapter(),
+		harness.RunnerCodex:       generic.NewCodexAdapter(),
+		harness.RunnerOpenCode:    generic.NewOpenCodeAdapter(),
 	}
 	fo := &failover.Controller{
 		Store:           st,

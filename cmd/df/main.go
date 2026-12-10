@@ -37,7 +37,7 @@ import (
 	"github.com/matthewmc1/darkfactory/internal/tasks"
 )
 
-var version = "0.5.0"
+var version = "0.6.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -400,6 +400,7 @@ func cmdDev(args []string) error {
 	if *seed {
 		seedDevState(context.Background(), st, taskEng, uid, login, absData)
 		seedProjectGovernance(context.Background(), st, taskEng, uid, login)
+		seedChangeTrain(context.Background(), st)
 	}
 
 	srv := &gateway.Server{
@@ -589,6 +590,8 @@ func seedProjectGovernance(ctx context.Context, st *store.Store, taskEng *tasks.
 		_ = st.UpsertRepo(ctx, &store.RegisteredRepo{
 			Name:              "org/billing-api",
 			DisplayName:       "billing-api",
+			ClientName:        "Client · Acme Fintech",
+			OversightTier:     "architectural",
 			GitHubRepo:        "exotherm/billing-api",
 			LocalPath:         "",
 			DefaultBranch:     "main",
@@ -763,6 +766,123 @@ func seedProjectGovernance(ctx context.Context, st *store.Store, taskEng *tasks.
 		}
 		_ = st.CreateRollout(ctx, relBill, login, "Deployed v1.4.0 to staging after passing unit suite")
 	}
+}
+
+func seedChangeTrain(ctx context.Context, st *store.Store) {
+	// Ensure client portfolio differentiation exists on upgraded dev DBs.
+	if bill, err := st.GetRepoByName(ctx, "org/billing-api"); err == nil && (bill.ClientName == "" || bill.ClientName == "Exotherm Platform") {
+		bill.ClientName = "Client · Acme Fintech"
+		bill.OversightTier = "architectural"
+		_ = st.UpdateRepoProjectMetadata(ctx, &bill)
+	}
+	existing, _ := st.ListChangeUnits(ctx, "", "")
+	if len(existing) > 0 {
+		return
+	}
+
+	_ = st.CreateChangeUnit(ctx, &store.ChangeUnit{
+		ChangeID:        "kxyr4m8n",
+		StackID:         "stk_obs1",
+		RepoName:        "matthewmc1/darkfactory",
+		TaskID:          "DF-202",
+		Title:           "Document multi-engineer Tailscale ACL staging tags",
+		IntentSummary:   "Pure documentation & ACL policy example update with zero runtime API surface; eligible for Tier-0 Autonomous Fast-Track.",
+		AuthorHarness:   "pi",
+		ReviewerHarness: "claude-max",
+		ScopePaths:      []string{"matthewmc1/darkfactory:docs/**", "matthewmc1/darkfactory:infra/tailscale/**"},
+		VCSMode:         "jj-colocated",
+		RiskTier:        "tier0_auto",
+		RiskReasons:     []string{"Scoped exclusively to docs/tests/leaf paths with zero runtime API or schema surface"},
+		ConflictState:   "clean",
+		TrainState:      "queued",
+		Verification: map[string]any{
+			"unit_tests":          "passed",
+			"guardrails":          "verified",
+			"adversarial_verdict": "auto_exempt_leaf",
+		},
+	})
+
+	_ = st.CreateChangeUnit(ctx, &store.ChangeUnit{
+		ChangeID:        "mnqp7z2v",
+		StackID:         "stk_obs1",
+		ParentChangeID:  "kxyr4m8n",
+		RepoName:        "matthewmc1/darkfactory",
+		TaskID:          "DF-201",
+		Title:           "Add p50/p95 latency percentile rollups to service collector",
+		IntentSummary:   "Computes deterministic latency percentiles over the 30-sample ring buffer; adversarially verified by Gemini Ultra against Claude Max implementation.",
+		AuthorHarness:   "claude-max",
+		ReviewerHarness: "gemini-ultra",
+		ScopePaths:      []string{"matthewmc1/darkfactory:internal/services/**"},
+		VCSMode:         "jj-colocated",
+		RiskTier:        "tier1_adversarial",
+		RiskReasons:     []string{"Modifies service/application code within locked module boundaries; eligible for cross-model adversarial review"},
+		ConflictState:   "clean",
+		TrainState:      "queued",
+		Verification: map[string]any{
+			"unit_tests":           "passed",
+			"race_tests":           "passed",
+			"guardrails":           "verified",
+			"adversarial_verdict":  "passed",
+			"adversarial_reviewer": "gemini-ultra",
+			"adversarial_note":     "Verified O(n log n) rollup bounds and zero lock contention.",
+		},
+	})
+
+	_ = st.CreateChangeUnit(ctx, &store.ChangeUnit{
+		ChangeID:        "vwxy6p1k",
+		StackID:         "stk_obs1",
+		RepoName:        "matthewmc1/darkfactory",
+		Title:           "Refactor worktree env sanitizer edge case (first-class conflict)",
+		IntentSummary:   "Demonstrates Jujutsu-style non-blocking first-class conflict stored in change revision — binary bisect isolates only this change while clean peers land.",
+		AuthorHarness:   "gemini-ultra",
+		ReviewerHarness: "claude-max",
+		ScopePaths:      []string{"matthewmc1/darkfactory:internal/sandbox/policy.go"},
+		VCSMode:         "jj-colocated",
+		RiskTier:        "tier1_adversarial",
+		RiskReasons:     []string{"Modifies sandbox policy helper within locked module boundaries"},
+		ConflictState:   "first_class_conflict",
+		TrainState:      "queued",
+		Verification: map[string]any{
+			"unit_tests":          "conflict_marker",
+			"guardrails":          "verified",
+			"adversarial_verdict": "passed",
+		},
+	})
+
+	_ = st.CreateChangeUnit(ctx, &store.ChangeUnit{
+		ChangeID:        "rstu3w9x",
+		StackID:         "stk_pay4",
+		RepoName:        "org/billing-api",
+		TaskID:          "DF-101",
+		RunID:           "run_demo01",
+		Title:           "Add checkout idempotency middleware & Postgres replay table",
+		IntentSummary:   "Introduces Idempotency-Key enforcement on POST /v1/checkout and migration 004_idempotency.sql — routed to Tier-2 Architectural Oversight.",
+		AuthorHarness:   "claude-max",
+		ReviewerHarness: "gemini-ultra",
+		ScopePaths:      []string{"org/billing-api:internal/payments/**", "org/billing-api:migrations/004_idempotency.sql"},
+		VCSMode:         "git-worktree",
+		RiskTier:        "tier2_architect",
+		RiskReasons:     []string{"Touches financial checkout/payments critical path", "Modifies SQL migration files"},
+		ConflictState:   "clean",
+		TrainState:      "needs_architect",
+		Verification: map[string]any{
+			"unit_tests":        "passed",
+			"race_tests":        "passed",
+			"guardrails":        "verified",
+			"architect_signoff": "pending",
+		},
+	})
+
+	_ = st.CreateMergeBatch(ctx, &store.MergeBatch{
+		RepoName:            "matthewmc1/darkfactory",
+		ChangeIDs:           []string{"klmn2a1b", "pqrs3c4d", "tuvw5e6f", "wxyz7g8h", "mnop9j0k", "qrst1l2m"},
+		Status:              "landed",
+		BisectSteps:         0,
+		ThroughputPerDayEst: 7200,
+		Note:                "Speculative batch of 6 disjoint changes passed race & guardrail verification and landed atomically (7,200 merges/day pace across 5 partitions).",
+		CreatedAt:           time.Now().UTC().Add(-25 * time.Minute).Format(time.RFC3339Nano),
+		CompletedAt:         time.Now().UTC().Add(-24 * time.Minute).Format(time.RFC3339Nano),
+	})
 }
 
 func cmdDoctor(args []string) error {

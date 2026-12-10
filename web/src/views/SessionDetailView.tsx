@@ -18,11 +18,14 @@ import {
 } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { api } from '../api';
+import { OpenInHarnessPopover } from '../components/OpenInHarnessPopover';
 import { TerminalDrawer } from '../components/TerminalDrawer';
-import type { PolicyCheckResp, SessionInspectResp, ShareLinkRecord } from '../types';
+import { ALL_HARNESS_OPTIONS } from '../components/ui';
+import type { HarnessCatalog, PolicyCheckResp, SessionInspectResp, ShareLinkRecord } from '../types';
 
 interface SessionDetailViewProps {
   runId: string;
+  catalog?: HarnessCatalog | null;
   readOnly: boolean;
   onBack: () => void;
   onRefresh: () => void;
@@ -30,7 +33,7 @@ interface SessionDetailViewProps {
 
 type DetailTab = 'timeline' | 'diff' | 'isolation' | 'handoff';
 
-export function SessionDetailView({ runId, readOnly, onBack, onRefresh }: SessionDetailViewProps) {
+export function SessionDetailView({ runId, catalog = null, readOnly, onBack, onRefresh }: SessionDetailViewProps) {
   const [data, setData] = useState<SessionInspectResp | null>(null);
   const [shares, setShares] = useState<ShareLinkRecord[]>([]);
   const [subTab, setSubTab] = useState<DetailTab>('timeline');
@@ -78,14 +81,15 @@ export function SessionDetailView({ runId, readOnly, onBack, onRefresh }: Sessio
     }
   };
 
-  const handleSwitch = async () => {
+  const handleSwitch = async (targetOverride?: string) => {
     if (!data) return;
-    const next = data.run.active_runner === 'claude-max' ? 'gemini-ultra' : 'claude-max';
+    const next = targetOverride || (data.run.active_runner === 'claude-max' ? 'gemini-ultra' : 'claude-max');
+    if (next === data.run.active_runner) return;
     setError('');
     setBusy(true);
     try {
-      const res = await api.switchModel(runId, next, 'Manual switch from web console');
-      setNotice(`Switched to ${res.to_runner} (deterministic handoff written, task lease preserved).`);
+      const res = await api.switchModel(runId, next, 'Manual harness handoff from web console');
+      setNotice(`Handed off to ${res.to_runner} (deterministic handoff.md written, task lease preserved).`);
       await load();
       onRefresh();
     } catch (err) {
@@ -290,6 +294,32 @@ export function SessionDetailView({ runId, readOnly, onBack, onRefresh }: Sessio
         </button>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          <OpenInHarnessPopover
+            label="Open in AGY"
+            catalog={catalog}
+            repo={run.repo}
+            workdir={run.worktree_path}
+            taskId={run.task_id}
+            runId={run.id}
+            title={run.title}
+            promptBrief={run.prompt}
+            onDispatchManaged={!readOnly ? (targetId) => void handleSwitch(targetId) : undefined}
+          />
+          {!readOnly && (
+            <select
+              aria-label="Handoff session to another harness"
+              disabled={busy}
+              value={run.active_runner}
+              onChange={(e) => void handleSwitch(e.target.value)}
+              className="min-h-[38px] rounded-lg border border-[#d4d1c7] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111110] sm:min-h-0"
+            >
+              {ALL_HARNESS_OPTIONS.map((h) => (
+                <option key={h.id} value={h.id}>
+                  Harness: {h.short}
+                </option>
+              ))}
+            </select>
+          )}
           {run.preview_url && (
             <a
               href={run.preview_url}
@@ -322,7 +352,7 @@ export function SessionDetailView({ runId, readOnly, onBack, onRefresh }: Sessio
               <button
                 type="button"
                 disabled={busy}
-                onClick={handleSwitch}
+                onClick={() => void handleSwitch()}
                 className="inline-flex min-h-[38px] items-center gap-1 rounded-lg border border-[#d4d1c7] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111110] hover:bg-[#f3f2ec] sm:min-h-0"
               >
                 <RefreshCw className="h-3.5 w-3.5" />

@@ -132,6 +132,9 @@ export interface RegisteredRepo {
   max_parallel_runs?: number;
   rollout_stages?: string[];
   updated_at?: string;
+  client_name?: string;
+  oversight_tier?: 'architectural' | 'managed' | 'standard' | string;
+  vcs_mode?: 'jj-colocated' | 'git-worktree' | string;
   git_valid: boolean;
   has_pipeline: boolean;
   head_sha?: string;
@@ -231,6 +234,83 @@ export interface RolloutEvent {
   created_at: string;
 }
 
+export interface HarnessDescriptor {
+  id: string;
+  name: string;
+  short_label: string;
+  binary: string;
+  installed: boolean;
+  default_model: string;
+  category: string;
+  description: string;
+  supports_mcp: boolean;
+  supports_agents_md: boolean;
+  deep_link_scheme?: string;
+  managed_runnable: boolean;
+}
+
+export interface HarnessCatalog {
+  harnesses: HarnessDescriptor[];
+  multiplexers: Array<{ id: string; name: string; binary: string; installed: boolean }>;
+  github_cli_installed: boolean;
+  jj_installed: boolean;
+}
+
+export interface HandoffBundle {
+  recommended_harness: string;
+  workdir?: string;
+  prompt_brief: string;
+  commands: Record<string, string>;
+  deep_links: Record<string, string>;
+}
+
+export interface ChangeUnit {
+  id: string;
+  change_id: string;
+  stack_id?: string;
+  parent_change_id?: string;
+  repo_name: string;
+  task_id?: string;
+  run_id?: string;
+  title: string;
+  intent_summary: string;
+  author_harness: string;
+  reviewer_harness?: string;
+  scope_paths: string[];
+  vcs_mode: 'jj-colocated' | 'git-worktree' | string;
+  risk_tier: 'tier0_auto' | 'tier1_adversarial' | 'tier2_architect' | string;
+  risk_reasons: string[];
+  conflict_state: 'clean' | 'first_class_conflict' | 'resolved' | string;
+  train_state:
+    | 'draft'
+    | 'needs_architect'
+    | 'verifying'
+    | 'queued'
+    | 'batch_testing'
+    | 'landed'
+    | 'evicted'
+    | string;
+  batch_id?: string;
+  verification: Record<string, unknown>;
+  commit_sha?: string;
+  created_at: string;
+  updated_at: string;
+  landed_at?: string;
+}
+
+export interface MergeBatch {
+  id: string;
+  repo_name: string;
+  change_ids: string[];
+  status: 'testing' | 'landed' | 'partial_landed' | 'bisecting' | string;
+  evicted_change_id?: string;
+  bisect_steps: number;
+  throughput_per_day_est: number;
+  note: string;
+  created_at: string;
+  completed_at?: string;
+}
+
 export interface FactoryProject extends RegisteredRepo {
   has_architecture_md: boolean;
   adr_total: number;
@@ -245,6 +325,10 @@ export interface FactoryProject extends RegisteredRepo {
   latest_rollout?: Rollout;
   healthy_services: number;
   total_services: number;
+  oversight_score: number;
+  queued_changes: number;
+  landed_changes: number;
+  handoff?: HandoffBundle;
 }
 
 export interface ActionableInsight {
@@ -252,10 +336,13 @@ export interface ActionableInsight {
   severity: 'critical' | 'opportunity' | 'warning' | 'info' | string;
   category: string;
   repo?: string;
+  client_name?: string;
   title: string;
   detail: string;
   action_kind:
     | 'open_inbox'
+    | 'open_train'
+    | 'run_merge_train'
     | 'launch_wave'
     | 'promote_rollout'
     | 'promote_issue'
@@ -266,6 +353,7 @@ export interface ActionableInsight {
     | string;
   action_label: string;
   action_payload?: Record<string, unknown>;
+  handoff?: HandoffBundle;
 }
 
 export interface SessionInspectResp {
@@ -344,6 +432,7 @@ export interface TaskItem {
   github_issue_number?: number;
   github_issue_url?: string;
   adr_ids?: string[];
+  preferred_harness?: string;
   created_by_login: string;
   created_at: string;
   updated_at: string;

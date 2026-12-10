@@ -1,18 +1,24 @@
-import { GitBranch, KanbanSquare, List, Lock, Play, Plus, Search, Unlock } from 'lucide-react';
+import { GitBranch, GitCommitHorizontal, KanbanSquare, List, Lock, Play, Plus, Search, Unlock } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { api } from '../api';
+import { OpenInHarnessPopover } from '../components/OpenInHarnessPopover';
 import { TaskDetailDrawer } from '../components/TaskDetailDrawer';
-import type { ScopeLock, TaskItem } from '../types';
+import { ALL_HARNESS_OPTIONS, KpiStrip, PageHeader } from '../components/ui';
+import type { FactoryProject, HarnessCatalog, ScopeLock, TaskItem } from '../types';
 
 interface TasksBoardViewProps {
   tasks: TaskItem[];
   locks: ScopeLock[];
+  projects?: FactoryProject[];
+  catalog?: HarnessCatalog | null;
+  activeClient?: string;
   readOnly: boolean;
   selectedTaskId: string | null;
   onSelectTask: (taskId: string | null) => void;
   onRefresh: () => void;
   onNewTask: (parentId?: string, defaultRepo?: string) => void;
   onSelectRun: (runId: string) => void;
+  onOpenTrain?: () => void;
 }
 
 const COLUMNS: Array<{ key: TaskItem['status'][]; title: string }> = [
@@ -25,21 +31,32 @@ const COLUMNS: Array<{ key: TaskItem['status'][]; title: string }> = [
 export function TasksBoardView({
   tasks,
   locks,
+  projects = [],
+  catalog = null,
+  activeClient = '',
   readOnly,
   selectedTaskId,
   onSelectTask,
   onRefresh,
   onNewTask,
   onSelectRun,
+  onOpenTrain,
 }: TasksBoardViewProps) {
   const [layout, setLayout] = useState<'list' | 'board'>('list');
-  const [runner, setRunner] = useState<'claude-max' | 'gemini-ultra'>('claude-max');
+  const [runner, setRunner] = useState<string>('claude-max');
   const [search, setSearch] = useState('');
   const [repoFilter, setRepoFilter] = useState('');
   const [labelFilter, setLabelFilter] = useState('');
   const [readyOnly, setReadyOnly] = useState(false);
+  const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
+
+  const projectByName = useMemo(() => {
+    const m = new Map<string, FactoryProject>();
+    projects.forEach((p) => m.set(p.name, p));
+    return m;
+  }, [projects]);
 
   const repos = useMemo(() => Array.from(new Set(tasks.map((t) => t.repo))).sort(), [tasks]);
   const allLabels = useMemo(() => Array.from(new Set(tasks.flatMap((t) => t.labels))).sort(), [tasks]);
@@ -62,22 +79,41 @@ export function TasksBoardView({
     });
   }, [tasks, repoFilter, labelFilter, readyOnly, search, doneIds]);
 
-  const spawnForTask = async (task: TaskItem) => {
+  const spawnForTask = async (task: TaskItem, runnerOverride?: string) => {
     setBusyId(task.id);
     setError('');
+    setNotice('');
     try {
       const run = await api.spawnRun({
         task_id: task.id,
         repo: task.repo,
         title: task.title,
         prompt: task.spec_markdown,
-        runner,
+        runner: runnerOverride || task.preferred_harness || runner,
         simulate_only: true,
       });
       onRefresh();
       onSelectRun(run.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Claim conflict or launch error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const stackChangeForTask = async (task: TaskItem) => {
+    setBusyId('chg-' + task.id);
+    setError('');
+    setNotice('');
+    try {
+      const ch = await api.createChange({
+        task_id: task.id,
+        author_harness: task.preferred_harness || runner,
+      });
+      setNotice(`Stacked Change ID ${ch.change_id} (${ch.risk_tier.replace('_', ' ')}) for ${task.id}.`);
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to stack change');
     } finally {
       setBusyId(null);
     }
@@ -109,61 +145,86 @@ export function TasksBoardView({
     }
   };
 
+  const plannedCount = tasks.filter((t) => t.status === 'planned').length;
+  const activeCount = tasks.filter((t) => t.status === 'picked_up' || t.status === 'in_progress').length;
+  const reviewCount = tasks.filter((t) => t.status === 'in_review' || t.status === 'blocked').length;
+  const doneCount = tasks.filter((t) => t.status === 'done').length;
+
   return (
-    <div className="space-y-4">
-      {/* Header */}
-      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-[#e5e3dc] pb-4">
-        <div>
-          <h1 className="text-xl font-semibold tracking-[-0.03em] text-[#111110]">Tasks</h1>
-          <p className="mt-0.5 text-xs text-[#57554e]">
-            Shared host-wide backlog with atomic agent claims, file/module scope locks ({locks.length} active), and dependency DAGs.
-          </p>
-        </div>
+    <div className="space-y-5">
+      <PageHeader
+        eyebrow={activeClient ? `${activeClient} · End-to-End Agentic Backlog` : 'AI-Native Task & Scope-Lock Engine'}
+        title="Tasks"
+        subtitle={`Atomic MCP scope locks (${locks.length} active), dependency DAGs, multi-harness dispatch (AGY, Claude, Pi, Codex, OpenCode), and direct Merge Train stacking.`}
+        actions={
+          <>
+            <div className="inline-flex rounded-lg border border-[#d4d1c7] bg-white p-0.5">
+              <button
+                type="button"
+                onClick={() => setLayout('list')}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium ${
+                  layout === 'list' ? 'bg-[#111110] text-[#faf9f6]' : 'text-[#57554e] hover:text-[#111110]'
+                }`}
+              >
+                <List className="h-3.5 w-3.5" /> List
+              </button>
+              <button
+                type="button"
+                onClick={() => setLayout('board')}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium ${
+                  layout === 'board' ? 'bg-[#111110] text-[#faf9f6]' : 'text-[#57554e] hover:text-[#111110]'
+                }`}
+              >
+                <KanbanSquare className="h-3.5 w-3.5" /> Board
+              </button>
+            </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded-lg border border-[#d4d1c7] bg-white p-0.5">
-            <button
-              type="button"
-              onClick={() => setLayout('list')}
-              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium ${
-                layout === 'list' ? 'bg-[#111110] text-[#faf9f6]' : 'text-[#57554e] hover:text-[#111110]'
-              }`}
+            <select
+              aria-label="Default spawn runner"
+              value={runner}
+              onChange={(e) => setRunner(e.target.value)}
+              className="rounded-lg border border-[#d4d1c7] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111110]"
             >
-              <List className="h-3.5 w-3.5" /> List
-            </button>
-            <button
-              type="button"
-              onClick={() => setLayout('board')}
-              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium ${
-                layout === 'board' ? 'bg-[#111110] text-[#faf9f6]' : 'text-[#57554e] hover:text-[#111110]'
-              }`}
-            >
-              <KanbanSquare className="h-3.5 w-3.5" /> Board
-            </button>
-          </div>
+              {ALL_HARNESS_OPTIONS.map((h) => (
+                <option key={h.id} value={h.id}>
+                  {h.short}
+                </option>
+              ))}
+            </select>
 
-          <select
-            aria-label="Default spawn runner"
-            value={runner}
-            onChange={(e) => setRunner(e.target.value as 'claude-max' | 'gemini-ultra')}
-            className="rounded-lg border border-[#d4d1c7] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111110]"
-          >
-            <option value="claude-max">Claude Max</option>
-            <option value="gemini-ultra">Gemini Ultra</option>
-          </select>
+            {!readOnly && (
+              <button
+                type="button"
+                onClick={() => onNewTask()}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#111110] px-3 py-1.5 text-xs font-medium text-[#faf9f6] hover:bg-[#2a2a28] sm:min-h-0"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                New Task
+              </button>
+            )}
+          </>
+        }
+      />
 
-          {!readOnly && (
-            <button
-              type="button"
-              onClick={() => onNewTask()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#111110] px-3 py-1.5 text-xs font-medium text-[#faf9f6] hover:bg-[#2a2a28]"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              New Task
+      <KpiStrip
+        items={[
+          { label: 'Planned Queue', value: plannedCount, caption: 'Ready for atomic worktree claim' },
+          { label: 'In Progress', value: activeCount, caption: `${locks.length} active file/module locks`, tone: 'emerald' },
+          { label: 'Review / Blocked', value: reviewCount, caption: 'Ready to stack on Merge Train', tone: reviewCount > 0 ? 'amber' : 'default' },
+          { label: 'Shipped', value: doneCount, caption: `${tasks.length} total scoped tasks` },
+        ]}
+      />
+
+      {notice && (
+        <div className="flex items-center justify-between gap-2 rounded-lg border border-[#bbf7d0] bg-[#ecfdf5] px-3.5 py-2 text-xs text-[#0e6b44]">
+          <span>{notice}</span>
+          {onOpenTrain && (
+            <button type="button" onClick={onOpenTrain} className="font-semibold underline">
+              Open Merge Train
             </button>
           )}
         </div>
-      </div>
+      )}
 
       {/* Filter Toolbar */}
       <div className="flex flex-wrap items-center gap-2">
@@ -246,20 +307,20 @@ export function TasksBoardView({
 
       {/* Compact Linear-Style List View */}
       {layout === 'list' ? (
-        <div className="overflow-hidden rounded-xl border border-[#e5e3dc] bg-white">
-          <div className="hidden grid-cols-[90px_1fr_220px_150px_140px] gap-3 border-b border-[#e5e3dc] bg-[#f3f2ec] px-4 py-2 text-[11px] font-semibold uppercase tracking-wider text-[#8a877f] lg:grid">
+        <div className="overflow-visible rounded-xl border border-[#e5e3dc] bg-white">
+          <div className="hidden grid-cols-[90px_1fr_210px_135px_220px] gap-3 rounded-t-xl border-b border-[#e5e3dc] bg-[#f3f2ec] px-4 py-2 text-[11px] font-semibold uppercase tracking-wider text-[#8a877f] lg:grid">
             <span>ID</span>
-            <span>Task & Labels</span>
+            <span>Task &amp; Labels</span>
             <span>Scope Locks</span>
             <span>Status / Owner</span>
-            <span className="text-right">Action</span>
+            <span className="text-right">Action &amp; Tooling</span>
           </div>
 
           <div className="divide-y divide-[#e5e3dc]">
             {visibleTasks.map((t) => (
               <div
                 key={t.id}
-                className="grid grid-cols-1 items-center gap-2.5 px-4 py-3 transition hover:bg-[#faf9f6] lg:grid-cols-[90px_1fr_220px_150px_140px]"
+                className="grid grid-cols-1 items-center gap-2.5 px-4 py-3 transition hover:bg-[#faf9f6] lg:grid-cols-[90px_1fr_210px_135px_220px]"
               >
                 <div className="flex items-center justify-between lg:block">
                   <button
@@ -354,13 +415,13 @@ export function TasksBoardView({
                   )}
                 </div>
 
-                <div className="flex items-center justify-start gap-1.5 lg:justify-end">
+                <div className="flex flex-wrap items-center justify-start gap-1.5 lg:justify-end">
                   {!readOnly && t.status === 'planned' && (
                     <button
                       type="button"
                       disabled={busyId === t.id}
                       onClick={() => spawnForTask(t)}
-                      className="inline-flex min-h-[38px] items-center gap-1 whitespace-nowrap rounded-md bg-[#111110] px-2.5 py-1.5 text-[11px] font-medium text-[#faf9f6] hover:bg-[#2a2a28] disabled:opacity-50 sm:min-h-0"
+                      className="inline-flex min-h-[34px] items-center gap-1 whitespace-nowrap rounded-md bg-[#111110] px-2.5 py-1 text-[11px] font-medium text-[#faf9f6] hover:bg-[#2a2a28] disabled:opacity-50 sm:min-h-0"
                     >
                       <Play className="h-3 w-3" /> Spawn Agent
                     </button>
@@ -369,9 +430,20 @@ export function TasksBoardView({
                     <button
                       type="button"
                       onClick={() => onSelectRun(t.claimed_by_run_id!)}
-                      className="inline-flex min-h-[38px] items-center gap-1 whitespace-nowrap rounded-md border border-[#d4d1c7] bg-white px-2.5 py-1 text-[11px] font-medium text-[#111110] hover:bg-[#f3f2ec] sm:min-h-0 sm:px-2"
+                      className="inline-flex min-h-[34px] items-center gap-1 whitespace-nowrap rounded-md border border-[#d4d1c7] bg-white px-2 py-1 text-[11px] font-medium text-[#111110] hover:bg-[#f3f2ec] sm:min-h-0"
                     >
                       <GitBranch className="h-3 w-3" /> Run
+                    </button>
+                  )}
+                  {!readOnly && t.status !== 'done' && (
+                    <button
+                      type="button"
+                      disabled={busyId === 'chg-' + t.id}
+                      onClick={() => void stackChangeForTask(t)}
+                      title="Create stacked Change ID on Merge Train"
+                      className="inline-flex min-h-[34px] items-center gap-1 whitespace-nowrap rounded-md border border-[#d4d1c7] bg-white px-2 py-1 text-[11px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110] sm:min-h-0"
+                    >
+                      <GitCommitHorizontal className="h-3 w-3" /> Stack
                     </button>
                   )}
                   {!readOnly && t.status !== 'planned' && t.status !== 'done' && (
@@ -379,11 +451,23 @@ export function TasksBoardView({
                       type="button"
                       disabled={busyId === t.id}
                       onClick={() => markDone(t.id)}
-                      className="min-h-[38px] whitespace-nowrap rounded-md border border-[#bbf7d0] bg-[#ecfdf5] px-2.5 py-1 text-[11px] font-medium text-[#0e6b44] hover:bg-[#d1fae5] sm:min-h-0 sm:px-2"
+                      className="min-h-[34px] whitespace-nowrap rounded-md border border-[#bbf7d0] bg-[#ecfdf5] px-2 py-1 text-[11px] font-medium text-[#0e6b44] hover:bg-[#d1fae5] sm:min-h-0"
                     >
                       Done
                     </button>
                   )}
+                  <OpenInHarnessPopover
+                    compact
+                    label="AGY"
+                    catalog={catalog}
+                    repo={t.repo}
+                    workdir={projectByName.get(t.repo)?.local_path}
+                    taskId={t.id}
+                    runId={t.claimed_by_run_id}
+                    title={t.title}
+                    promptBrief={t.spec_markdown}
+                    onDispatchManaged={!readOnly && t.status === 'planned' ? (rId) => void spawnForTask(t, rId) : undefined}
+                  />
                 </div>
               </div>
             ))}

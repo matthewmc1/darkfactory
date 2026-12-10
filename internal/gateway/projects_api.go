@@ -14,27 +14,33 @@ import (
 	"github.com/matthewmc1/darkfactory/internal/auth"
 	"github.com/matthewmc1/darkfactory/internal/broker"
 	"github.com/matthewmc1/darkfactory/internal/config"
+	"github.com/matthewmc1/darkfactory/internal/harness"
 	"github.com/matthewmc1/darkfactory/internal/insights"
 	"github.com/matthewmc1/darkfactory/internal/services"
 	"github.com/matthewmc1/darkfactory/internal/store"
 	"github.com/matthewmc1/darkfactory/internal/tasks"
+	"github.com/matthewmc1/darkfactory/internal/vcs"
 )
 
 type projectDTO struct {
 	repoStatusDTO
-	HasArchitectureMD bool           `json:"has_architecture_md"`
-	ADRTotal          int            `json:"adr_total"`
-	ADRAccepted       int            `json:"adr_accepted"`
-	ADRProposed       int            `json:"adr_proposed"`
-	OpenIssues        int            `json:"open_issues"`
-	TasksTotal        int            `json:"tasks_total"`
-	TasksPlanned      int            `json:"tasks_planned"`
-	TasksInProgress   int            `json:"tasks_in_progress"`
-	TasksDone         int            `json:"tasks_done"`
-	ReadyWaveTaskIDs  []string       `json:"ready_wave_task_ids"`
-	LatestRollout     *store.Rollout `json:"latest_rollout,omitempty"`
-	HealthyServices   int            `json:"healthy_services"`
-	TotalServices     int            `json:"total_services"`
+	HasArchitectureMD bool                  `json:"has_architecture_md"`
+	ADRTotal          int                   `json:"adr_total"`
+	ADRAccepted       int                   `json:"adr_accepted"`
+	ADRProposed       int                   `json:"adr_proposed"`
+	OpenIssues        int                   `json:"open_issues"`
+	TasksTotal        int                   `json:"tasks_total"`
+	TasksPlanned      int                   `json:"tasks_planned"`
+	TasksInProgress   int                   `json:"tasks_in_progress"`
+	TasksDone         int                   `json:"tasks_done"`
+	ReadyWaveTaskIDs  []string              `json:"ready_wave_task_ids"`
+	LatestRollout     *store.Rollout        `json:"latest_rollout,omitempty"`
+	HealthyServices   int                   `json:"healthy_services"`
+	TotalServices     int                   `json:"total_services"`
+	OversightScore    int                   `json:"oversight_score"`
+	QueuedChanges     int                   `json:"queued_changes"`
+	LandedChanges     int                   `json:"landed_changes"`
+	Handoff           harness.HandoffBundle `json:"handoff"`
 }
 
 func (s *Server) registerProjectRoutes(mux *http.ServeMux) {
@@ -68,6 +74,9 @@ func (s *Server) registerProjectRoutes(mux *http.ServeMux) {
 
 	// Actionable Insights Engine.
 	mux.HandleFunc("GET /api/v1/insights", s.withAuth(s.handleListInsights))
+
+	// Multi-Harness Catalog & Speculative Merge Train (Change-ID Stacks).
+	s.registerChangeRoutes(mux)
 }
 
 func (s *Server) handleListBlueprints(w http.ResponseWriter, _ *http.Request, _ auth.Principal) {
@@ -81,11 +90,23 @@ func (s *Server) handleListBlueprints(w http.ResponseWriter, _ *http.Request, _ 
 	writeJSON(w, http.StatusOK, map[string]any{"blueprints": bps})
 }
 
-func (s *Server) buildProjectDTO(ctx context.Context, r store.RegisteredRepo, runs []store.Run, allTasks []tasks.Task, allADRs []store.ProjectADR, allIssues []store.ProjectIssue, allRollouts []store.Rollout, allServices []services.ServiceStatus) projectDTO {
+func (s *Server) buildProjectDTO(ctx context.Context, r store.RegisteredRepo, runs []store.Run, allTasks []tasks.Task, allADRs []store.ProjectADR, allIssues []store.ProjectIssue, allRollouts []store.Rollout, allServices []services.ServiceStatus, allChanges []store.ChangeUnit) projectDTO {
 	base := s.enrichRepo(r, runs)
+	if r.VCSMode == "" || r.VCSMode == vcs.VCSGitWorktree {
+		base.VCSMode = vcs.DetectRepoVCSMode(r.LocalPath)
+	}
 	dto := projectDTO{
 		repoStatusDTO:    base,
 		ReadyWaveTaskIDs: []string{},
+		Handoff: harness.BuildHandoffBundle(harness.HandoffTarget{
+			Repo:        r.Name,
+			ClientName:  r.ClientName,
+			Workdir:     r.LocalPath,
+			Branch:      r.DefaultBranch,
+			Backend:     r.PreferredBackend,
+			Title:       r.DisplayName,
+			PromptBrief: fmt.Sprintf("Project %s (%s): %s Follow AGENTS.md and accepted ADRs.", r.DisplayName, r.ClientName, r.DirectionMarkdown),
+		}),
 	}
 	if r.LocalPath != "" {
 		if _, err := os.Stat(filepath.Join(r.LocalPath, ".darkfactory", "architecture.md")); err == nil {
@@ -145,6 +166,39 @@ func (s *Server) buildProjectDTO(ctx context.Context, r store.RegisteredRepo, ru
 			}
 		}
 	}
+	for _, ch := range allChanges {
+		if ch.RepoName != r.Name {
+			continue
+		}
+		switch ch.TrainState {
+		case vcs.TrainQueued, vcs.TrainVerifying, vcs.TrainNeedsArchitect:
+			dto.QueuedChanges++
+		case vcs.TrainLanded:
+			dto.LandedChanges++
+		}
+	}
+
+	// Deterministic 0-100 Architectural Oversight Score for client governance visibility.
+	score := 25
+	if dto.ADRAccepted > 0 {
+		score += 25
+	}
+	if dto.HasPipeline || dto.GuardrailCount > 0 {
+		score += 15
+	}
+	if dto.HasArchitectureMD || strings.TrimSpace(r.DesignStandards) != "" {
+		score += 15
+	}
+	if strings.TrimSpace(r.DirectionMarkdown) != "" {
+		score += 10
+	}
+	if dto.LatestRollout != nil && dto.LatestRollout.Status != "degraded" && dto.LatestRollout.Status != "rolled_back" {
+		score += 10
+	}
+	if score > 100 {
+		score = 100
+	}
+	dto.OversightScore = score
 	return dto
 }
 
@@ -160,6 +214,7 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request, p au
 	allADRs, _ := s.Store.ListADRs(ctx, "")
 	allIssues, _ := s.Store.ListProjectIssues(ctx, "")
 	allRollouts, _ := s.Store.ListRollouts(ctx, "")
+	allChanges, _ := s.Store.ListChangeUnits(ctx, "", "")
 	var allServices []services.ServiceStatus
 	if s.Services != nil {
 		allServices, _ = s.Services.ListServices(ctx, p.UID, p.Role == "admin", false)
@@ -167,7 +222,7 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request, p au
 
 	out := make([]projectDTO, 0, len(repos))
 	for _, repo := range repos {
-		out = append(out, s.buildProjectDTO(ctx, repo, runs, allTasks, allADRs, allIssues, allRollouts, allServices))
+		out = append(out, s.buildProjectDTO(ctx, repo, runs, allTasks, allADRs, allIssues, allRollouts, allServices, allChanges))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"projects": out})
 }
@@ -177,6 +232,9 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, p a
 		CreateNew         bool     `json:"create_new"`
 		Name              string   `json:"name"`
 		DisplayName       string   `json:"display_name"`
+		ClientName        string   `json:"client_name"`
+		OversightTier     string   `json:"oversight_tier"`
+		VCSMode           string   `json:"vcs_mode"`
 		GitHubRepo        string   `json:"github_repo"`
 		LocalPath         string   `json:"local_path"`
 		DefaultBranch     string   `json:"default_branch"`
@@ -224,8 +282,10 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, p a
 		branch = "main"
 	}
 	runner := strings.TrimSpace(body.DefaultRunner)
-	if runner != "gemini-ultra" {
-		runner = "claude-max"
+	switch runner {
+	case harness.RunnerGeminiUltra, harness.RunnerPi, harness.RunnerCodex, harness.RunnerOpenCode, harness.RunnerClaudeMax:
+	default:
+		runner = harness.RunnerClaudeMax
 	}
 	profile := strings.TrimSpace(body.GuardrailProfile)
 	if profile == "" {
@@ -350,6 +410,9 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, p a
 		DefaultRunner:     runner,
 		OwnerUID:          p.UID,
 		DisplayName:       displayName,
+		ClientName:        strings.TrimSpace(body.ClientName),
+		OversightTier:     strings.TrimSpace(body.OversightTier),
+		VCSMode:           strings.TrimSpace(body.VCSMode),
 		GitHubRepo:        ghRepo,
 		Blueprint:         bp.ID,
 		DirectionMarkdown: direction,
@@ -457,11 +520,12 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, p a
 	allADRs, _ := s.Store.ListADRs(r.Context(), "")
 	allIssues, _ := s.Store.ListProjectIssues(r.Context(), "")
 	allRollouts, _ := s.Store.ListRollouts(r.Context(), "")
+	allChanges, _ := s.Store.ListChangeUnits(r.Context(), "", "")
 	var allServices []services.ServiceStatus
 	if s.Services != nil {
 		allServices, _ = s.Services.ListServices(r.Context(), p.UID, p.Role == "admin", false)
 	}
-	dto := s.buildProjectDTO(r.Context(), *rec, runs, allTasks, allADRs, allIssues, allRollouts, allServices)
+	dto := s.buildProjectDTO(r.Context(), *rec, runs, allTasks, allADRs, allIssues, allRollouts, allServices, allChanges)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"project":       dto,
 		"scaffold":      scaffoldRes,
@@ -479,6 +543,9 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request, p a
 	}
 	var body struct {
 		DisplayName       *string  `json:"display_name"`
+		ClientName        *string  `json:"client_name"`
+		OversightTier     *string  `json:"oversight_tier"`
+		VCSMode           *string  `json:"vcs_mode"`
 		GitHubRepo        *string  `json:"github_repo"`
 		Blueprint         *string  `json:"blueprint"`
 		DefaultBranch     *string  `json:"default_branch"`
@@ -497,6 +564,15 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request, p a
 	}
 	if body.DisplayName != nil {
 		rec.DisplayName = strings.TrimSpace(*body.DisplayName)
+	}
+	if body.ClientName != nil && strings.TrimSpace(*body.ClientName) != "" {
+		rec.ClientName = strings.TrimSpace(*body.ClientName)
+	}
+	if body.OversightTier != nil && strings.TrimSpace(*body.OversightTier) != "" {
+		rec.OversightTier = strings.TrimSpace(*body.OversightTier)
+	}
+	if body.VCSMode != nil && strings.TrimSpace(*body.VCSMode) != "" {
+		rec.VCSMode = strings.TrimSpace(*body.VCSMode)
 	}
 	if body.GitHubRepo != nil {
 		rec.GitHubRepo = strings.TrimSpace(*body.GitHubRepo)
@@ -1011,14 +1087,22 @@ func (s *Server) handleLaunchParallelWave(w http.ResponseWriter, r *http.Request
 
 	for idx, tk := range wave {
 		runner := rec.DefaultRunner
+		if tk.PreferredHarness != "" && strategy == "balanced" {
+			runner = tk.PreferredHarness
+		}
 		switch strategy {
-		case "claude-max", "gemini-ultra":
+		case harness.RunnerClaudeMax, harness.RunnerGeminiUltra, harness.RunnerPi, harness.RunnerCodex, harness.RunnerOpenCode:
 			runner = strategy
+		case "multi-harness":
+			cycle := []string{harness.RunnerClaudeMax, harness.RunnerGeminiUltra, harness.RunnerPi}
+			runner = cycle[idx%len(cycle)]
 		case "balanced":
-			if idx%2 == 0 {
-				runner = "claude-max"
-			} else {
-				runner = "gemini-ultra"
+			if tk.PreferredHarness == "" {
+				if idx%2 == 0 {
+					runner = harness.RunnerClaudeMax
+				} else {
+					runner = harness.RunnerGeminiUltra
+				}
 			}
 		}
 		run, err := brk.SpawnRun(r.Context(), broker.SpawnRunReq{
@@ -1246,6 +1330,7 @@ func (s *Server) handleListInsights(w http.ResponseWriter, r *http.Request, p au
 	adrs, _ := s.Store.ListADRs(ctx, "")
 	issues, _ := s.Store.ListProjectIssues(ctx, "")
 	rollouts, _ := s.Store.ListRollouts(ctx, "")
+	changes, _ := s.Store.ListChangeUnits(ctx, "", "")
 	var svcs []services.ServiceStatus
 	if s.Services != nil {
 		svcs, _ = s.Services.ListServices(ctx, p.UID, p.Role == "admin", false)
@@ -1261,6 +1346,7 @@ func (s *Server) handleListInsights(w http.ResponseWriter, r *http.Request, p au
 		Issues:    issues,
 		Rollouts:  rollouts,
 		Services:  svcs,
+		Changes:   changes,
 	})
 	if repoFilter != "" {
 		filtered := make([]insights.ActionableInsight, 0, len(all))

@@ -71,6 +71,7 @@ type Task struct {
 	GitHubIssueNumber int          `json:"github_issue_number,omitempty"`
 	GitHubIssueURL    string       `json:"github_issue_url,omitempty"`
 	ADRIDs            []string     `json:"adr_ids"`
+	PreferredHarness  string       `json:"preferred_harness,omitempty"`
 	CreatedByLogin    string       `json:"created_by_login"`
 	CreatedAt         string       `json:"created_at"`
 	UpdatedAt         string       `json:"updated_at"`
@@ -134,6 +135,7 @@ type CreateTaskReq struct {
 	GitHubIssueNumber int      `json:"github_issue_number,omitempty"`
 	GitHubIssueURL    string   `json:"github_issue_url,omitempty"`
 	ADRIDs            []string `json:"adr_ids,omitempty"`
+	PreferredHarness  string   `json:"preferred_harness,omitempty"`
 }
 
 // TransitionReq advances a task's workflow status and labels.
@@ -157,6 +159,7 @@ type UpdateTaskReq struct {
 	GitHubIssueNumber *int     `json:"github_issue_number,omitempty"`
 	GitHubIssueURL    *string  `json:"github_issue_url,omitempty"`
 	ADRIDs            []string `json:"adr_ids,omitempty"`
+	PreferredHarness  *string  `json:"preferred_harness,omitempty"`
 	UpdateScopes      bool     `json:"update_scopes,omitempty"`
 	UpdateDeps        bool     `json:"update_deps,omitempty"`
 	UpdateLabels      bool     `json:"update_labels,omitempty"`
@@ -235,11 +238,11 @@ func (e *Engine) CreateTask(ctx context.Context, caller Caller, req CreateTaskRe
 		INSERT INTO tasks(
 			id, parent_id, repo, title, spec_markdown, status, priority,
 			labels_json, scope_paths_json, lease_mode, github_issue_number, github_issue_url,
-			adr_ids_json, created_by_login, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			adr_ids_json, preferred_harness, created_by_login, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, parentNullable, req.Repo, req.Title, req.SpecMarkdown, StatusPlanned, req.Priority,
 		string(labelsRaw), string(scopesRaw), LeaseNone, req.GitHubIssueNumber, strings.TrimSpace(req.GitHubIssueURL),
-		string(adrsRaw), caller.Login, now, now,
+		string(adrsRaw), strings.TrimSpace(req.PreferredHarness), caller.Login, now, now,
 	); err != nil {
 		return Task{}, fmt.Errorf("insert task: %w", err)
 	}
@@ -302,7 +305,7 @@ func (e *Engine) GetTask(ctx context.Context, id string) (Task, error) {
 		       COALESCE(claimed_by_run_id, ''), lease_mode, COALESCE(lease_expires_at, ''),
 		       COALESCE(branch, ''), COALESCE(pr_url, ''),
 		       COALESCE(github_issue_number, 0), COALESCE(github_issue_url, ''), COALESCE(adr_ids_json, '[]'),
-		       created_by_login, created_at, updated_at
+		       COALESCE(preferred_harness, ''), created_by_login, created_at, updated_at
 		FROM tasks WHERE id = ?`, id)
 	t, err := scanTask(row)
 	if err != nil {
@@ -322,7 +325,7 @@ func (e *Engine) ListTasks(ctx context.Context, repo, status, label string) ([]T
 		       COALESCE(claimed_by_run_id, ''), lease_mode, COALESCE(lease_expires_at, ''),
 		       COALESCE(branch, ''), COALESCE(pr_url, ''),
 		       COALESCE(github_issue_number, 0), COALESCE(github_issue_url, ''), COALESCE(adr_ids_json, '[]'),
-		       created_by_login, created_at, updated_at
+		       COALESCE(preferred_harness, ''), created_by_login, created_at, updated_at
 		FROM tasks WHERE 1=1`
 	var args []any
 	if repo != "" {
@@ -430,7 +433,7 @@ func (e *Engine) ClaimTask(ctx context.Context, caller Caller, taskID string, le
 		       COALESCE(claimed_by_run_id, ''), lease_mode, COALESCE(lease_expires_at, ''),
 		       COALESCE(branch, ''), COALESCE(pr_url, ''),
 		       COALESCE(github_issue_number, 0), COALESCE(github_issue_url, ''), COALESCE(adr_ids_json, '[]'),
-		       created_by_login, created_at, updated_at
+		       COALESCE(preferred_harness, ''), created_by_login, created_at, updated_at
 		FROM tasks WHERE id = ?`, taskID)
 	t, err := scanTask(row)
 	if err != nil {
@@ -1069,6 +1072,11 @@ func (e *Engine) UpdateTask(ctx context.Context, caller Caller, taskID string, r
 		}
 	}
 
+	prefHarness := t.PreferredHarness
+	if req.PreferredHarness != nil {
+		prefHarness = strings.TrimSpace(*req.PreferredHarness)
+	}
+
 	labelsRaw, _ := json.Marshal(labels)
 	scopesRaw, _ := json.Marshal(scopes)
 	adrsRaw, _ := json.Marshal(adrs)
@@ -1091,9 +1099,9 @@ func (e *Engine) UpdateTask(ctx context.Context, caller Caller, taskID string, r
 
 	if _, err := conn.ExecContext(ctx, `
 		UPDATE tasks SET title = ?, spec_markdown = ?, priority = ?, labels_json = ?, scope_paths_json = ?,
-		                 github_issue_number = ?, github_issue_url = ?, adr_ids_json = ?, updated_at = ?
+		                 github_issue_number = ?, github_issue_url = ?, adr_ids_json = ?, preferred_harness = ?, updated_at = ?
 		WHERE id = ?`,
-		title, spec, prio, string(labelsRaw), string(scopesRaw), ghNum, ghURL, string(adrsRaw), nowStr, taskID,
+		title, spec, prio, string(labelsRaw), string(scopesRaw), ghNum, ghURL, string(adrsRaw), prefHarness, nowStr, taskID,
 	); err != nil {
 		return Task{}, err
 	}
@@ -1172,7 +1180,7 @@ func (e *Engine) ListSubtasks(ctx context.Context, parentID string) ([]Task, err
 		       COALESCE(claimed_by_run_id, ''), lease_mode, COALESCE(lease_expires_at, ''),
 		       COALESCE(branch, ''), COALESCE(pr_url, ''),
 		       COALESCE(github_issue_number, 0), COALESCE(github_issue_url, ''), COALESCE(adr_ids_json, '[]'),
-		       created_by_login, created_at, updated_at
+		       COALESCE(preferred_harness, ''), created_by_login, created_at, updated_at
 		FROM tasks WHERE parent_id = ? ORDER BY priority ASC, created_at ASC`, parentID)
 	if err != nil {
 		return nil, err
@@ -1480,7 +1488,7 @@ func scanTask(rs taskScanner) (Task, error) {
 		&t.ID, &t.ParentID, &t.Repo, &t.Title, &t.SpecMarkdown, &t.Status, &t.Priority,
 		&labelsRaw, &scopesRaw, &uid, &t.ClaimedByLogin, &t.ClaimedByRunID,
 		&t.LeaseMode, &t.LeaseExpiresAt, &t.Branch, &t.PRURL,
-		&t.GitHubIssueNumber, &t.GitHubIssueURL, &adrsRaw,
+		&t.GitHubIssueNumber, &t.GitHubIssueURL, &adrsRaw, &t.PreferredHarness,
 		&t.CreatedByLogin, &t.CreatedAt, &t.UpdatedAt,
 	)
 	if err != nil {

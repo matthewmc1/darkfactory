@@ -23,9 +23,12 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { api } from '../api';
+import { OpenInHarnessPopover } from '../components/OpenInHarnessPopover';
+import { HarnessBadge, KpiStrip, PageHeader } from '../components/ui';
 import type {
   ActionableInsight,
   FactoryProject,
+  HarnessCatalog,
   ProjectADR,
   ProjectIssue,
   Run,
@@ -39,14 +42,17 @@ interface Props {
   tasks: TaskItem[];
   locks: ScopeLock[];
   runs: Run[];
+  catalog: HarnessCatalog | null;
+  activeClient: string;
   readOnly: boolean;
   onRefresh: () => void;
   onNewProject: () => void;
-  onLaunchWorktree: (project: FactoryProject) => void;
+  onLaunchWorktree: (project: FactoryProject, preferredRunner?: string) => void;
   onSelectRun: (runId: string) => void;
   onSelectTask: (taskId: string) => void;
   onOpenInbox: () => void;
   onOpenServices: () => void;
+  onOpenTrain: () => void;
 }
 
 type ProjectSubTab = 'overview' | 'architecture' | 'github' | 'waves';
@@ -57,6 +63,8 @@ export function ProjectsView({
   tasks,
   locks,
   runs,
+  catalog,
+  activeClient,
   readOnly,
   onRefresh,
   onNewProject,
@@ -65,6 +73,7 @@ export function ProjectsView({
   onSelectTask,
   onOpenInbox,
   onOpenServices,
+  onOpenTrain,
 }: Props) {
   const [selectedId, setSelectedId] = useState<string>('');
   const [subTab, setSubTab] = useState<ProjectSubTab>('overview');
@@ -74,7 +83,9 @@ export function ProjectsView({
   const [issues, setIssues] = useState<ProjectIssue[]>([]);
   const [loadingDetail, setLoadingDetail] = useState(false);
 
-  // Editable Direction & Standards state for selected project
+  // Editable Direction, Client & Standards state for selected project
+  const [editClient, setEditClient] = useState('Exotherm Platform');
+  const [editVcsMode, setEditVcsMode] = useState('jj-colocated');
   const [editDirection, setEditDirection] = useState('');
   const [editDesign, setEditDesign] = useState('');
   const [editGitHub, setEditGitHub] = useState('');
@@ -99,7 +110,9 @@ export function ProjectsView({
 
   // Parallel Wave Launcher controls
   const [waveBackend, setWaveBackend] = useState<'herdr' | 'tmux'>('herdr');
-  const [waveStrategy, setWaveStrategy] = useState<'balanced' | 'claude-max' | 'gemini-ultra'>('balanced');
+  const [waveStrategy, setWaveStrategy] = useState<
+    'balanced' | 'multi-harness' | 'claude-max' | 'gemini-ultra' | 'pi' | 'codex' | 'opencode'
+  >('multi-harness');
   const [waveIsolateNet, setWaveIsolateNet] = useState(false);
   const [selectedWaveIds, setSelectedWaveIds] = useState<string[]>([]);
   const [lastLaunchedRuns, setLastLaunchedRuns] = useState<Run[]>([]);
@@ -121,6 +134,8 @@ export function ProjectsView({
 
   useEffect(() => {
     if (!selectedProject) return;
+    setEditClient(selectedProject.client_name || 'Exotherm Platform');
+    setEditVcsMode(selectedProject.vcs_mode || 'git-worktree');
     setEditDirection(selectedProject.direction_markdown || '');
     setEditDesign(selectedProject.design_standards || '');
     setEditGitHub(selectedProject.github_repo || '');
@@ -185,6 +200,8 @@ export function ProjectsView({
     setNotice('');
     try {
       await api.updateProject(selectedProject.id, {
+        client_name: editClient.trim() || 'Exotherm Platform',
+        vcs_mode: editVcsMode,
         github_repo: editGitHub.trim(),
         direction_markdown: editDirection.trim(),
         design_standards: editDesign.trim(),
@@ -377,6 +394,23 @@ export function ProjectsView({
       case 'open_services':
         onOpenServices();
         return;
+      case 'open_train':
+        onOpenTrain();
+        return;
+      case 'run_merge_train': {
+        const repoArg = typeof payload.repo === 'string' ? payload.repo : undefined;
+        setBusyKey('ins-' + ins.id);
+        try {
+          const res = await api.runMergeTrain(repoArg);
+          setNotice(res.outcome.summary);
+          onRefresh();
+        } catch (err) {
+          setError(err instanceof Error ? err.message : 'Speculative batch failed');
+        } finally {
+          setBusyKey(null);
+        }
+        return;
+      }
       case 'open_task':
         if (typeof payload.task_id === 'string') onSelectTask(payload.task_id);
         return;
@@ -453,35 +487,86 @@ export function ProjectsView({
     }
   };
 
-  return (
-    <div className="space-y-5">
-      {/* Page Header */}
-      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-[#e5e3dc] pb-4">
-        <div>
-          <h1 className="text-xl font-semibold tracking-[-0.03em] text-[#111110]">Factory Projects</h1>
-          <p className="mt-0.5 text-xs text-[#57554e]">
-            Direction, consistent architecture &amp; guardrails, GitHub key issues, parallel herdr/tmux waves, and staged rollouts.
-          </p>
-        </div>
-        {!readOnly && (
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={onNewProject}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#111110] px-3.5 py-1.5 text-xs font-medium text-[#faf9f6] hover:bg-[#2a2a28] sm:min-h-0"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              New Project
-            </button>
-          </div>
-        )}
-      </div>
+  const avgOversight = useMemo(() => {
+    if (projects.length === 0) return 0;
+    const sum = projects.reduce((acc, p) => acc + (p.oversight_score || 70), 0);
+    return Math.round(sum / projects.length);
+  }, [projects]);
+  const totalWaveReady = useMemo(
+    () => projects.reduce((acc, p) => acc + (p.ready_wave_task_ids?.length || 0), 0),
+    [projects],
+  );
+  const totalQueuedChanges = useMemo(
+    () => projects.reduce((acc, p) => acc + (p.queued_changes || 0), 0),
+    [projects],
+  );
+  const clientCount = useMemo(() => {
+    const s = new Set(projects.map((p) => p.client_name || 'Exotherm Platform'));
+    return s.size;
+  }, [projects]);
 
-      {/* Actionable Insights Strip */}
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        eyebrow={activeClient ? `Client Portfolio · ${activeClient}` : 'Exotherm Software Factory · Architectural Control Plane'}
+        title="Factory Projects"
+        subtitle="Architectural oversight across client repositories, ADRs synced to AGENTS.md, multi-harness parallel waves (AGY, Claude, Pi), and speculative merge trains."
+        actions={
+          !readOnly && (
+            <>
+              <button
+                type="button"
+                onClick={onOpenTrain}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#d4d1c7] bg-white px-3 py-1.5 text-xs font-medium text-[#111110] hover:bg-[#f3f2ec] sm:min-h-0"
+              >
+                <Zap className="h-3.5 w-3.5 text-[#d9481e]" />
+                Merge Train ({totalQueuedChanges})
+              </button>
+              <button
+                type="button"
+                onClick={onNewProject}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#111110] px-3.5 py-1.5 text-xs font-medium text-[#faf9f6] hover:bg-[#2a2a28] sm:min-h-0"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                New Project
+              </button>
+            </>
+          )
+        }
+      />
+
+      <KpiStrip
+        items={[
+          {
+            label: 'Managed Portfolio',
+            value: `${projects.length} repo${projects.length === 1 ? '' : 's'}`,
+            caption: `${clientCount} client${clientCount === 1 ? '' : 's'} · ${runs.length} active workload${runs.length === 1 ? '' : 's'}`,
+          },
+          {
+            label: 'Architectural Oversight',
+            value: `${avgOversight}/100`,
+            caption: 'ADRs, AGENTS.md, PreToolUse hooks & gates',
+            tone: avgOversight >= 80 ? 'emerald' : 'amber',
+          },
+          {
+            label: 'Parallel Wave Capacity',
+            value: `${totalWaveReady} ready`,
+            caption: 'Disjoint scope-locked tasks across AGY / Claude / Pi',
+          },
+          {
+            label: 'Speculative Train',
+            value: `${totalQueuedChanges} queued`,
+            caption: 'Change-ID stacks ready for batch landing',
+            tone: totalQueuedChanges > 0 ? 'ember' : 'default',
+          },
+        ]}
+      />
+
+      {/* Actionable Insights Strip with Embedded Open in AGY / Pi / Tooling */}
       {insights.length > 0 && (
-        <section aria-label="Actionable Insights" className="space-y-2">
+        <section aria-label="Actionable Insights" className="space-y-2.5">
           <div className="flex items-center justify-between">
-            <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#57554e]">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-[#57554e]">
               <Sparkles className="h-3.5 w-3.5 text-[#d9481e]" />
               Actionable Insights
               <span className="font-mono-code rounded bg-[#e9e7e0] px-1.5 py-0.5 text-[10px] text-[#111110]">
@@ -499,43 +584,66 @@ export function ProjectsView({
             )}
           </div>
 
-          <div className="divide-y divide-[#e5e3dc] overflow-hidden rounded-xl border border-[#e5e3dc] bg-white">
-            {visibleInsights.map((ins) => (
-              <div
-                key={ins.id}
-                className="flex flex-col justify-between gap-2.5 px-4 py-3 sm:flex-row sm:items-center"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase ${insightBadge(ins.severity)}`}>
-                      {ins.category.replace('_', ' ')}
-                    </span>
-                    {ins.repo && (
-                      <span className="font-mono-code text-[11px] text-[#8a877f]">{ins.repo}</span>
+          <div className="divide-y divide-[#e5e3dc] overflow-visible rounded-xl border border-[#e5e3dc] bg-white">
+            {visibleInsights.map((ins) => {
+              const targetProj = projects.find((p) => p.name === ins.repo);
+              return (
+                <div
+                  key={ins.id}
+                  className="flex flex-col justify-between gap-3 px-4 py-3.5 lg:flex-row lg:items-center"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase ${insightBadge(ins.severity)}`}>
+                        {ins.category.replace('_', ' ')}
+                      </span>
+                      {ins.client_name && (
+                        <span className="text-[11px] font-medium text-[#57554e]">{ins.client_name}</span>
+                      )}
+                      {ins.repo && (
+                        <span className="font-mono-code text-[11px] text-[#8a877f]">{ins.repo}</span>
+                      )}
+                    </div>
+                    <div className="mt-1 text-[13px] font-semibold text-[#111110]">{ins.title}</div>
+                    <p className="mt-0.5 text-xs leading-relaxed text-[#57554e]">{ins.detail}</p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <OpenInHarnessPopover
+                      compact
+                      label="Open in AGY"
+                      handoff={ins.handoff}
+                      catalog={catalog}
+                      repo={ins.repo}
+                      workdir={targetProj?.local_path}
+                      title={ins.title}
+                      promptBrief={ins.detail}
+                      onDispatchManaged={
+                        !readOnly && targetProj
+                          ? (runnerId) => onLaunchWorktree(targetProj, runnerId)
+                          : undefined
+                      }
+                    />
+                    {!readOnly && (
+                      <button
+                        type="button"
+                        disabled={busyKey === 'ins-' + ins.id || busyKey === 'wave-' + String(ins.action_payload?.repo_id ?? '')}
+                        onClick={() => void handleInsightAction(ins)}
+                        className={`inline-flex min-h-[34px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 sm:min-h-0 ${
+                          ins.severity === 'critical'
+                            ? 'bg-[#d9481e] text-white hover:bg-[#bf3c16]'
+                            : ins.action_kind === 'launch_wave' || ins.action_kind === 'run_merge_train'
+                              ? 'bg-[#111110] text-[#faf9f6] hover:bg-[#2a2a28]'
+                              : 'border border-[#d4d1c7] bg-white text-[#111110] hover:bg-[#f3f2ec]'
+                        }`}
+                      >
+                        {ins.action_label}
+                        <ArrowRight className="h-3 w-3" />
+                      </button>
                     )}
                   </div>
-                  <div className="mt-1 text-[13px] font-medium text-[#111110]">{ins.title}</div>
-                  <p className="mt-0.5 text-xs text-[#57554e]">{ins.detail}</p>
                 </div>
-                {!readOnly && (
-                  <button
-                    type="button"
-                    disabled={busyKey === 'ins-' + ins.id || busyKey === 'wave-' + String(ins.action_payload?.repo_id ?? '')}
-                    onClick={() => void handleInsightAction(ins)}
-                    className={`inline-flex min-h-[38px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 sm:min-h-0 ${
-                      ins.severity === 'critical'
-                        ? 'bg-[#d9481e] text-white hover:bg-[#bf3c16]'
-                        : ins.action_kind === 'launch_wave'
-                          ? 'bg-[#111110] text-[#faf9f6] hover:bg-[#2a2a28]'
-                          : 'border border-[#d4d1c7] bg-white text-[#111110] hover:bg-[#f3f2ec]'
-                    }`}
-                  >
-                    {ins.action_label}
-                    <ArrowRight className="h-3 w-3" />
-                  </button>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
       )}
@@ -573,7 +681,10 @@ export function ProjectsView({
                 <div>
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
+                      <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[#8a877f]">
+                        {p.client_name || 'Exotherm Platform'}
+                      </div>
+                      <div className="mt-0.5 flex items-center gap-1.5">
                         <FolderGit2 className="h-4 w-4 shrink-0 text-[#111110]" />
                         <span className="truncate text-sm font-semibold text-[#111110]">
                           {p.display_name || p.name}
@@ -583,13 +694,18 @@ export function ProjectsView({
                         {p.github_repo || p.name}
                       </div>
                     </div>
-                    {p.latest_rollout && (
-                      <span
-                        className={`shrink-0 rounded border px-1.5 py-0.5 font-mono-code text-[10px] font-medium ${rolloutPill(p.latest_rollout.status)}`}
-                      >
-                        {p.latest_rollout.stage} · {p.latest_rollout.version}
+                    <div className="flex shrink-0 flex-col items-end gap-1">
+                      <span className="font-mono-code rounded border border-[#bbf7d0] bg-[#ecfdf5] px-1.5 py-0.5 text-[10px] font-semibold text-[#0e6b44]">
+                        {p.oversight_score ?? 85}/100
                       </span>
-                    )}
+                      {p.latest_rollout && (
+                        <span
+                          className={`rounded border px-1.5 py-0.5 font-mono-code text-[10px] font-medium ${rolloutPill(p.latest_rollout.status)}`}
+                        >
+                          {p.latest_rollout.stage} · {p.latest_rollout.version}
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-[#57554e]">
                     {p.direction_markdown || 'Registered Git project ready for isolated parallel worktrees.'}
@@ -676,50 +792,65 @@ export function ProjectsView({
               </div>
             </div>
 
-            {!readOnly && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                {selectedProject.ready_wave_task_ids.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <OpenInHarnessPopover
+                label="Open in AGY"
+                handoff={selectedProject.handoff}
+                catalog={catalog}
+                repo={selectedProject.name}
+                workdir={selectedProject.local_path}
+                title={selectedProject.display_name || selectedProject.name}
+                onDispatchManaged={
+                  !readOnly && selectedProject.git_valid
+                    ? (runnerId) => onLaunchWorktree(selectedProject, runnerId)
+                    : undefined
+                }
+              />
+              {!readOnly && (
+                <>
+                  {selectedProject.ready_wave_task_ids.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSubTab('waves')}
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#d9481e] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#bf3c16] sm:min-h-0"
+                    >
+                      <Zap className="h-3.5 w-3.5" />
+                      Parallel Wave ({selectedProject.ready_wave_task_ids.length})
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => setSubTab('waves')}
-                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#d9481e] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#bf3c16] sm:min-h-0"
+                    disabled={!selectedProject.git_valid}
+                    onClick={() => onLaunchWorktree(selectedProject)}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#111110] px-3 py-1.5 text-xs font-medium text-[#faf9f6] hover:bg-[#2a2a28] disabled:opacity-40 sm:min-h-0"
                   >
-                    <Zap className="h-3.5 w-3.5" />
-                    Parallel Wave ({selectedProject.ready_wave_task_ids.length})
+                    <Play className="h-3 w-3" />
+                    Single Worktree
                   </button>
-                )}
-                <button
-                  type="button"
-                  disabled={!selectedProject.git_valid}
-                  onClick={() => onLaunchWorktree(selectedProject)}
-                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#111110] px-3 py-1.5 text-xs font-medium text-[#faf9f6] hover:bg-[#2a2a28] disabled:opacity-40 sm:min-h-0"
-                >
-                  <Play className="h-3 w-3" />
-                  Single Worktree
-                </button>
-                {selectedProject.git_valid && (
+                  {selectedProject.git_valid && (
+                    <button
+                      type="button"
+                      disabled={busyKey === 'sync-arch-' + selectedProject.id}
+                      onClick={() => void handleSyncArchitecture(selectedProject.id, selectedProject.name)}
+                      className="inline-flex min-h-[38px] items-center gap-1 rounded-lg border border-[#d4d1c7] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111110] hover:bg-[#f3f2ec] disabled:opacity-50 sm:min-h-0"
+                    >
+                      <Wrench className="h-3 w-3" />
+                      Sync AGENTS.md
+                    </button>
+                  )}
                   <button
                     type="button"
-                    disabled={busyKey === 'sync-arch-' + selectedProject.id}
-                    onClick={() => void handleSyncArchitecture(selectedProject.id, selectedProject.name)}
-                    className="inline-flex min-h-[38px] items-center gap-1 rounded-lg border border-[#d4d1c7] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111110] hover:bg-[#f3f2ec] disabled:opacity-50 sm:min-h-0"
+                    disabled={busyKey === 'del-' + selectedProject.id}
+                    onClick={() => void handleRemoveProject(selectedProject)}
+                    aria-label="Remove project"
+                    title="Unregister project"
+                    className="inline-flex min-h-[38px] min-w-[38px] items-center justify-center rounded-lg border border-transparent p-1.5 text-[#8a877f] hover:border-[#fecaca] hover:bg-[#fef2f2] hover:text-[#b91c1c] sm:min-h-0 sm:min-w-0"
                   >
-                    <Wrench className="h-3 w-3" />
-                    Sync AGENTS.md
+                    <Trash2 className="h-3.5 w-3.5" />
                   </button>
-                )}
-                <button
-                  type="button"
-                  disabled={busyKey === 'del-' + selectedProject.id}
-                  onClick={() => void handleRemoveProject(selectedProject)}
-                  aria-label="Remove project"
-                  title="Unregister project"
-                  className="inline-flex min-h-[38px] min-w-[38px] items-center justify-center rounded-lg border border-transparent p-1.5 text-[#8a877f] hover:border-[#fecaca] hover:bg-[#fef2f2] hover:text-[#b91c1c] sm:min-h-0 sm:min-w-0"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            )}
+                </>
+              )}
+            </div>
           </div>
 
           {/* 4-Stage Interactive Factory Flow Bar */}
@@ -850,6 +981,35 @@ export function ProjectsView({
                       className="w-full rounded-lg border border-[#d4d1c7] bg-[#faf9f6] px-3 py-2 text-xs leading-relaxed text-[#111110] focus:border-[#111110] focus:bg-white focus:outline-none disabled:opacity-70"
                     />
                   </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-[#57554e]" htmlFor="proj-client-edit">
+                        Client / Portfolio
+                      </label>
+                      <input
+                        id="proj-client-edit"
+                        disabled={readOnly}
+                        value={editClient}
+                        onChange={(e) => setEditClient(e.target.value)}
+                        className="w-full rounded-lg border border-[#d4d1c7] bg-[#faf9f6] px-2.5 py-1.5 text-xs text-[#111110]"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-[#57554e]" htmlFor="proj-vcs-edit">
+                        Source Control Engine
+                      </label>
+                      <select
+                        id="proj-vcs-edit"
+                        disabled={readOnly}
+                        value={editVcsMode}
+                        onChange={(e) => setEditVcsMode(e.target.value)}
+                        className="w-full rounded-lg border border-[#d4d1c7] bg-[#faf9f6] px-2.5 py-1.5 text-xs text-[#111110]"
+                      >
+                        <option value="jj-colocated">Jujutsu (jj) Colocated · Stable Change IDs</option>
+                        <option value="git-worktree">Git Sibling Worktrees</option>
+                      </select>
+                    </div>
+                  </div>
                   <div className="grid gap-3 sm:grid-cols-3">
                     <div>
                       <label className="mb-1 block text-xs font-medium text-[#57554e]" htmlFor="proj-gh-edit">
@@ -962,8 +1122,11 @@ export function ProjectsView({
                           >
                             <div className="min-w-0">
                               <div className="truncate text-xs font-medium text-[#111110]">{r.title}</div>
-                              <div className="font-mono-code truncate text-[10px] text-[#8a877f]">
-                                {r.backend} · {r.active_runner} · {r.state}
+                              <div className="mt-1 flex items-center gap-1.5">
+                                <HarnessBadge harness={r.active_runner} />
+                                <span className="font-mono-code truncate text-[10px] text-[#8a877f]">
+                                  {r.backend} · {r.state}
+                                </span>
                               </div>
                             </div>
                             <ArrowRight className="h-3.5 w-3.5 shrink-0 text-[#8a877f]" />
@@ -1363,13 +1526,26 @@ export function ProjectsView({
                         aria-label="Wave model strategy"
                         value={waveStrategy}
                         onChange={(e) =>
-                          setWaveStrategy(e.target.value as 'balanced' | 'claude-max' | 'gemini-ultra')
+                          setWaveStrategy(
+                            e.target.value as
+                              | 'balanced'
+                              | 'multi-harness'
+                              | 'claude-max'
+                              | 'gemini-ultra'
+                              | 'pi'
+                              | 'codex'
+                              | 'opencode',
+                          )
                         }
                         className="rounded-lg border border-[#d4d1c7] bg-white px-2.5 py-1.5 text-xs text-[#111110]"
                       >
-                        <option value="balanced">Balanced (Claude Max + Gemini Ultra)</option>
-                        <option value="claude-max">All Claude Pro Max</option>
-                        <option value="gemini-ultra">All Gemini Ultra</option>
+                        <option value="multi-harness">Multi-Harness (Claude + AGY + Pi)</option>
+                        <option value="balanced">Balanced (Claude Max + AGY)</option>
+                        <option value="pi">Pi Coding Agent (pi)</option>
+                        <option value="claude-max">Claude Pro Max (claude)</option>
+                        <option value="gemini-ultra">Antigravity · Gemini Ultra (agy)</option>
+                        <option value="codex">Codex CLI (codex)</option>
+                        <option value="opencode">OpenCode (opencode)</option>
                       </select>
                       <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#d4d1c7] bg-white px-2.5 py-1.5 text-xs text-[#57554e]">
                         <input

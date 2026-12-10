@@ -104,8 +104,10 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [blueprints, setBlueprints] = useState<BlueprintSpec[]>(FALLBACK_BLUEPRINTS);
 
-  // Step 1: Identity & GitHub
+  // Step 1: Identity, Client & GitHub
   const [createNew, setCreateNew] = useState(true);
+  const [clientName, setClientName] = useState('Exotherm Platform');
+  const [oversightTier, setOversightTier] = useState<'architectural' | 'managed' | 'standard'>('architectural');
   const [githubRepo, setGithubRepo] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [localPath, setLocalPath] = useState('');
@@ -121,7 +123,8 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
 
   // Step 3: Isolation, Rollouts & Starter Wave
   const [backend, setBackend] = useState<'herdr' | 'tmux'>('herdr');
-  const [runner, setRunner] = useState<'claude-max' | 'gemini-ultra'>('claude-max');
+  const [vcsMode, setVcsMode] = useState<'jj-colocated' | 'git-worktree'>('jj-colocated');
+  const [runner, setRunner] = useState<string>('claude-max');
   const [maxParallel, setMaxParallel] = useState(4);
   const [healthURL, setHealthURL] = useState('');
   const [seedStarterTasks, setSeedStarterTasks] = useState(true);
@@ -168,6 +171,9 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
         create_new: createNew,
         name: canonical,
         display_name: displayName.trim() || canonical.split('/').pop() || canonical,
+        client_name: clientName.trim() || 'Exotherm Platform',
+        oversight_tier: oversightTier,
+        vcs_mode: vcsMode,
         github_repo: canonical.includes('/') ? canonical : undefined,
         local_path: localPath.trim() || undefined,
         default_branch: branch.trim() || 'main',
@@ -311,6 +317,36 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
                     Links an existing local checkout, preserves code, and layers factory guardrails &amp; tracking.
                   </p>
                 </button>
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-[#57554e]" htmlFor="wiz-client">
+                    Client / Portfolio
+                  </label>
+                  <input
+                    id="wiz-client"
+                    placeholder="e.g. Exotherm Platform or Client · Acme"
+                    value={clientName}
+                    onChange={(e) => setClientName(e.target.value)}
+                    className="w-full rounded-lg border border-[#d4d1c7] bg-[#faf9f6] px-3 py-2 text-xs text-[#111110] focus:border-[#111110] focus:bg-white focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-[#57554e]" htmlFor="wiz-oversight">
+                    Oversight Model
+                  </label>
+                  <select
+                    id="wiz-oversight"
+                    value={oversightTier}
+                    onChange={(e) => setOversightTier(e.target.value as 'architectural' | 'managed' | 'standard')}
+                    className="w-full rounded-lg border border-[#d4d1c7] bg-[#faf9f6] px-3 py-2 text-xs text-[#111110]"
+                  >
+                    <option value="architectural">Architectural Oversight (Tier-2 ADRs &amp; Gates)</option>
+                    <option value="managed">Managed Delivery (Full Factory Ops)</option>
+                    <option value="standard">Standard Self-Serve</option>
+                  </select>
+                </div>
               </div>
 
               <div className="grid gap-3 sm:grid-cols-2">
@@ -493,7 +529,7 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
 
           {step === 3 && (
             <>
-              <div className="grid gap-3 sm:grid-cols-3">
+              <div className="grid gap-3 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-xs font-medium text-[#57554e]" htmlFor="wiz-backend">
                     Session Isolation Backend
@@ -509,17 +545,37 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
                   </select>
                 </div>
                 <div>
+                  <label className="mb-1 block text-xs font-medium text-[#57554e]" htmlFor="wiz-vcs-mode">
+                    Source Control Mode
+                  </label>
+                  <select
+                    id="wiz-vcs-mode"
+                    value={vcsMode}
+                    onChange={(e) => setVcsMode(e.target.value as 'jj-colocated' | 'git-worktree')}
+                    className="w-full rounded-lg border border-[#d4d1c7] bg-[#faf9f6] px-3 py-2 text-xs text-[#111110]"
+                  >
+                    <option value="jj-colocated">Jujutsu (jj) Colocated · Stable Change IDs</option>
+                    <option value="git-worktree">Git Sibling Worktrees</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
                   <label className="mb-1 block text-xs font-medium text-[#57554e]" htmlFor="wiz-runner">
-                    Default Model Runner
+                    Default Agent Harness
                   </label>
                   <select
                     id="wiz-runner"
                     value={runner}
-                    onChange={(e) => setRunner(e.target.value as 'claude-max' | 'gemini-ultra')}
+                    onChange={(e) => setRunner(e.target.value)}
                     className="w-full rounded-lg border border-[#d4d1c7] bg-[#faf9f6] px-3 py-2 text-xs text-[#111110]"
                   >
-                    <option value="claude-max">Claude Pro Max</option>
-                    <option value="gemini-ultra">Gemini Ultra</option>
+                    <option value="claude-max">Claude Pro Max (claude)</option>
+                    <option value="gemini-ultra">Antigravity · Gemini Ultra (agy)</option>
+                    <option value="pi">Pi Coding Agent (pi)</option>
+                    <option value="codex">Codex CLI (codex)</option>
+                    <option value="opencode">OpenCode (opencode)</option>
                   </select>
                 </div>
                 <div>

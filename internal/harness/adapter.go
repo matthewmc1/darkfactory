@@ -13,14 +13,23 @@ import (
 const (
 	RunnerClaudeMax   = "claude-max"
 	RunnerGeminiUltra = "gemini-ultra"
+	RunnerPi          = "pi"
+	RunnerCodex       = "codex"
+	RunnerOpenCode    = "opencode"
 )
 
-// AlternateRunner returns the failover partner for a given runner ID.
+// AlternateRunner returns the failover / cross-model partner for a given runner ID.
 func AlternateRunner(runner string) string {
 	switch runner {
 	case RunnerClaudeMax:
 		return RunnerGeminiUltra
 	case RunnerGeminiUltra:
+		return RunnerClaudeMax
+	case RunnerPi:
+		return RunnerClaudeMax
+	case RunnerCodex:
+		return RunnerGeminiUltra
+	case RunnerOpenCode:
 		return RunnerClaudeMax
 	default:
 		return RunnerGeminiUltra

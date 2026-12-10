@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { useMemo, useState, type FormEvent } from 'react';
 import { api } from '../api';
+import { PageHeader } from '../components/ui';
 import type { FactoryProject, ProbeSample, Rollout, RolloutEvent, ServiceStatus } from '../types';
 
 interface ServicesViewProps {
@@ -25,6 +26,7 @@ interface ServicesViewProps {
   rollouts: Rollout[];
   rolloutEvents: RolloutEvent[];
   projects: FactoryProject[];
+  activeClient?: string;
   readOnly: boolean;
   onRefresh: () => void;
 }
@@ -34,6 +36,7 @@ export function ServicesView({
   rollouts,
   rolloutEvents,
   projects,
+  activeClient = '',
   readOnly,
   onRefresh,
 }: ServicesViewProps) {
@@ -265,51 +268,48 @@ export function ServicesView({
     : logs;
 
   return (
-    <div className="space-y-5">
-      {/* Header */}
-      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-[#e5e3dc] pb-4">
-        <div>
-          <h1 className="text-xl font-semibold tracking-[-0.03em] text-[#111110]">Services &amp; Rollouts</h1>
-          <p className="mt-0.5 text-xs text-[#57554e]">
-            Staged rollout progression (preview → staging → production), probe health trends over time, and Rootless Compose stacks.
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={probing}
-            onClick={reprobeAll}
-            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#d4d1c7] bg-white px-3 py-1.5 text-xs font-medium text-[#111110] hover:bg-[#f3f2ec] disabled:opacity-50 sm:min-h-0"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${probing ? 'animate-spin' : ''}`} />
-            Re-probe
-          </button>
-          {!readOnly && (
-            <>
-              <button
-                type="button"
-                onClick={() => {
-                  setRelRepo(repoFilter || projects[0]?.name || 'matthewmc1/darkfactory');
-                  setRolloutOpen(true);
-                }}
-                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#d4d1c7] bg-white px-3 py-1.5 text-xs font-medium text-[#111110] hover:bg-[#f3f2ec] sm:min-h-0"
-              >
-                <ArrowUpRight className="h-3.5 w-3.5 text-[#d9481e]" />
-                Start Rollout
-              </button>
-              <button
-                type="button"
-                onClick={() => setAddOpen(true)}
-                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#111110] px-3 py-1.5 text-xs font-medium text-[#faf9f6] hover:bg-[#2a2a28] sm:min-h-0"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                Register Service
-              </button>
-            </>
-          )}
-        </div>
-      </div>
+    <div className="space-y-6">
+      <PageHeader
+        eyebrow={activeClient ? `${activeClient} · Multi-Service Rollouts & Telemetry` : 'Deployments, Staging & Service Health Over Time'}
+        title="Services & Rollouts"
+        subtitle="Staged rollout progression (preview → staging → production), fleet latency & uptime trends over time, and Rootless Compose stacks."
+        actions={
+          <>
+            <button
+              type="button"
+              disabled={probing}
+              onClick={reprobeAll}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#d4d1c7] bg-white px-3 py-1.5 text-xs font-medium text-[#111110] hover:bg-[#f3f2ec] disabled:opacity-50 sm:min-h-0"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${probing ? 'animate-spin' : ''}`} />
+              Re-probe
+            </button>
+            {!readOnly && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRelRepo(repoFilter || projects[0]?.name || 'matthewmc1/darkfactory');
+                    setRolloutOpen(true);
+                  }}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#d4d1c7] bg-white px-3 py-1.5 text-xs font-medium text-[#111110] hover:bg-[#f3f2ec] sm:min-h-0"
+                >
+                  <ArrowUpRight className="h-3.5 w-3.5 text-[#d9481e]" />
+                  Start Rollout
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAddOpen(true)}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#111110] px-3 py-1.5 text-xs font-medium text-[#faf9f6] hover:bg-[#2a2a28] sm:min-h-0"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Register Service
+                </button>
+              </>
+            )}
+          </>
+        }
+      />
 
       {/* Project Filter Strip */}
       {allRepos.length > 0 && (

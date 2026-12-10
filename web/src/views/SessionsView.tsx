@@ -1,6 +1,5 @@
 import {
   AlertTriangle,
-  Cpu,
   GitBranch,
   Pause,
   Play,
@@ -10,10 +9,14 @@ import {
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { api } from '../api';
-import type { Run } from '../types';
+import { OpenInHarnessPopover } from '../components/OpenInHarnessPopover';
+import { ALL_HARNESS_OPTIONS, HarnessBadge, KpiStrip, PageHeader } from '../components/ui';
+import type { HarnessCatalog, Run } from '../types';
 
 interface Props {
   runs: Run[];
+  catalog?: HarnessCatalog | null;
+  activeClient?: string;
   readOnly: boolean;
   onSelectRun: (runId: string) => void;
   onNewRun: () => void;
@@ -42,7 +45,15 @@ function matchesBucket(run: Run, bucket: StatusBucket): boolean {
   }
 }
 
-export function SessionsView({ runs, readOnly, onSelectRun, onNewRun, onRefresh }: Props) {
+export function SessionsView({
+  runs,
+  catalog = null,
+  activeClient = '',
+  readOnly,
+  onSelectRun,
+  onNewRun,
+  onRefresh,
+}: Props) {
   const [search, setSearch] = useState('');
   const [bucket, setBucket] = useState<StatusBucket>('all');
   const [runnerFilter, setRunnerFilter] = useState<string>('');
@@ -58,6 +69,7 @@ export function SessionsView({ runs, readOnly, onSelectRun, onNewRun, onRefresh 
       stopped: runs.filter((r) => matchesBucket(r, 'stopped')).length,
       claude: runs.filter((r) => r.active_runner === 'claude-max').length,
       gemini: runs.filter((r) => r.active_runner === 'gemini-ultra').length,
+      otherHarness: runs.filter((r) => r.active_runner !== 'claude-max' && r.active_runner !== 'gemini-ultra').length,
     }),
     [runs],
   );
@@ -117,59 +129,33 @@ export function SessionsView({ runs, readOnly, onSelectRun, onNewRun, onRefresh 
   ];
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-[#e5e3dc] pb-4">
-        <div>
-          <h1 className="text-xl font-semibold tracking-[-0.03em] text-[#111110]">Sessions</h1>
-          <p className="mt-0.5 text-xs text-[#57554e]">
-            Persistent herdr-core &amp; tmux worktree runs with automatic Claude Pro Max ↔ Gemini Ultra failover.
-          </p>
-        </div>
-        {!readOnly && (
-          <button
-            type="button"
-            onClick={onNewRun}
-            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#111110] px-3 py-1.5 text-xs font-medium text-[#faf9f6] hover:bg-[#2a2a28] sm:min-h-0"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            New Run
-          </button>
-        )}
-      </div>
+    <div className="space-y-5">
+      <PageHeader
+        eyebrow={activeClient ? `${activeClient} · Isolated Multi-Harness Workloads` : 'Isolated herdr & tmux Worktree Sessions'}
+        title="Sessions"
+        subtitle="Persistent isolated Git worktrees running Claude Pro Max, Antigravity (AGY), Pi, Codex, and OpenCode with deterministic handoffs."
+        actions={
+          !readOnly && (
+            <button
+              type="button"
+              onClick={onNewRun}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#111110] px-3 py-1.5 text-xs font-medium text-[#faf9f6] hover:bg-[#2a2a28] sm:min-h-0"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              New Run
+            </button>
+          )
+        }
+      />
 
-      {/* Telemetry Summary Strip */}
-      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-        <div className="rounded-xl border border-[#e5e3dc] bg-white px-3.5 py-2.5">
-          <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8a877f]">
-            Running
-          </div>
-          <div className="tabular-nums mt-1 flex items-center gap-1.5 text-lg font-semibold text-[#111110]">
-            <span className="h-2 w-2 rounded-full bg-[#10b981]" />
-            {counts.active}
-          </div>
-        </div>
-        <div className="rounded-xl border border-[#e5e3dc] bg-white px-3.5 py-2.5">
-          <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8a877f]">
-            Needs Attention
-          </div>
-          <div className="tabular-nums mt-1 flex items-center gap-1.5 text-lg font-semibold text-[#111110]">
-            <span className={`h-2 w-2 rounded-full ${counts.attention > 0 ? 'bg-[#d9481e]' : 'bg-[#d4d1c7]'}`} />
-            {counts.attention}
-          </div>
-        </div>
-        <div className="rounded-xl border border-[#e5e3dc] bg-white px-3.5 py-2.5">
-          <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8a877f]">
-            Claude Pro Max
-          </div>
-          <div className="tabular-nums mt-1 text-lg font-semibold text-[#111110]">{counts.claude}</div>
-        </div>
-        <div className="rounded-xl border border-[#e5e3dc] bg-white px-3.5 py-2.5">
-          <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8a877f]">
-            Gemini Ultra
-          </div>
-          <div className="tabular-nums mt-1 text-lg font-semibold text-[#1d4ed8]">{counts.gemini}</div>
-        </div>
-      </div>
+      <KpiStrip
+        items={[
+          { label: 'Running', value: counts.active, caption: 'Isolated worktrees executing', tone: 'emerald' },
+          { label: 'Needs Attention', value: counts.attention, caption: 'Approval gates or circuit breakers', tone: counts.attention > 0 ? 'ember' : 'default' },
+          { label: 'Claude · AGY', value: `${counts.claude} / ${counts.gemini}`, caption: 'Primary model split' },
+          { label: 'Pi · Codex · OpenCode', value: counts.otherHarness, caption: 'Extensible harness runs' },
+        ]}
+      />
 
       {/* Search & Filter Controls */}
       <div className="flex flex-wrap items-center gap-2">
@@ -188,9 +174,12 @@ export function SessionsView({ runs, readOnly, onSelectRun, onNewRun, onRefresh 
           onChange={(e) => setRunnerFilter(e.target.value)}
           className="min-h-[38px] rounded-lg border border-[#d4d1c7] bg-white px-2.5 py-1.5 text-xs text-[#57554e] sm:min-h-0"
         >
-          <option value="">All runners</option>
-          <option value="claude-max">Claude Pro Max</option>
-          <option value="gemini-ultra">Gemini Ultra</option>
+          <option value="">All harnesses</option>
+          {ALL_HARNESS_OPTIONS.map((h) => (
+            <option key={h.id} value={h.id}>
+              {h.short}
+            </option>
+          ))}
         </select>
       </div>
 
@@ -279,16 +268,17 @@ export function SessionsView({ runs, readOnly, onSelectRun, onNewRun, onRefresh 
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <span
-                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium ${
-                    run.active_runner === 'claude-max'
-                      ? 'border-[#d4d1c7] bg-[#f3f2ec] text-[#111110]'
-                      : 'border-[#bfdbfe] bg-[#eff6ff] text-[#1d4ed8]'
-                  }`}
-                >
-                  <Cpu className="h-3 w-3" />
-                  {run.active_runner}
-                </span>
+                <HarnessBadge harness={run.active_runner} />
+                <OpenInHarnessPopover
+                  compact
+                  label="AGY"
+                  catalog={catalog}
+                  repo={run.repo}
+                  workdir={run.worktree_path}
+                  taskId={run.task_id}
+                  runId={run.id}
+                  title={run.title}
+                />
                 <span className="rounded-md border border-[#e5e3dc] bg-[#faf9f6] px-2 py-0.5 text-[11px] text-[#57554e]">
                   {run.state.replace(/_/g, ' ')}
                 </span>
