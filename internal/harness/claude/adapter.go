@@ -23,26 +23,38 @@ func NewAdapter() *Adapter {
 }
 
 func (a *Adapter) ID() string           { return harness.RunnerClaudeMax }
-func (a *Adapter) DefaultModel() string { return "claude-opus" }
+func (a *Adapter) DefaultModel() string { return "opus" }
 
 func (a *Adapter) BuildLaunchCmd(spec harness.LaunchSpec) []string {
 	bin := a.Binary
 	if bin == "" {
 		bin = "claude"
 	}
+	if resolved := harness.ResolveBinary(bin, ""); resolved != "" {
+		bin = resolved
+	}
 	args := []string{bin}
 	if spec.ResumeID != "" {
 		args = append(args, "--resume", spec.ResumeID)
 	}
-	if spec.Model != "" {
-		args = append(args, "--model", spec.Model)
+	model := strings.TrimSpace(spec.Model)
+	switch model {
+	case "claude-opus":
+		model = "opus"
+	case "claude-sonnet":
+		model = "sonnet"
 	}
+	if model != "" {
+		args = append(args, "--model", model)
+	}
+	args = append(args, "--permission-mode", "acceptEdits")
 	mcpPath := filepath.Join(spec.WorktreePath, ".darkfactory", "state", spec.RunID, "mcp.json")
 	if _, err := os.Stat(mcpPath); err == nil {
 		args = append(args, "--mcp-config", mcpPath)
 	}
 	if spec.PromptFile != "" {
-		args = append(args, "--prompt-file", spec.PromptFile)
+		args = append(args, "--append-system-prompt-file", spec.PromptFile)
+		args = append(args, "Begin executing the assigned task from your darkfactory system prompt and AGENTS.md within your declared scope_paths.")
 	}
 	return args
 }

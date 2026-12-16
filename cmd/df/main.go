@@ -35,9 +35,10 @@ import (
 	"github.com/matthewmc1/darkfactory/internal/services"
 	"github.com/matthewmc1/darkfactory/internal/store"
 	"github.com/matthewmc1/darkfactory/internal/tasks"
+	"github.com/matthewmc1/darkfactory/internal/watchdog"
 )
 
-var version = "0.6.0"
+var version = "0.7.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -81,6 +82,8 @@ func main() {
 		err = cmdProject(args)
 	case "services":
 		err = cmdServices(args)
+	case "ops":
+		err = cmdOps(args)
 	case "version", "--version", "-v":
 		fmt.Printf("darkfactory %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
 	case "help", "-h", "--help":
@@ -120,6 +123,7 @@ Engineer CLI (local or --remote https://<host>.<tailnet>.ts.net):
   df task    list | ready | create | claim | done
   df repo    list | add --name <org/repo> --path <dir> | remove --id <id>
   df services                                        Show live Rootless Compose previews & staging health
+  df ops     status | awake <auto|always|off> | autopilot <on|off> | tick | test-alert
 `)
 }
 
@@ -156,11 +160,14 @@ func cmdGateway(args []string) error {
 		}
 	}
 
+	ka := watchdog.NewKeepAwakeManager()
+	defer ka.Release()
 	srv := &gateway.Server{
-		Config: cfg,
-		Store:  st,
-		Tasks:  taskEng,
-		Auth:   auth.NewTailscaleAuth(cfg, st),
+		Config:    cfg,
+		Store:     st,
+		Tasks:     taskEng,
+		Auth:      auth.NewTailscaleAuth(cfg, st),
+		KeepAwake: ka,
 		ResolveBroker: func(p auth.Principal) (broker.Broker, error) {
 			if p.BrokerSocket == "" {
 				return nil, fmt.Errorf("no broker socket configured for uid %d", p.UID)
@@ -369,7 +376,13 @@ func cmdDev(args []string) error {
 		uid, login, username, absData, dfBin, "", cfg.Notify.PublicBaseURL,
 		st, taskEng, backends,
 		func(ctx context.Context, ownerUID int, runID, title, body, url string) {
-			_ = dispatcher.NotifyUser(ctx, ownerUID, title, body, "fo-"+runID, url)
+			opsCfg, _ := st.GetFactoryOpsConfig(ctx)
+			_ = dispatcher.NotifyChannels(ctx, ownerUID, title, body, "fo-"+runID, url, notify.ChannelOptions{
+				NtfyTopic:       opsCfg.NtfyTopic,
+				SlackWebhookURL: opsCfg.SlackWebhookURL,
+				PublicBaseURL:   cfg.Notify.PublicBaseURL,
+				MacOSNotify:     opsCfg.MacOSNotifyEnabled,
+			})
 		},
 		false,
 	)
@@ -419,8 +432,9 @@ func cmdDev(args []string) error {
 		ResolveBroker: func(_ auth.Principal) (broker.Broker, error) {
 			return localBrk, nil
 		},
-		Services: services.NewCollector(st, cfg.StagingServices),
-		Notify:   dispatcher,
+		LocalBroker: localBrk,
+		Services:    services.NewCollector(st, cfg.StagingServices),
+		Notify:      dispatcher,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -891,47 +905,108 @@ func cmdDoctor(args []string) error {
 	remoteURL := fs.String("remote", os.Getenv("DARKFACTORY_URL"), "optional remote darkfactory gateway URL")
 	_ = fs.Parse(args)
 
-	fmt.Printf("darkfactory doctor (%s/%s)\n", runtime.GOOS, runtime.GOARCH)
+	ctx := context.Background()
+	fmt.Printf("darkfactory doctor v%s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
 	fmt.Println("----------------------------------------")
 	checkBin := func(name, note string, required bool) {
-		if p, err := exec.LookPath(name); err == nil {
-			fmt.Printf("[OK]   %-10s %s (%s)\n", name, p, note)
+		if p := harness.ResolveBinary(name, ""); p != "" {
+			fmt.Printf("[OK]   %-12s %s (%s)\n", name, p, note)
 		} else if required {
-			fmt.Printf("[MISS] %-10s required: %s\n", name, note)
+			fmt.Printf("[MISS] %-12s required: %s\n", name, note)
 		} else {
-			fmt.Printf("[INFO] %-10s optional: %s\n", name, note)
+			fmt.Printf("[INFO] %-12s optional: %s\n", name, note)
 		}
 	}
 
 	checkBin("git", "worktrees & WIP checkpoints", true)
 	checkBin("tmux", "secondary multiplexer & desktop dev backend", true)
 	checkBin("herdr", "primary AI agent multiplexer (herdr.dev)", false)
-	checkBin("tailscale", "zero-trust WireGuard mesh & Tailscale SSH", !*localOnly)
-	checkBin("mosh", "cellular-resilient mobile SSH fallback", false)
-	checkBin("claude", "Claude Pro Max official CLI runner", false)
-	checkBin("agy", "Google AI Ultra official Antigravity CLI runner", false)
-	checkBin("docker", "Rootless Docker Compose preview stacks", false)
-	if runtime.GOOS == "linux" {
+	checkBin("gh", "GitHub CLI issue & PR sync", false)
+	checkBin("tailscale", "zero-trust WireGuard mesh & phone access", !*localOnly)
+	checkBin("jj", "Jujutsu Change-ID stacks", false)
+	if runtime.GOOS == "darwin" {
+		checkBin("caffeinate", "macOS anti-sleep shield for unattended agents", true)
+	} else if runtime.GOOS == "linux" {
 		checkBin("bwrap", "Bubblewrap command filesystem sandbox", true)
+		checkBin("systemd-inhibit", "Linux anti-sleep shield", false)
 	}
 
-	if gb, err := sandbox.DiskFreeGB("."); err == nil {
-		tag := "OK"
-		if gb < 15 {
+	fmt.Println("\nLicensed Agent Harnesses (Subscription-First):")
+	for _, r := range []string{harness.RunnerClaudeMax, harness.RunnerGeminiUltra, harness.RunnerPi, harness.RunnerOpenCode} {
+		p := harness.ProbeHarnessAuth(ctx, r, "")
+		tag := "INFO"
+		switch p.Status {
+		case "ready":
+			tag = "OK"
+		case "needs_login", "cli_missing_desktop_ready":
 			tag = "WARN"
 		}
-		fmt.Printf("[%s]   %-10s %.1f GB free (warn threshold: 15 GB)\n", tag, "disk", gb)
+		fmt.Printf("[%s] %-12s %s\n", tag, r, p.StatusDetail)
+		if p.Status == "needs_login" && p.LoginCommand != "" {
+			fmt.Printf("       -> login: %s\n", p.LoginCommand)
+		} else if (p.Status == "not_installed" || p.Status == "cli_missing_desktop_ready") && p.InstallCommand != "" {
+			fmt.Printf("       -> install: %s\n", p.InstallCommand)
+		}
 	}
+
+	hostTel := watchdog.ProbeHostTelemetry(ctx, ".", 15)
+	fmt.Printf("\nHost Telemetry: power=%s (battery=%d%%) · disk=%d GB free (warn <= %d GB)\n",
+		hostTel.PowerSource, hostTel.BatteryPercent, hostTel.DiskFreeGB, hostTel.DiskWarnGB)
 
 	if *remoteURL != "" && !*localOnly {
 		client := &http.Client{Timeout: 4 * time.Second}
 		resp, err := client.Get(strings.TrimRight(*remoteURL, "/") + "/healthz")
 		if err != nil {
-			fmt.Printf("[WARN] remote     cannot reach %s: %v\n", *remoteURL, err)
+			fmt.Printf("[WARN] remote       cannot reach %s: %v\n", *remoteURL, err)
 		} else {
 			_ = resp.Body.Close()
-			fmt.Printf("[OK]   remote     %s healthy (HTTP %d)\n", *remoteURL, resp.StatusCode)
+			fmt.Printf("[OK]   remote       %s healthy (HTTP %d)\n", *remoteURL, resp.StatusCode)
 		}
+	}
+	return nil
+}
+
+func cmdOps(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: df ops status | awake <auto|always|off> | autopilot <on|off> | tick | test-alert")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("ops "+sub, flag.ExitOnError)
+	remote := fs.String("remote", "", "darkfactory gateway URL")
+	_ = fs.Parse(args[1:])
+	rest := fs.Args()
+
+	base := apiBaseURL(*remote)
+	var out []byte
+	var code int
+	var err error
+	switch sub {
+	case "status":
+		out, code, err = apiCall(http.MethodGet, base+"/api/v1/ops/status", nil)
+	case "awake":
+		if len(rest) == 0 {
+			return fmt.Errorf("usage: df ops awake <auto|always|off>")
+		}
+		out, code, err = apiCall(http.MethodPatch, base+"/api/v1/ops/config", map[string]any{"keep_awake_mode": rest[0]})
+	case "autopilot":
+		if len(rest) == 0 {
+			return fmt.Errorf("usage: df ops autopilot <on|off>")
+		}
+		enabled := rest[0] == "on" || rest[0] == "true" || rest[0] == "1"
+		out, code, err = apiCall(http.MethodPatch, base+"/api/v1/ops/config", map[string]any{"autopilot_enabled": enabled})
+	case "tick":
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/ops/watchdog/tick", map[string]any{})
+	case "test-alert":
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/ops/alerts/test", map[string]any{})
+	default:
+		return fmt.Errorf("unknown ops subcommand %q (expected status|awake|autopilot|tick|test-alert)", sub)
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(out))
+	if code >= 300 {
+		return fmt.Errorf("HTTP %d", code)
 	}
 	return nil
 }

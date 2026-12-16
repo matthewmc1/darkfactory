@@ -22,6 +22,7 @@ import (
 	"github.com/matthewmc1/darkfactory/internal/services"
 	"github.com/matthewmc1/darkfactory/internal/store"
 	"github.com/matthewmc1/darkfactory/internal/tasks"
+	"github.com/matthewmc1/darkfactory/internal/watchdog"
 	"github.com/matthewmc1/darkfactory/internal/web"
 )
 
@@ -35,6 +36,8 @@ type Server struct {
 	Tasks         *tasks.Engine
 	Auth          auth.Authenticator
 	ResolveBroker BrokerResolver
+	LocalBroker   *broker.LocalBroker
+	KeepAwake     *watchdog.KeepAwakeManager
 	Services      *services.Collector
 	Notify        *notify.Dispatcher
 	GitMinter     *gitauth.TokenMinter
@@ -116,6 +119,9 @@ func (s *Server) Handler() http.Handler {
 
 	// Factory Projects, Architecture Decisions (ADRs), GitHub Sync, Parallel Waves, Rollouts & Insights.
 	s.registerProjectRoutes(mux)
+
+	// Factory Ops: Anti-Sleep Shield, License & Auth Guard, Watchdog Telemetry, Autopilot & Integrations.
+	s.registerOpsRoutes(mux)
 
 	// Redacted Native PWA Web Push (VAPID).
 	mux.HandleFunc("GET /api/v1/push/vapid-key", s.withAuth(s.handleVAPIDKey))

@@ -1,4 +1,4 @@
-import { Cpu, FolderGit2, GitMerge, Inbox, KanbanSquare, Plus, Rocket, Search, Server, X } from 'lucide-react';
+import { Activity, Cpu, FolderGit2, GitMerge, Inbox, KanbanSquare, Plus, Rocket, Search, Server, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeUnit, FactoryProject, Run, ServiceStatus, TaskItem } from '../types';
 
@@ -10,7 +10,7 @@ interface CommandPaletteProps {
   services: ServiceStatus[];
   readOnly: boolean;
   onClose: () => void;
-  onNavigate: (tab: 'projects' | 'train' | 'inbox' | 'tasks' | 'sessions' | 'services') => void;
+  onNavigate: (tab: 'projects' | 'train' | 'inbox' | 'tasks' | 'sessions' | 'services' | 'ops') => void;
   onSelectTask: (taskId: string) => void;
   onSelectRun: (runId: string) => void;
   onNewProject: () => void;
@@ -62,6 +62,7 @@ export function CommandPalette({
       { id: 'nav-tasks', section: 'Navigate', title: 'Go to Shared Agentic Tasks', icon: KanbanSquare, action: () => { onNavigate('tasks'); onClose(); } },
       { id: 'nav-sessions', section: 'Navigate', title: 'Go to Multi-Harness Sessions', icon: Cpu, action: () => { onNavigate('sessions'); onClose(); } },
       { id: 'nav-services', section: 'Navigate', title: 'Go to Services & Rollouts Over Time', icon: Server, action: () => { onNavigate('services'); onClose(); } },
+      { id: 'nav-ops', section: 'Navigate', title: 'Go to Ops, Licenses & Anti-Sleep Monitoring', icon: Activity, action: () => { onNavigate('ops'); onClose(); } },
       { id: 'nav-inbox', section: 'Navigate', title: 'Go to Triage Oversight Inbox', icon: Inbox, action: () => { onNavigate('inbox'); onClose(); } },
     ];
     if (!readOnly) {

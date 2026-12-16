@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/creack/pty"
+	"github.com/matthewmc1/darkfactory/internal/harness"
 	"github.com/matthewmc1/darkfactory/internal/mux"
 )
 
@@ -38,8 +39,15 @@ func (a *Adapter) baseArgs(extra ...string) []string {
 	return append(args, extra...)
 }
 
+func tmuxBinary() string {
+	if p := harness.ResolveBinary("tmux", ""); p != "" {
+		return p
+	}
+	return "tmux"
+}
+
 func (a *Adapter) run(ctx context.Context, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "tmux", a.baseArgs(args...)...)
+	cmd := exec.CommandContext(ctx, tmuxBinary(), a.baseArgs(args...)...)
 	var out, errBuf bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errBuf
@@ -50,8 +58,10 @@ func (a *Adapter) run(ctx context.Context, args ...string) (string, error) {
 }
 
 func (a *Adapter) Ping(ctx context.Context) error {
-	_, err := exec.LookPath("tmux")
-	return err
+	if harness.ResolveBinary("tmux", "") == "" {
+		return fmt.Errorf("tmux not found in PATH or standard directories")
+	}
+	return nil
 }
 
 func (a *Adapter) CreateSession(ctx context.Context, req mux.CreateSessionReq) (mux.SessionHandle, error) {
@@ -145,7 +155,7 @@ func (a *Adapter) AttachPTY(ctx context.Context, sessionID string, cols, rows in
 	if rows <= 0 {
 		rows = 30
 	}
-	cmd := exec.CommandContext(ctx, "tmux", a.baseArgs("attach-session", "-t", sessionID)...)
+	cmd := exec.CommandContext(ctx, tmuxBinary(), a.baseArgs("attach-session", "-t", sessionID)...)
 	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{
 		Cols: uint16(cols),

@@ -203,6 +203,7 @@ func (s *Store) migrate() error {
 		{3, "migrations/003_repos.sql"},
 		{4, "migrations/004_projects_arch_rollouts.sql"},
 		{5, "migrations/005_clients_harnesses.sql"},
+		{6, "migrations/006_ops_licenses_integrations.sql"},
 	}
 	for _, m := range migrations {
 		if m.version > 1 {

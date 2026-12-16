@@ -5,10 +5,13 @@ import type {
   ChangeUnit,
   CheckpointResp,
   DriftCheckResp,
+  FactoryOpsConfig,
   FactoryProject,
   HarnessCatalog,
+  HarnessLicenseStatus,
   MeResponse,
   MergeBatch,
+  OpsStatusResponse,
   PolicyCheckResp,
   ProjectADR,
   ProjectIssue,
@@ -20,6 +23,7 @@ import type {
   ServiceStatus,
   SessionInspectResp,
   ShareLinkRecord,
+  SupervisorReport,
   TaskActivityEntry,
   TaskItem,
   TeardownResp,
@@ -485,6 +489,51 @@ export const api = {
     request<{ batches: MergeBatch[] }>(
       repo ? `/api/v1/changes/batches?repo=${encodeURIComponent(repo)}` : '/api/v1/changes/batches',
     ).then((r) => r.batches),
+
+  // Factory Ops: Anti-Sleep Shield, Licenses, Watchdog, Autopilot & Integrations
+  getOpsStatus: () => request<OpsStatusResponse>('/api/v1/ops/status'),
+  updateOpsConfig: (patch: Partial<FactoryOpsConfig>) =>
+    request<OpsStatusResponse>('/api/v1/ops/config', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  updateHarnessLicense: (
+    runner: string,
+    patch: Partial<{
+      license_mode: string;
+      plan_label: string;
+      model_override: string;
+      priority: number;
+      enabled: boolean;
+      strip_api_keys: boolean;
+      auto_failover_target: string;
+      custom_binary: string;
+    }>,
+  ) =>
+    request<HarnessLicenseStatus>(`/api/v1/ops/licenses/${encodeURIComponent(runner)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  verifyHarnessLicense: (runner: string) =>
+    request<HarnessLicenseStatus>(`/api/v1/ops/licenses/${encodeURIComponent(runner)}/verify`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  triggerWatchdogTick: () =>
+    request<{ ok: boolean; report?: SupervisorReport; status: OpsStatusResponse }>('/api/v1/ops/watchdog/tick', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  sendTestAlert: () =>
+    request<{ ok: boolean; channels: Record<string, string> }>('/api/v1/ops/alerts/test', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  syncAllGitHub: () =>
+    request<{ ok: boolean; total_synced: number; results: Array<{ repo: string; synced: number; error?: string }> }>(
+      '/api/v1/ops/integrations/github/sync-all',
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
 
   // Push
   getVAPIDKey: () => request<{ public_key: string }>('/api/v1/push/vapid-key'),

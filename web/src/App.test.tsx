@@ -23,6 +23,134 @@ describe('darkfactory v0.6.0 clean editorial PWA', () => {
             status: 200,
             headers: { 'Content-Type': 'application/json' },
           });
+        if (url.includes('/api/v1/ops/status')) {
+          return ok({
+            config: {
+              keep_awake_mode: 'auto',
+              keep_awake_ttl_sec: 420,
+              stall_timeout_min: 15,
+              auto_nudge_on_stall: true,
+              auto_failover_on_quota: true,
+              auto_failover_on_stall: true,
+              battery_warn_pct: 30,
+              autopilot_enabled: false,
+              autopilot_max_parallel: 2,
+              ntfy_topic: 'exotherm-ops',
+              slack_webhook_url: '',
+              macos_notify_enabled: true,
+              github_sync_interval_min: 5,
+              updated_at: '2026-12-16T11:00:00Z',
+            },
+            host: {
+              hostname: 'factory-mac',
+              os: 'darwin',
+              arch: 'arm64',
+              power_source: 'ac',
+              on_battery: false,
+              battery_percent: 100,
+              battery_charging: false,
+              disk_free_gb: 84,
+              disk_warn_gb: 15,
+              disk_low: false,
+              worktree_count: 2,
+              captured_at: '2026-12-16T11:00:00Z',
+            },
+            keep_awake: {
+              supported: true,
+              tool: 'caffeinate',
+              active: true,
+              mode: 'auto',
+              pid: 4242,
+              reason: 'protecting 1 active agent workload(s) from host sleep',
+            },
+            active_runs: 1,
+            blocked_runs: 1,
+            ready_tasks: 2,
+            licenses: [
+              {
+                runner_id: 'claude-max',
+                display_name: 'Claude Code (Pro Max)',
+                license_mode: 'subscription_oauth',
+                plan_label: 'Claude Pro / Max Subscription',
+                model_override: 'opus',
+                priority: 1,
+                enabled: true,
+                strip_api_keys: true,
+                auto_failover_target: 'gemini-ultra',
+                custom_binary: '',
+                updated_at: '2026-12-16T11:00:00Z',
+                probe: {
+                  runner_id: 'claude-max',
+                  binary: 'claude',
+                  binary_path: '/Users/eng/.local/bin/claude',
+                  installed: true,
+                  version: '2.1.311 (Claude Code)',
+                  authenticated: true,
+                  auth_method: 'subscription_oauth',
+                  status: 'ready',
+                  status_detail: 'Authenticated via Claude Pro Max subscription.',
+                  conflicting_api_key_envs: [],
+                  checked_at: '2026-12-16T11:00:00Z',
+                },
+              },
+              {
+                runner_id: 'gemini-ultra',
+                display_name: 'Antigravity (AGY · Google AI Ultra)',
+                license_mode: 'subscription_oauth',
+                plan_label: 'Google AI Ultra Subscription',
+                model_override: '',
+                priority: 2,
+                enabled: true,
+                strip_api_keys: true,
+                auto_failover_target: 'claude-max',
+                custom_binary: '',
+                updated_at: '2026-12-16T11:00:00Z',
+                probe: {
+                  runner_id: 'gemini-ultra',
+                  binary: 'agy',
+                  installed: false,
+                  desktop_installed: true,
+                  authenticated: true,
+                  auth_method: 'keychain_desktop',
+                  status: 'cli_missing_desktop_ready',
+                  status_detail: 'Antigravity Desktop is signed in; install agy CLI for unattended runs.',
+                  conflicting_api_key_envs: [],
+                  install_command: 'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+                  checked_at: '2026-12-16T11:00:00Z',
+                },
+              },
+            ],
+            integrations: [
+              {
+                id: 'github',
+                name: 'GitHub (gh CLI)',
+                category: 'vcs',
+                installed: true,
+                connected: true,
+                identity: 'matthewmc1',
+                status_detail: 'Authenticated as matthewmc1.',
+              },
+            ],
+            events: [
+              {
+                id: 1,
+                kind: 'keep_awake',
+                severity: 'info',
+                summary: 'Keep-awake (caffeinate): active=true',
+                created_at: '2026-12-16T11:00:00Z',
+              },
+            ],
+            readiness_score: 85,
+            readiness_items: [
+              {
+                id: 'primary_license',
+                label: 'Licensed Agent CLI Authenticated (Claude / AGY)',
+                ok: true,
+                detail: 'Claude Pro Max authenticated.',
+              },
+            ],
+          });
+        }
         if (url.includes('/api/v1/me')) {
           return ok({
             principal: {
@@ -457,6 +585,17 @@ describe('darkfactory v0.6.0 clean editorial PWA', () => {
       expect(screen.getByText('Services & Rollouts')).toBeInTheDocument();
       expect(screen.getByText('v0.6.0-rc1')).toBeInTheDocument();
       expect(screen.getByText('api-gateway (staging)')).toBeInTheDocument();
+    });
+
+    // Switch to Ops & Licenses tab and verify Anti-Sleep Shield, Claude Pro Max & AGY license cards.
+    const opsButtons = screen.getAllByRole('button', { name: /Ops & Licenses/i });
+    fireEvent.click(opsButtons[0]!);
+    await waitFor(() => {
+      expect(screen.getByText('Ops, Licenses & Monitoring')).toBeInTheDocument();
+      expect(screen.getByText('Prevent Host & Agent Sleep')).toBeInTheDocument();
+      expect(screen.getByText('Claude Code (Pro Max)')).toBeInTheDocument();
+      expect(screen.getByText('Antigravity (AGY · Google AI Ultra)')).toBeInTheDocument();
+      expect(screen.getByText('Factory Autopilot')).toBeInTheDocument();
     });
 
     // Switch to Oversight Inbox and verify pending approval renders.

@@ -29,15 +29,13 @@ func (a *Adapter) BuildLaunchCmd(spec harness.LaunchSpec) []string {
 	if bin == "" {
 		bin = "agy"
 	}
-	args := []string{bin}
-	if spec.ResumeID != "" {
-		args = append(args, "--resume", spec.ResumeID)
+	if resolved := harness.ResolveBinary(bin, ""); resolved != "" {
+		bin = resolved
 	}
-	if spec.Model != "" {
-		args = append(args, "--model", spec.Model)
-	}
+	args := []string{bin, "--mode", "accept-edits"}
 	if spec.PromptFile != "" {
-		args = append(args, "--prompt-file", spec.PromptFile)
+		kickoff := "Read and execute the task brief at " + spec.PromptFile + " following AGENTS.md and .darkfactory/architecture.md strictly within your declared scope_paths."
+		args = append(args, "-p", kickoff)
 	}
 	return args
 }
