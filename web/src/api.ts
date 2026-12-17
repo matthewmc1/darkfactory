@@ -5,11 +5,18 @@ import type {
   ChangeUnit,
   CheckpointResp,
   DriftCheckResp,
+  FactoryLoopConfig,
+  FactoryOpsConfig,
   FactoryProject,
+  FactoryStatusResponse,
   HarnessCatalog,
+  HarnessLicenseStatus,
   MeResponse,
   MergeBatch,
+  OpsStatusResponse,
+  PlannedTicketProposal,
   PolicyCheckResp,
+  PRReview,
   ProjectADR,
   ProjectIssue,
   RegisteredRepo,
@@ -20,9 +27,12 @@ import type {
   ServiceStatus,
   SessionInspectResp,
   ShareLinkRecord,
+  SREIncident,
+  SupervisorReport,
   TaskActivityEntry,
   TaskItem,
   TeardownResp,
+  WorkerJob,
 } from './types';
 
 function shareQuery(): string {
@@ -485,6 +495,131 @@ export const api = {
     request<{ batches: MergeBatch[] }>(
       repo ? `/api/v1/changes/batches?repo=${encodeURIComponent(repo)}` : '/api/v1/changes/batches',
     ).then((r) => r.batches),
+
+  // Factory Ops: Anti-Sleep Shield, Licenses, Watchdog, Autopilot & Integrations
+  getOpsStatus: () => request<OpsStatusResponse>('/api/v1/ops/status'),
+  updateOpsConfig: (patch: Partial<FactoryOpsConfig>) =>
+    request<OpsStatusResponse>('/api/v1/ops/config', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  updateHarnessLicense: (
+    runner: string,
+    patch: Partial<{
+      license_mode: string;
+      plan_label: string;
+      model_override: string;
+      priority: number;
+      enabled: boolean;
+      strip_api_keys: boolean;
+      auto_failover_target: string;
+      custom_binary: string;
+    }>,
+  ) =>
+    request<HarnessLicenseStatus>(`/api/v1/ops/licenses/${encodeURIComponent(runner)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  verifyHarnessLicense: (runner: string) =>
+    request<HarnessLicenseStatus>(`/api/v1/ops/licenses/${encodeURIComponent(runner)}/verify`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  triggerWatchdogTick: () =>
+    request<{ ok: boolean; report?: SupervisorReport; status: OpsStatusResponse }>('/api/v1/ops/watchdog/tick', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  sendTestAlert: () =>
+    request<{ ok: boolean; channels: Record<string, string> }>('/api/v1/ops/alerts/test', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  syncAllGitHub: () =>
+    request<{ ok: boolean; total_synced: number; results: Array<{ repo: string; synced: number; error?: string }> }>(
+      '/api/v1/ops/integrations/github/sync-all',
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+
+  // Autonomous Factory Loop, Adversarial PR Reviews, Objectives, SRE & Worker Fleet
+  getFactoryStatus: () => request<FactoryStatusResponse>('/api/v1/factory/status'),
+  updateFactoryConfig: (patch: Partial<FactoryLoopConfig>) =>
+    request<FactoryStatusResponse>('/api/v1/factory/config', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  triggerFactoryTick: (repo?: string) =>
+    request<{
+      ok: boolean;
+      report: {
+        tick_at: string;
+        objectives_scanned: number;
+        ai_ready_queued: string[];
+        prs_reviewed: string[];
+        prs_auto_merged: string[];
+        prs_escalated: string[];
+        errors: string[];
+      };
+      status: FactoryStatusResponse;
+    }>('/api/v1/factory/tick', {
+      method: 'POST',
+      body: JSON.stringify({ repo: repo || '' }),
+    }),
+  initFactoryLabels: (repo: string) =>
+    request<{ ok: boolean; repo: string; labels: number }>('/api/v1/factory/labels/init', {
+      method: 'POST',
+      body: JSON.stringify({ repo }),
+    }),
+  approveIssueAIReady: (repo: string, issueNumber: number) =>
+    request<{ ok: boolean; job: WorkerJob; status: FactoryStatusResponse }>('/api/v1/factory/issues/approve-ai-ready', {
+      method: 'POST',
+      body: JSON.stringify({ repo, issue_number: issueNumber }),
+    }),
+  reviewSinglePR: (repo: string, prNumber: number) =>
+    request<{ ok: boolean; pr_review: PRReview; status: FactoryStatusResponse }>('/api/v1/factory/prs/review', {
+      method: 'POST',
+      body: JSON.stringify({ repo, pr_number: prNumber }),
+    }),
+  approveAndMergePR: (id: string) =>
+    request<{ ok: boolean; pr_review: PRReview; status: FactoryStatusResponse }>(
+      `/api/v1/factory/prs/${encodeURIComponent(id)}/approve-merge`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  scanObjectives: (repo?: string) =>
+    request<{ objectives: FactoryStatusResponse['objectives'] }>('/api/v1/factory/objectives/scan', {
+      method: 'POST',
+      body: JSON.stringify({ repo: repo || '' }),
+    }),
+  runObjectivePlanner: (repo?: string, createGitHub = false) =>
+    request<{ ok: boolean; proposals: PlannedTicketProposal[]; status: FactoryStatusResponse }>(
+      '/api/v1/factory/planner/run',
+      { method: 'POST', body: JSON.stringify({ repo: repo || '', create_github: createGitHub }) },
+    ),
+  simulateGCPIncident: (serviceName: string, title: string, severity = 'P1') =>
+    request<{ ok: boolean; incident: SREIncident }>('/api/v1/sre/webhooks/gcp', {
+      method: 'POST',
+      body: JSON.stringify({
+        incident: {
+          incident_id: `sim-${Date.now()}`,
+          policy_name: title,
+          condition_name: 'Error rate exceeded SLO guardrail',
+          severity,
+          summary: `Simulated GCP Cloud Monitoring alert on ${serviceName}`,
+          state: 'open',
+          resource: { labels: { service_name: serviceName } },
+        },
+      }),
+    }),
+  triageSREIncident: (id: string, createGitHub = true) =>
+    request<{ ok: boolean; incident: SREIncident }>(`/api/v1/sre/incidents/${encodeURIComponent(id)}/triage`, {
+      method: 'POST',
+      body: JSON.stringify({ create_github: createGitHub }),
+    }),
+  resolveSREIncident: (id: string) =>
+    request<{ ok: boolean; incident: SREIncident }>(`/api/v1/sre/incidents/${encodeURIComponent(id)}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
 
   // Push
   getVAPIDKey: () => request<{ public_key: string }>('/api/v1/push/vapid-key'),

@@ -1,0 +1,10 @@
+version: 1
+portfolio_goal: "Run a zero-trust, continuous, risk-gated autonomous software factory delivering verified PRs across all managed apps."
+app_weights:
+  darkfactory: 100
+default_max_slots: 3
+sensitive_globs:
+  - "internal/auth/**"
+  - "internal/sandbox/**"
+  - "infra/terraform/**"
+  - "infra/tailscale/**"

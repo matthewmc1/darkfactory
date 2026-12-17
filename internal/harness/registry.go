@@ -2,7 +2,6 @@ package harness
 
 import (
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -13,6 +12,7 @@ type HarnessDescriptor struct {
 	Name            string `json:"name"`
 	ShortLabel      string `json:"short_label"`
 	Binary          string `json:"binary"`
+	BinaryPath      string `json:"binary_path,omitempty"`
 	Installed       bool   `json:"installed"`
 	DefaultModel    string `json:"default_model"`
 	Category        string `json:"category"` // ide_agent | cli_harness | terminal_harness
@@ -25,10 +25,11 @@ type HarnessDescriptor struct {
 
 // MultiplexerDescriptor reports host availability of herdr-core and tmux session backends.
 type MultiplexerDescriptor struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Binary    string `json:"binary"`
-	Installed bool   `json:"installed"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Binary     string `json:"binary"`
+	BinaryPath string `json:"binary_path,omitempty"`
+	Installed  bool   `json:"installed"`
 }
 
 // Catalog summarizes installed agent harnesses, VCS engines, and session multiplexers on the host.
@@ -40,22 +41,27 @@ type Catalog struct {
 }
 
 func binInstalled(bin string) bool {
-	if strings.TrimSpace(bin) == "" {
-		return false
-	}
-	_, err := exec.LookPath(bin)
-	return err == nil
+	return ResolveBinary(bin, "") != ""
 }
 
-// DiscoverCatalog inspects the local/host PATH to report available agent harnesses and multiplexers.
+// DiscoverCatalog inspects PATH and standard macOS/Linux user bin dirs to report available agent harnesses and multiplexers.
 func DiscoverCatalog() Catalog {
+	agyPath := ResolveBinary("agy", "")
+	claudePath := ResolveBinary("claude", "")
+	piPath := ResolveBinary("pi", "")
+	codexPath := ResolveBinary("codex", "")
+	opencodePath := ResolveBinary("opencode", "")
+	herdrPath := ResolveBinary("herdr", "")
+	tmuxPath := ResolveBinary("tmux", "")
+
 	harnesses := []HarnessDescriptor{
 		{
 			ID:              RunnerGeminiUltra,
 			Name:            "Antigravity (AGY · Gemini Ultra)",
 			ShortLabel:      "AGY",
 			Binary:          "agy",
-			Installed:       binInstalled("agy"),
+			BinaryPath:      agyPath,
+			Installed:       agyPath != "",
 			DefaultModel:    "gemini-ultra",
 			Category:        "ide_agent",
 			Description:     "Google Antigravity agentic IDE & CLI with full architectural planning, MCP tools, and multi-agent workflows.",
@@ -69,10 +75,11 @@ func DiscoverCatalog() Catalog {
 			Name:            "Claude Code (Pro Max)",
 			ShortLabel:      "Claude",
 			Binary:          "claude",
-			Installed:       binInstalled("claude"),
-			DefaultModel:    "claude-opus",
+			BinaryPath:      claudePath,
+			Installed:       claudePath != "",
+			DefaultModel:    "opus",
 			Category:        "cli_harness",
-			Description:     "Anthropic Claude Code CLI with native PreToolUse guard hooks and MCP scope-lock awareness.",
+			Description:     "Anthropic Claude Code CLI with native PreToolUse guard hooks, subscription OAuth, and MCP scope-lock awareness.",
 			SupportsMCP:     true,
 			SupportsAgents:  true,
 			ManagedRunnable: true,
@@ -82,7 +89,8 @@ func DiscoverCatalog() Catalog {
 			Name:            "Pi Coding Agent",
 			ShortLabel:      "Pi",
 			Binary:          "pi",
-			Installed:       binInstalled("pi"),
+			BinaryPath:      piPath,
+			Installed:       piPath != "",
 			DefaultModel:    "multi-provider",
 			Category:        "terminal_harness",
 			Description:     "Minimalist, extensible terminal coding harness supporting multi-provider models and AGENTS.md natively.",
@@ -95,7 +103,8 @@ func DiscoverCatalog() Catalog {
 			Name:            "Codex CLI",
 			ShortLabel:      "Codex",
 			Binary:          "codex",
-			Installed:       binInstalled("codex"),
+			BinaryPath:      codexPath,
+			Installed:       codexPath != "",
 			DefaultModel:    "gpt-5-codex",
 			Category:        "cli_harness",
 			Description:     "Autonomous terminal coding agent with sandboxed execution and AGENTS.md instructions.",
@@ -108,7 +117,8 @@ func DiscoverCatalog() Catalog {
 			Name:            "OpenCode",
 			ShortLabel:      "OpenCode",
 			Binary:          "opencode",
-			Installed:       binInstalled("opencode"),
+			BinaryPath:      opencodePath,
+			Installed:       opencodePath != "",
 			DefaultModel:    "multi-provider",
 			Category:        "terminal_harness",
 			Description:     "Open-source terminal coding agent with multi-model routing and MCP integration.",
@@ -119,8 +129,8 @@ func DiscoverCatalog() Catalog {
 	}
 
 	muxes := []MultiplexerDescriptor{
-		{ID: "herdr", Name: "herdr-core (OpenRPC)", Binary: "herdr", Installed: binInstalled("herdr")},
-		{ID: "tmux", Name: "tmux isolated socket", Binary: "tmux", Installed: binInstalled("tmux")},
+		{ID: "herdr", Name: "herdr-core (OpenRPC)", Binary: "herdr", BinaryPath: herdrPath, Installed: herdrPath != ""},
+		{ID: "tmux", Name: "tmux isolated socket", Binary: "tmux", BinaryPath: tmuxPath, Installed: tmuxPath != ""},
 	}
 
 	return Catalog{

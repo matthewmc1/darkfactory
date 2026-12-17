@@ -28,6 +28,7 @@ import (
 	"github.com/matthewmc1/darkfactory/internal/services"
 	"github.com/matthewmc1/darkfactory/internal/store"
 	"github.com/matthewmc1/darkfactory/internal/tasks"
+	"github.com/matthewmc1/darkfactory/internal/watchdog"
 )
 
 // LocalBroker executes agent lifecycle operations strictly under the owning engineer's UID.
@@ -44,6 +45,7 @@ type LocalBroker struct {
 	Backends               map[string]mux.SessionBackend
 	Adapters               map[string]harness.AgentAdapter
 	Failover               *failover.Controller
+	KeepAwake              *watchdog.KeepAwakeManager
 	OnRedactedAlert        failover.RedactedAlertFunc
 	GlobalApprovalPatterns []string
 	RepoMap                map[string]string
@@ -89,6 +91,7 @@ func NewLocalBroker(
 		Backends:               backends,
 		Adapters:               adapters,
 		Failover:               fo,
+		KeepAwake:              watchdog.NewKeepAwakeManager(),
 		OnRedactedAlert:        alertFn,
 		GlobalApprovalPatterns: append([]string{}, config.DefaultHostConfig().GlobalApprovalRegexes...),
 		RepoMap:                map[string]string{},
@@ -333,18 +336,48 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 	// Merge global + project profile + repo pipeline guardrail patterns.
 	approvalPatterns := mergeUniqueStrings(b.GlobalApprovalPatterns, mergeUniqueStrings(projGuardrails, pCfg.Guardrails.RequireApprovalPatterns))
 
-	// Build runner launch command (fallback to interactive shell in --dev / simulate mode if claude/agy isn't installed locally).
+	// Load persisted license & auth mode profile for this runner (defaults to subscription_oauth + API-key stripping).
+	modelToUse := adapter.DefaultModel()
+	stripAPIKeys := true
+	customBinary := ""
+	licenseMode := "subscription_oauth"
+	if b.Store != nil {
+		if lic, err := b.Store.GetHarnessLicense(ctx, runner); err == nil {
+			licenseMode = lic.LicenseMode
+			stripAPIKeys = lic.StripAPIKeys || lic.LicenseMode == "subscription_oauth"
+			if strings.TrimSpace(lic.ModelOverride) != "" {
+				modelToUse = strings.TrimSpace(lic.ModelOverride)
+			}
+			customBinary = strings.TrimSpace(lic.CustomBinary)
+		}
+	}
+
+	// Build runner launch command (fallback to interactive shell in --dev / simulate mode if binary isn't installed).
 	launchCmd := adapter.BuildLaunchCmd(harness.LaunchSpec{
 		WorktreePath: worktreePath,
 		PromptFile:   promptFile,
-		Model:        adapter.DefaultModel(),
+		Model:        modelToUse,
 		DFBinary:     b.DFBinary,
 		BrokerSocket: b.BrokerSocket,
 		RunID:        run.ID,
 	})
-	if req.SimulateOnly || !binaryAvailable(launchCmd[0]) {
-		launchCmd = []string{"/bin/sh", "-c", fmt.Sprintf("printf 'darkfactory run %%s [%%s] ready in %%s\\n' %q %q %q; exec /bin/sh", run.ID, runner, worktreePath)}
+	if customBinary != "" && len(launchCmd) > 0 {
+		if resolved := harness.ResolveBinary(customBinary, customBinary); resolved != "" {
+			launchCmd[0] = resolved
+		}
 	}
+	if req.SimulateOnly || harness.ResolveBinary(launchCmd[0], "") == "" {
+		launchCmd = []string{"/bin/sh", "-c", fmt.Sprintf("printf 'darkfactory run %%s [%%s · %%s] ready in %%s\\n' %q %q %q %q; exec /bin/sh", run.ID, runner, licenseMode, worktreePath)}
+	} else {
+		// Enforce subscription-first isolation inside tmux/herdr by explicitly unsetting pay-as-you-go API keys
+		// and injecting ExtendedPATH (~/.local/bin, /opt/homebrew/bin, etc.).
+		launchCmd = harness.WrapSubscriptionEnv(launchCmd, stripAPIKeys)
+	}
+	isolatedInject["DARKFACTORY_LICENSE_MODE"] = licenseMode
+	if p := harness.ExtendedPATH(); p != "" {
+		isolatedInject["PATH"] = p
+	}
+	run.ActiveModel = modelToUse
 
 	// Wrap inside bwrap on Linux when enforced/available, mounting ONLY active + linked worktrees & UID rootless socket.
 	rootlessSockPath := strings.TrimPrefix(rootlessDocker, "unix://")
@@ -1186,8 +1219,7 @@ func writeBrokerError(w http.ResponseWriter, err error) {
 }
 
 func binaryAvailable(bin string) bool {
-	_, err := exec.LookPath(bin)
-	return err == nil
+	return harness.ResolveBinary(bin, "") != ""
 }
 
 func slugify(s string) string {

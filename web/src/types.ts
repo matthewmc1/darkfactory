@@ -485,3 +485,344 @@ export interface ControlEvent {
   kind: string;
   payload: unknown;
 }
+
+export interface HarnessAuthProbe {
+  runner_id: string;
+  binary: string;
+  binary_path?: string;
+  installed: boolean;
+  desktop_installed?: boolean;
+  version?: string;
+  authenticated: boolean;
+  auth_method: 'subscription_oauth' | 'keychain_desktop' | 'api_key' | 'none' | 'unknown' | string;
+  status: 'ready' | 'needs_login' | 'cli_missing_desktop_ready' | 'not_installed' | string;
+  status_detail: string;
+  conflicting_api_key_envs: string[];
+  install_command?: string;
+  login_command?: string;
+  headless_login_command?: string;
+  checked_at: string;
+}
+
+export interface HarnessLicenseStatus {
+  runner_id: string;
+  display_name: string;
+  license_mode: 'subscription_oauth' | 'api_key' | string;
+  plan_label: string;
+  model_override: string;
+  priority: number;
+  enabled: boolean;
+  strip_api_keys: boolean;
+  auto_failover_target: string;
+  custom_binary: string;
+  updated_at: string;
+  probe: HarnessAuthProbe;
+}
+
+export interface FactoryOpsConfig {
+  keep_awake_mode: 'auto' | 'always' | 'off' | string;
+  keep_awake_ttl_sec: number;
+  stall_timeout_min: number;
+  auto_nudge_on_stall: boolean;
+  auto_failover_on_quota: boolean;
+  auto_failover_on_stall: boolean;
+  battery_warn_pct: number;
+  autopilot_enabled: boolean;
+  autopilot_max_parallel: number;
+  ntfy_topic: string;
+  slack_webhook_url: string;
+  macos_notify_enabled: boolean;
+  github_sync_interval_min: number;
+  updated_at: string;
+}
+
+export interface KeepAwakeStatus {
+  supported: boolean;
+  tool: string;
+  active: boolean;
+  mode: string;
+  pid?: number;
+  reason: string;
+  expires_at?: string;
+  last_changed_at?: string;
+}
+
+export interface HostTelemetry {
+  hostname: string;
+  os: string;
+  arch: string;
+  power_source: 'ac' | 'battery' | 'unknown' | string;
+  on_battery: boolean;
+  battery_percent: number;
+  battery_charging: boolean;
+  disk_free_gb: number;
+  disk_warn_gb: number;
+  disk_low: boolean;
+  worktree_count: number;
+  captured_at: string;
+}
+
+export interface IntegrationStatus {
+  id: string;
+  name: string;
+  category: string;
+  installed: boolean;
+  connected: boolean;
+  binary_path?: string;
+  identity?: string;
+  endpoint?: string;
+  status_detail: string;
+  setup_command?: string;
+}
+
+export interface WatchdogEvent {
+  id: number;
+  kind: string;
+  severity: 'info' | 'warn' | 'critical' | string;
+  run_id?: string;
+  repo?: string;
+  summary: string;
+  created_at: string;
+}
+
+export interface SupervisorReport {
+  tick_at: string;
+  active_runs: number;
+  heartbeats_sent: number;
+  drift_detected: string[];
+  stalls_nudged: string[];
+  stalls_detected: string[];
+  auto_failovers: string[];
+  autopilot_launched: string[];
+  reconciled_runs: string[];
+  stale_claims_swept: number;
+  keep_awake: KeepAwakeStatus;
+  errors?: string[];
+}
+
+export interface ReadinessCheckItem {
+  id: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+  command?: string;
+}
+
+export interface OpsStatusResponse {
+  config: FactoryOpsConfig;
+  host: HostTelemetry;
+  keep_awake: KeepAwakeStatus;
+  watchdog?: SupervisorReport;
+  active_runs: number;
+  blocked_runs: number;
+  ready_tasks: number;
+  licenses: HarnessLicenseStatus[];
+  integrations: IntegrationStatus[];
+  events: WatchdogEvent[];
+  readiness_score: number;
+  readiness_items: ReadinessCheckItem[];
+}
+
+export interface FactoryLoopConfig {
+  enabled: boolean;
+  poll_interval_sec: number;
+  auto_merge_enabled: boolean;
+  daily_auto_merge_cap: number;
+  max_ci_retries: number;
+  github_project_owner: string;
+  github_project_number: number;
+  planner_enabled: boolean;
+  planner_interval_min: number;
+  extra_sensitive_paths: string[];
+  updated_at: string;
+}
+
+export interface FactoryPipelineFunnel {
+  needs_human_issues: number;
+  ai_ready_issues: number;
+  queued_jobs: number;
+  active_jobs: number;
+  pending_pr_reviews: number;
+  escalated_prs: number;
+  auto_merged_today: number;
+  auto_merged_total: number;
+  open_incidents: number;
+}
+
+export interface AppKPI {
+  id: string;
+  label: string;
+  target: number;
+  current: number;
+  unit?: string;
+  direction?: string;
+  workstream?: string;
+}
+
+export interface AppObjective {
+  id: string;
+  repo_name: string;
+  app_name: string;
+  display_name: string;
+  owner: string;
+  mission: string;
+  manifest_path: string;
+  portfolio_weight: number;
+  north_star_metric: string;
+  north_star_target: number;
+  north_star_current: number;
+  north_star_unit: string;
+  north_star_source: string;
+  kpis: AppKPI[];
+  slo_guardrails: {
+    error_rate_max_pct: number;
+    p95_latency_ms: number;
+    uptime_min_pct: number;
+    monthly_spend_cap_usd: number;
+  };
+  workstreams: string[];
+  risk_overrides: {
+    auto_merge_daily_cap?: number;
+    extra_sensitive_paths?: string[];
+  };
+  observability: {
+    gcp_service?: string;
+    otel_service_name?: string;
+    posthog_project_tag?: string;
+    health_url?: string;
+  };
+  gap_score: number;
+  updated_at: string;
+}
+
+export interface PRReviewFinding {
+  severity: string;
+  category: string;
+  path?: string;
+  message: string;
+}
+
+export interface PRReview {
+  id: string;
+  repo_name: string;
+  pr_number: number;
+  pr_url: string;
+  title: string;
+  branch: string;
+  head_sha: string;
+  issue_number?: number;
+  task_id?: string;
+  app_name?: string;
+  workstream: string;
+  builder_runner: string;
+  reviewer_runner: string;
+  files_changed: number;
+  lines_changed: number;
+  touched_paths: string[];
+  static_risk_floor: 'low' | 'medium' | 'high' | string;
+  static_reasons: string[];
+  ai_risk_level: string;
+  ai_verdict: string;
+  effective_risk: 'low' | 'medium' | 'high' | string;
+  objective_score: number;
+  findings: PRReviewFinding[];
+  review_summary: string;
+  ci_status: string;
+  ci_retry_count: number;
+  state: string;
+  approval_id?: string;
+  merged_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SREIncident {
+  id: string;
+  repo_name: string;
+  app_name: string;
+  service_name: string;
+  source: string;
+  external_id?: string;
+  severity: 'P0' | 'P1' | 'P2' | 'P3' | string;
+  title: string;
+  summary: string;
+  logs_snippet?: string;
+  stacktrace?: string;
+  suspect_sha?: string;
+  suspect_author?: string;
+  github_issue_number?: number;
+  github_issue_url?: string;
+  fix_pr_number?: number;
+  fix_pr_url?: string;
+  status: string;
+  triage_notes?: string;
+  created_at: string;
+  updated_at: string;
+  resolved_at?: string;
+}
+
+export interface WorkerNode {
+  id: string;
+  hostname: string;
+  os: string;
+  arch: string;
+  tailscale_ip?: string;
+  capabilities: string[];
+  max_slots: number;
+  active_slots: number;
+  status: string;
+  last_heartbeat_at: string;
+  registered_at: string;
+}
+
+export interface WorkerJob {
+  id: string;
+  repo_name: string;
+  task_id?: string;
+  github_issue_number?: number;
+  app_name?: string;
+  workstream: string;
+  title: string;
+  prompt: string;
+  preferred_runner?: string;
+  scope_paths: string[];
+  worker_id?: string;
+  run_id?: string;
+  pr_number?: number;
+  pr_url?: string;
+  status: string;
+  result_summary?: string;
+  created_at: string;
+  leased_at?: string;
+  completed_at?: string;
+  updated_at: string;
+}
+
+export interface PlannedTicketProposal {
+  repo_name: string;
+  app_name: string;
+  workstream: string;
+  title: string;
+  body_markdown: string;
+  expected_impact: string;
+  scope_paths: string[];
+  predicted_risk: string;
+  labels: string[];
+  github_number?: number;
+  github_url?: string;
+  created: boolean;
+}
+
+export interface FactoryStatusResponse {
+  config: FactoryLoopConfig;
+  funnel: FactoryPipelineFunnel;
+  project_v2_ready: boolean;
+  project_v2_detail: string;
+  objectives: AppObjective[];
+  pr_reviews: PRReview[];
+  needs_human_issues: ProjectIssue[];
+  ai_ready_issues: ProjectIssue[];
+  incidents: SREIncident[];
+  workers: WorkerNode[];
+  jobs: WorkerJob[];
+}

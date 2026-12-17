@@ -54,6 +54,9 @@ func (a *Adapter) BuildLaunchCmd(spec harness.LaunchSpec) []string {
 	if bin == "" {
 		bin = a.RunnerID
 	}
+	if resolved := harness.ResolveBinary(bin, ""); resolved != "" {
+		bin = resolved
+	}
 	switch a.RunnerID {
 	case harness.RunnerPi:
 		args := []string{bin}

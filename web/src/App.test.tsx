@@ -23,6 +23,251 @@ describe('darkfactory v0.6.0 clean editorial PWA', () => {
             status: 200,
             headers: { 'Content-Type': 'application/json' },
           });
+        if (url.includes('/api/v1/factory/status')) {
+          return ok({
+            config: {
+              enabled: true,
+              poll_interval_sec: 60,
+              auto_merge_enabled: true,
+              daily_auto_merge_cap: 8,
+              max_ci_retries: 2,
+              github_project_owner: 'matthewmc1',
+              github_project_number: 1,
+              planner_enabled: true,
+              planner_interval_min: 60,
+              extra_sensitive_paths: [],
+              updated_at: '2026-12-17T19:00:00Z',
+            },
+            funnel: {
+              needs_human_issues: 1,
+              ai_ready_issues: 2,
+              queued_jobs: 1,
+              active_jobs: 0,
+              pending_pr_reviews: 0,
+              escalated_prs: 1,
+              auto_merged_today: 2,
+              auto_merged_total: 14,
+              open_incidents: 1,
+            },
+            project_v2_ready: false,
+            project_v2_detail: 'Project v2 mirror ready once granted: run `gh auth refresh -s project`',
+            objectives: [
+              {
+                id: 'obj_1',
+                repo_name: 'matthewmc1/darkfactory',
+                app_name: 'darkfactory',
+                display_name: 'darkfactory Control Plane',
+                owner: 'matthewmc1',
+                mission: 'Automate continuous risk-gated engineering.',
+                manifest_path: '.darkfactory/objective.yaml',
+                portfolio_weight: 100,
+                north_star_metric: 'autonomous_pr_merge_rate_pct',
+                north_star_target: 85,
+                north_star_current: 45,
+                north_star_unit: '%',
+                north_star_source: 'manual',
+                kpis: [],
+                slo_guardrails: { error_rate_max_pct: 0.5, p95_latency_ms: 250, uptime_min_pct: 99.9, monthly_spend_cap_usd: 100 },
+                workstreams: ['product', 'platform', 'sre', 'growth'],
+                risk_overrides: {},
+                observability: { gcp_service: 'darkfactory-hub', otel_service_name: 'darkfactory-gateway' },
+                gap_score: 47,
+                updated_at: '2026-12-17T19:00:00Z',
+              },
+            ],
+            pr_reviews: [
+              {
+                id: 'prr_1',
+                repo_name: 'matthewmc1/darkfactory',
+                pr_number: 99,
+                pr_url: 'https://github.com/matthewmc1/darkfactory/pull/99',
+                title: 'Harden terraform VPC firewall',
+                branch: 'agent/tf-fw',
+                head_sha: 'abc1234',
+                workstream: 'platform',
+                builder_runner: 'claude-max',
+                reviewer_runner: 'gemini-ultra',
+                files_changed: 1,
+                lines_changed: 18,
+                touched_paths: ['infra/terraform/main.tf'],
+                static_risk_floor: 'high',
+                static_reasons: ['touches Terraform (.tf/.tfvars) infrastructure'],
+                ai_risk_level: 'low',
+                ai_verdict: 'approve',
+                effective_risk: 'high',
+                objective_score: 90,
+                findings: [],
+                review_summary: 'Escalated by defense-in-depth static floor.',
+                ci_status: 'passing',
+                ci_retry_count: 0,
+                state: 'escalated_human',
+                created_at: '2026-12-17T19:00:00Z',
+                updated_at: '2026-12-17T19:00:00Z',
+              },
+            ],
+            needs_human_issues: [],
+            ai_ready_issues: [],
+            incidents: [
+              {
+                id: 'inc_1',
+                repo_name: 'matthewmc1/darkfactory',
+                app_name: 'darkfactory',
+                service_name: 'darkfactory-hub',
+                source: 'gcp_monitoring',
+                severity: 'P1',
+                title: 'Cloud Run 5xx Spike',
+                summary: '502 responses on /api',
+                status: 'triaging',
+                triage_notes: 'Correlated to recent commit.',
+                created_at: '2026-12-17T19:00:00Z',
+                updated_at: '2026-12-17T19:00:00Z',
+              },
+            ],
+            workers: [
+              {
+                id: 'local-mac',
+                hostname: 'factory-mac',
+                os: 'darwin',
+                arch: 'arm64',
+                capabilities: ['claude-max', 'gemini-ultra', 'tmux'],
+                max_slots: 3,
+                active_slots: 1,
+                status: 'online',
+                last_heartbeat_at: '2026-12-17T19:00:00Z',
+                registered_at: '2026-12-17T19:00:00Z',
+              },
+            ],
+            jobs: [],
+          });
+        }
+        if (url.includes('/api/v1/ops/status')) {
+          return ok({
+            config: {
+              keep_awake_mode: 'auto',
+              keep_awake_ttl_sec: 420,
+              stall_timeout_min: 15,
+              auto_nudge_on_stall: true,
+              auto_failover_on_quota: true,
+              auto_failover_on_stall: true,
+              battery_warn_pct: 30,
+              autopilot_enabled: false,
+              autopilot_max_parallel: 2,
+              ntfy_topic: 'exotherm-ops',
+              slack_webhook_url: '',
+              macos_notify_enabled: true,
+              github_sync_interval_min: 5,
+              updated_at: '2026-12-16T11:00:00Z',
+            },
+            host: {
+              hostname: 'factory-mac',
+              os: 'darwin',
+              arch: 'arm64',
+              power_source: 'ac',
+              on_battery: false,
+              battery_percent: 100,
+              battery_charging: false,
+              disk_free_gb: 84,
+              disk_warn_gb: 15,
+              disk_low: false,
+              worktree_count: 2,
+              captured_at: '2026-12-16T11:00:00Z',
+            },
+            keep_awake: {
+              supported: true,
+              tool: 'caffeinate',
+              active: true,
+              mode: 'auto',
+              pid: 4242,
+              reason: 'protecting 1 active agent workload(s) from host sleep',
+            },
+            active_runs: 1,
+            blocked_runs: 1,
+            ready_tasks: 2,
+            licenses: [
+              {
+                runner_id: 'claude-max',
+                display_name: 'Claude Code (Pro Max)',
+                license_mode: 'subscription_oauth',
+                plan_label: 'Claude Pro / Max Subscription',
+                model_override: 'opus',
+                priority: 1,
+                enabled: true,
+                strip_api_keys: true,
+                auto_failover_target: 'gemini-ultra',
+                custom_binary: '',
+                updated_at: '2026-12-16T11:00:00Z',
+                probe: {
+                  runner_id: 'claude-max',
+                  binary: 'claude',
+                  binary_path: '/Users/eng/.local/bin/claude',
+                  installed: true,
+                  version: '2.1.311 (Claude Code)',
+                  authenticated: true,
+                  auth_method: 'subscription_oauth',
+                  status: 'ready',
+                  status_detail: 'Authenticated via Claude Pro Max subscription.',
+                  conflicting_api_key_envs: [],
+                  checked_at: '2026-12-16T11:00:00Z',
+                },
+              },
+              {
+                runner_id: 'gemini-ultra',
+                display_name: 'Antigravity (AGY · Google AI Ultra)',
+                license_mode: 'subscription_oauth',
+                plan_label: 'Google AI Ultra Subscription',
+                model_override: '',
+                priority: 2,
+                enabled: true,
+                strip_api_keys: true,
+                auto_failover_target: 'claude-max',
+                custom_binary: '',
+                updated_at: '2026-12-16T11:00:00Z',
+                probe: {
+                  runner_id: 'gemini-ultra',
+                  binary: 'agy',
+                  installed: false,
+                  desktop_installed: true,
+                  authenticated: true,
+                  auth_method: 'keychain_desktop',
+                  status: 'cli_missing_desktop_ready',
+                  status_detail: 'Antigravity Desktop is signed in; install agy CLI for unattended runs.',
+                  conflicting_api_key_envs: [],
+                  install_command: 'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+                  checked_at: '2026-12-16T11:00:00Z',
+                },
+              },
+            ],
+            integrations: [
+              {
+                id: 'github',
+                name: 'GitHub (gh CLI)',
+                category: 'vcs',
+                installed: true,
+                connected: true,
+                identity: 'matthewmc1',
+                status_detail: 'Authenticated as matthewmc1.',
+              },
+            ],
+            events: [
+              {
+                id: 1,
+                kind: 'keep_awake',
+                severity: 'info',
+                summary: 'Keep-awake (caffeinate): active=true',
+                created_at: '2026-12-16T11:00:00Z',
+              },
+            ],
+            readiness_score: 85,
+            readiness_items: [
+              {
+                id: 'primary_license',
+                label: 'Licensed Agent CLI Authenticated (Claude / AGY)',
+                ok: true,
+                detail: 'Claude Pro Max authenticated.',
+              },
+            ],
+          });
+        }
         if (url.includes('/api/v1/me')) {
           return ok({
             principal: {
@@ -457,6 +702,27 @@ describe('darkfactory v0.6.0 clean editorial PWA', () => {
       expect(screen.getByText('Services & Rollouts')).toBeInTheDocument();
       expect(screen.getByText('v0.6.0-rc1')).toBeInTheDocument();
       expect(screen.getByText('api-gateway (staging)')).toBeInTheDocument();
+    });
+
+    // Switch to Ops & Licenses tab and verify Anti-Sleep Shield, Claude Pro Max & AGY license cards.
+    const opsButtons = screen.getAllByRole('button', { name: /Ops & Licenses/i });
+    fireEvent.click(opsButtons[0]!);
+    await waitFor(() => {
+      expect(screen.getByText('Ops, Licenses & Monitoring')).toBeInTheDocument();
+      expect(screen.getByText('Prevent Host & Agent Sleep')).toBeInTheDocument();
+      expect(screen.getByText('Claude Code (Pro Max)')).toBeInTheDocument();
+      expect(screen.getByText('Antigravity (AGY · Google AI Ultra)')).toBeInTheDocument();
+      expect(screen.getByText('Factory Autopilot')).toBeInTheDocument();
+    });
+
+    // Switch to Factory Loop & SRE tab and verify defense-in-depth PR queue, objectives & SRE incidents.
+    const loopButtons = screen.getAllByRole('button', { name: /Factory Loop & SRE/i });
+    fireEvent.click(loopButtons[0]!);
+    await waitFor(() => {
+      expect(screen.getByText('Autonomous Factory Loop & SRE Plane')).toBeInTheDocument();
+      expect(screen.getByText('Harden terraform VPC firewall')).toBeInTheDocument();
+      expect(screen.getByText('darkfactory Control Plane')).toBeInTheDocument();
+      expect(screen.getByText('Cloud Run 5xx Spike')).toBeInTheDocument();
     });
 
     // Switch to Oversight Inbox and verify pending approval renders.

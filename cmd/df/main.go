@@ -24,6 +24,7 @@ import (
 	"github.com/matthewmc1/darkfactory/internal/auth"
 	"github.com/matthewmc1/darkfactory/internal/broker"
 	"github.com/matthewmc1/darkfactory/internal/config"
+	"github.com/matthewmc1/darkfactory/internal/factory"
 	"github.com/matthewmc1/darkfactory/internal/gateway"
 	"github.com/matthewmc1/darkfactory/internal/gitauth"
 	"github.com/matthewmc1/darkfactory/internal/harness"
@@ -35,9 +36,10 @@ import (
 	"github.com/matthewmc1/darkfactory/internal/services"
 	"github.com/matthewmc1/darkfactory/internal/store"
 	"github.com/matthewmc1/darkfactory/internal/tasks"
+	"github.com/matthewmc1/darkfactory/internal/watchdog"
 )
 
-var version = "0.6.0"
+var version = "0.8.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -81,6 +83,10 @@ func main() {
 		err = cmdProject(args)
 	case "services":
 		err = cmdServices(args)
+	case "ops":
+		err = cmdOps(args)
+	case "factory":
+		err = cmdFactory(args)
 	case "version", "--version", "-v":
 		fmt.Printf("darkfactory %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
 	case "help", "-h", "--help":
@@ -120,6 +126,8 @@ Engineer CLI (local or --remote https://<host>.<tailnet>.ts.net):
   df task    list | ready | create | claim | done
   df repo    list | add --name <org/repo> --path <dir> | remove --id <id>
   df services                                        Show live Rootless Compose previews & staging health
+  df ops     status | awake <auto|always|off> | autopilot <on|off> | tick | test-alert
+  df factory status | tick | labels-init | objectives | plan | review-pr | approve-issue | sre-incidents | simulate-incident
 `)
 }
 
@@ -156,11 +164,16 @@ func cmdGateway(args []string) error {
 		}
 	}
 
+	ka := watchdog.NewKeepAwakeManager()
+	defer ka.Release()
+	factoryEng := factory.NewEngine(st, taskEng, dispatcher, 0)
 	srv := &gateway.Server{
-		Config: cfg,
-		Store:  st,
-		Tasks:  taskEng,
-		Auth:   auth.NewTailscaleAuth(cfg, st),
+		Config:    cfg,
+		Store:     st,
+		Tasks:     taskEng,
+		Auth:      auth.NewTailscaleAuth(cfg, st),
+		KeepAwake: ka,
+		Factory:   factoryEng,
 		ResolveBroker: func(p auth.Principal) (broker.Broker, error) {
 			if p.BrokerSocket == "" {
 				return nil, fmt.Errorf("no broker socket configured for uid %d", p.UID)
@@ -369,7 +382,13 @@ func cmdDev(args []string) error {
 		uid, login, username, absData, dfBin, "", cfg.Notify.PublicBaseURL,
 		st, taskEng, backends,
 		func(ctx context.Context, ownerUID int, runID, title, body, url string) {
-			_ = dispatcher.NotifyUser(ctx, ownerUID, title, body, "fo-"+runID, url)
+			opsCfg, _ := st.GetFactoryOpsConfig(ctx)
+			_ = dispatcher.NotifyChannels(ctx, ownerUID, title, body, "fo-"+runID, url, notify.ChannelOptions{
+				NtfyTopic:       opsCfg.NtfyTopic,
+				SlackWebhookURL: opsCfg.SlackWebhookURL,
+				PublicBaseURL:   cfg.Notify.PublicBaseURL,
+				MacOSNotify:     opsCfg.MacOSNotifyEnabled,
+			})
 		},
 		false,
 	)
@@ -403,6 +422,20 @@ func cmdDev(args []string) error {
 		seedChangeTrain(context.Background(), st)
 	}
 
+	factoryEng := factory.NewEngine(st, taskEng, dispatcher, uid)
+	if host, err := os.Hostname(); err == nil {
+		_, _ = st.UpsertWorkerNode(context.Background(), store.WorkerNode{
+			ID:           "local-" + strings.ToLower(strings.TrimSpace(host)),
+			Hostname:     host,
+			OS:           runtime.GOOS,
+			Arch:         runtime.GOARCH,
+			Capabilities: []string{"claude-max", "gemini-ultra", "tmux"},
+			MaxSlots:     3,
+			Status:       "online",
+		})
+	}
+	_, _ = factoryEng.ScanAllObjectives(context.Background(), "")
+
 	srv := &gateway.Server{
 		Config: cfg,
 		Store:  st,
@@ -419,8 +452,10 @@ func cmdDev(args []string) error {
 		ResolveBroker: func(_ auth.Principal) (broker.Broker, error) {
 			return localBrk, nil
 		},
-		Services: services.NewCollector(st, cfg.StagingServices),
-		Notify:   dispatcher,
+		LocalBroker: localBrk,
+		Factory:     factoryEng,
+		Services:    services.NewCollector(st, cfg.StagingServices),
+		Notify:      dispatcher,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -891,47 +926,108 @@ func cmdDoctor(args []string) error {
 	remoteURL := fs.String("remote", os.Getenv("DARKFACTORY_URL"), "optional remote darkfactory gateway URL")
 	_ = fs.Parse(args)
 
-	fmt.Printf("darkfactory doctor (%s/%s)\n", runtime.GOOS, runtime.GOARCH)
+	ctx := context.Background()
+	fmt.Printf("darkfactory doctor v%s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
 	fmt.Println("----------------------------------------")
 	checkBin := func(name, note string, required bool) {
-		if p, err := exec.LookPath(name); err == nil {
-			fmt.Printf("[OK]   %-10s %s (%s)\n", name, p, note)
+		if p := harness.ResolveBinary(name, ""); p != "" {
+			fmt.Printf("[OK]   %-12s %s (%s)\n", name, p, note)
 		} else if required {
-			fmt.Printf("[MISS] %-10s required: %s\n", name, note)
+			fmt.Printf("[MISS] %-12s required: %s\n", name, note)
 		} else {
-			fmt.Printf("[INFO] %-10s optional: %s\n", name, note)
+			fmt.Printf("[INFO] %-12s optional: %s\n", name, note)
 		}
 	}
 
 	checkBin("git", "worktrees & WIP checkpoints", true)
 	checkBin("tmux", "secondary multiplexer & desktop dev backend", true)
 	checkBin("herdr", "primary AI agent multiplexer (herdr.dev)", false)
-	checkBin("tailscale", "zero-trust WireGuard mesh & Tailscale SSH", !*localOnly)
-	checkBin("mosh", "cellular-resilient mobile SSH fallback", false)
-	checkBin("claude", "Claude Pro Max official CLI runner", false)
-	checkBin("agy", "Google AI Ultra official Antigravity CLI runner", false)
-	checkBin("docker", "Rootless Docker Compose preview stacks", false)
-	if runtime.GOOS == "linux" {
+	checkBin("gh", "GitHub CLI issue & PR sync", false)
+	checkBin("tailscale", "zero-trust WireGuard mesh & phone access", !*localOnly)
+	checkBin("jj", "Jujutsu Change-ID stacks", false)
+	if runtime.GOOS == "darwin" {
+		checkBin("caffeinate", "macOS anti-sleep shield for unattended agents", true)
+	} else if runtime.GOOS == "linux" {
 		checkBin("bwrap", "Bubblewrap command filesystem sandbox", true)
+		checkBin("systemd-inhibit", "Linux anti-sleep shield", false)
 	}
 
-	if gb, err := sandbox.DiskFreeGB("."); err == nil {
-		tag := "OK"
-		if gb < 15 {
+	fmt.Println("\nLicensed Agent Harnesses (Subscription-First):")
+	for _, r := range []string{harness.RunnerClaudeMax, harness.RunnerGeminiUltra, harness.RunnerPi, harness.RunnerOpenCode} {
+		p := harness.ProbeHarnessAuth(ctx, r, "")
+		tag := "INFO"
+		switch p.Status {
+		case "ready":
+			tag = "OK"
+		case "needs_login", "cli_missing_desktop_ready":
 			tag = "WARN"
 		}
-		fmt.Printf("[%s]   %-10s %.1f GB free (warn threshold: 15 GB)\n", tag, "disk", gb)
+		fmt.Printf("[%s] %-12s %s\n", tag, r, p.StatusDetail)
+		if p.Status == "needs_login" && p.LoginCommand != "" {
+			fmt.Printf("       -> login: %s\n", p.LoginCommand)
+		} else if (p.Status == "not_installed" || p.Status == "cli_missing_desktop_ready") && p.InstallCommand != "" {
+			fmt.Printf("       -> install: %s\n", p.InstallCommand)
+		}
 	}
+
+	hostTel := watchdog.ProbeHostTelemetry(ctx, ".", 15)
+	fmt.Printf("\nHost Telemetry: power=%s (battery=%d%%) · disk=%d GB free (warn <= %d GB)\n",
+		hostTel.PowerSource, hostTel.BatteryPercent, hostTel.DiskFreeGB, hostTel.DiskWarnGB)
 
 	if *remoteURL != "" && !*localOnly {
 		client := &http.Client{Timeout: 4 * time.Second}
 		resp, err := client.Get(strings.TrimRight(*remoteURL, "/") + "/healthz")
 		if err != nil {
-			fmt.Printf("[WARN] remote     cannot reach %s: %v\n", *remoteURL, err)
+			fmt.Printf("[WARN] remote       cannot reach %s: %v\n", *remoteURL, err)
 		} else {
 			_ = resp.Body.Close()
-			fmt.Printf("[OK]   remote     %s healthy (HTTP %d)\n", *remoteURL, resp.StatusCode)
+			fmt.Printf("[OK]   remote       %s healthy (HTTP %d)\n", *remoteURL, resp.StatusCode)
 		}
+	}
+	return nil
+}
+
+func cmdOps(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: df ops status | awake <auto|always|off> | autopilot <on|off> | tick | test-alert")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("ops "+sub, flag.ExitOnError)
+	remote := fs.String("remote", "", "darkfactory gateway URL")
+	_ = fs.Parse(args[1:])
+	rest := fs.Args()
+
+	base := apiBaseURL(*remote)
+	var out []byte
+	var code int
+	var err error
+	switch sub {
+	case "status":
+		out, code, err = apiCall(http.MethodGet, base+"/api/v1/ops/status", nil)
+	case "awake":
+		if len(rest) == 0 {
+			return fmt.Errorf("usage: df ops awake <auto|always|off>")
+		}
+		out, code, err = apiCall(http.MethodPatch, base+"/api/v1/ops/config", map[string]any{"keep_awake_mode": rest[0]})
+	case "autopilot":
+		if len(rest) == 0 {
+			return fmt.Errorf("usage: df ops autopilot <on|off>")
+		}
+		enabled := rest[0] == "on" || rest[0] == "true" || rest[0] == "1"
+		out, code, err = apiCall(http.MethodPatch, base+"/api/v1/ops/config", map[string]any{"autopilot_enabled": enabled})
+	case "tick":
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/ops/watchdog/tick", map[string]any{})
+	case "test-alert":
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/ops/alerts/test", map[string]any{})
+	default:
+		return fmt.Errorf("unknown ops subcommand %q (expected status|awake|autopilot|tick|test-alert)", sub)
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(out))
+	if code >= 300 {
+		return fmt.Errorf("HTTP %d", code)
 	}
 	return nil
 }
@@ -1391,6 +1487,96 @@ func cmdProject(args []string) error {
 		out, code, err = apiCall(http.MethodGet, base+"/api/v1/insights", nil)
 	default:
 		return fmt.Errorf("unknown project subcommand %q (expected list|new|sync-arch|insights)", sub)
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(out))
+	if code >= 300 {
+		return fmt.Errorf("HTTP %d", code)
+	}
+	return nil
+}
+
+func cmdFactory(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: df factory status | tick [--repo owner/repo] | labels-init --repo <owner/repo> | objectives | plan [--repo owner/repo] [--create] | review-pr --repo <owner/repo> --pr <num> | approve-issue --repo <owner/repo> --issue <num> | approve-pr --id <prr_id> | sre-incidents | simulate-incident --service <svc> --title <t>")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("factory "+sub, flag.ExitOnError)
+	remote := fs.String("remote", "", "darkfactory gateway URL")
+	repo := fs.String("repo", "", "GitHub owner/repo")
+	prNum := fs.Int("pr", 0, "GitHub PR number")
+	issueNum := fs.Int("issue", 0, "GitHub issue number")
+	id := fs.String("id", "", "PR review or incident ID")
+	createGH := fs.Bool("create", false, "create proposed tickets on GitHub (labeled needs-human)")
+	service := fs.String("service", "exotherm-web", "GCP/OTel service name for simulated incident")
+	severity := fs.String("severity", "P1", "incident severity (P0|P1|P2|P3)")
+	title := fs.String("title", "Cloud Run 5xx Error Spike", "simulated incident title")
+	_ = fs.Parse(args[1:])
+
+	base := apiBaseURL(*remote)
+	var (
+		out  []byte
+		code int
+		err  error
+	)
+	switch sub {
+	case "status":
+		out, code, err = apiCall(http.MethodGet, base+"/api/v1/factory/status", nil)
+	case "tick":
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/factory/tick", map[string]any{"repo": *repo})
+	case "labels-init":
+		if *repo == "" {
+			return fmt.Errorf("--repo owner/name is required")
+		}
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/factory/labels/init", map[string]any{"repo": *repo})
+	case "objectives":
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/factory/objectives/scan", map[string]any{"repo": *repo})
+	case "plan":
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/factory/planner/run", map[string]any{
+			"repo":          *repo,
+			"create_github": *createGH,
+		})
+	case "review-pr":
+		if *repo == "" || *prNum <= 0 {
+			return fmt.Errorf("--repo and --pr are required")
+		}
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/factory/prs/review", map[string]any{
+			"repo":      *repo,
+			"pr_number": *prNum,
+		})
+	case "approve-issue":
+		if *repo == "" || *issueNum <= 0 {
+			return fmt.Errorf("--repo and --issue are required")
+		}
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/factory/issues/approve-ai-ready", map[string]any{
+			"repo":         *repo,
+			"issue_number": *issueNum,
+		})
+	case "approve-pr":
+		if *id == "" {
+			return fmt.Errorf("--id <prr_...> is required")
+		}
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/factory/prs/"+*id+"/approve-merge", map[string]any{})
+	case "sre-incidents":
+		out, code, err = apiCall(http.MethodGet, base+"/api/v1/sre/incidents", nil)
+	case "simulate-incident":
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/sre/webhooks/gcp", map[string]any{
+			"incident": map[string]any{
+				"incident_id":    fmt.Sprintf("sim-%d", time.Now().Unix()),
+				"policy_name":    *title,
+				"condition_name": "Error rate exceeded SLO guardrail",
+				"severity":       *severity,
+				"summary":        fmt.Sprintf("Simulated GCP Cloud Monitoring alert on %s", *service),
+				"state":          "open",
+				"resource": map[string]any{
+					"labels": map[string]any{"service_name": *service},
+				},
+			},
+		})
+	default:
+		return fmt.Errorf("unknown factory subcommand %q", sub)
 	}
 	if err != nil {
 		return err

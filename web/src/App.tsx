@@ -1,4 +1,5 @@
 import {
+  Activity,
   Bell,
   Building2,
   Command,
@@ -12,6 +13,8 @@ import {
   Rocket,
   Server,
   ShieldCheck,
+  Sun,
+  Target,
   Wifi,
   WifiOff,
 } from 'lucide-react';
@@ -27,9 +30,11 @@ import type {
   ChangeUnit,
   ControlEvent,
   FactoryProject,
+  FactoryStatusResponse,
   HarnessCatalog,
   MeResponse,
   MergeBatch,
+  OpsStatusResponse,
   Rollout,
   RolloutEvent,
   Run,
@@ -38,14 +43,16 @@ import type {
   TaskItem,
 } from './types';
 import { ChangesView } from './views/ChangesView';
+import { FactoryLoopView } from './views/FactoryLoopView';
 import { InboxView } from './views/InboxView';
+import { OpsView } from './views/OpsView';
 import { ProjectsView } from './views/ProjectsView';
 import { ServicesView } from './views/ServicesView';
 import { SessionDetailView } from './views/SessionDetailView';
 import { SessionsView } from './views/SessionsView';
 import { TasksBoardView } from './views/TasksBoardView';
 
-type TabKey = 'projects' | 'train' | 'tasks' | 'sessions' | 'services' | 'inbox';
+type TabKey = 'projects' | 'factory' | 'train' | 'tasks' | 'sessions' | 'services' | 'ops' | 'inbox';
 
 export function App() {
   const [tab, setTab] = useState<TabKey>('projects');
@@ -75,6 +82,8 @@ export function App() {
   const [services, setServices] = useState<ServiceStatus[]>([]);
   const [rollouts, setRollouts] = useState<Rollout[]>([]);
   const [rolloutEvents, setRolloutEvents] = useState<RolloutEvent[]>([]);
+  const [opsStatus, setOpsStatus] = useState<OpsStatusResponse | null>(null);
+  const [factoryStatus, setFactoryStatus] = useState<FactoryStatusResponse | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [pushState, setPushState] = useState<'idle' | 'enabled' | 'unsupported'>('idle');
   const lastEventIdRef = useRef<number>(0);
@@ -95,6 +104,8 @@ export function App() {
         svcData,
         rolloutsData,
         timelineData,
+        opsData,
+        factoryData,
       ] = await Promise.all([
         api.me(),
         api.listProjects().catch(() => [] as FactoryProject[]),
@@ -109,6 +120,8 @@ export function App() {
         api.listServices(false),
         api.listRollouts().catch(() => [] as Rollout[]),
         api.listRolloutTimeline().catch(() => [] as RolloutEvent[]),
+        api.getOpsStatus().catch(() => null),
+        api.getFactoryStatus().catch(() => null),
       ]);
       setMe(meData);
       setProjects(projectsData);
@@ -123,6 +136,8 @@ export function App() {
       setServices(svcData);
       setRollouts(rolloutsData);
       setRolloutEvents(timelineData);
+      if (opsData) setOpsStatus(opsData);
+      if (factoryData) setFactoryStatus(factoryData);
     } catch {
       // Views show specific operational errors on interaction.
     }
@@ -272,12 +287,18 @@ export function App() {
     (c) => c.train_state === 'queued' || c.train_state === 'needs_architect',
   ).length;
 
+  const factoryAttentionCount = factoryStatus
+    ? factoryStatus.funnel.escalated_prs + factoryStatus.funnel.open_incidents + factoryStatus.funnel.needs_human_issues
+    : 0;
+
   const navItems: Array<{ key: TabKey; label: string; mobileLabel: string; icon: typeof Inbox; badge?: number }> = [
     { key: 'projects', label: 'Projects', mobileLabel: 'Projects', icon: FolderGit2, badge: scopedProjects.length },
+    { key: 'factory', label: 'Factory Loop & SRE', mobileLabel: 'Loop', icon: Target, badge: factoryAttentionCount },
     { key: 'train', label: 'Merge Train', mobileLabel: 'Train', icon: GitMerge, badge: trainQueuedCount },
     { key: 'tasks', label: 'Tasks', mobileLabel: 'Tasks', icon: KanbanSquare, badge: scopedTasks.filter((t) => t.status === 'planned').length },
     { key: 'sessions', label: 'Sessions', mobileLabel: 'Sessions', icon: Cpu, badge: scopedRuns.filter((r) => r.state === 'working').length },
     { key: 'services', label: 'Services', mobileLabel: 'Services', icon: Server, badge: scopedServices.length },
+    { key: 'ops', label: 'Ops & Licenses', mobileLabel: 'Ops', icon: Activity, badge: opsStatus ? opsStatus.readiness_score : undefined },
     { key: 'inbox', label: 'Oversight Inbox', mobileLabel: 'Inbox', icon: Inbox, badge: pendingCount },
   ];
 
@@ -392,9 +413,58 @@ export function App() {
           })}
         </nav>
 
-        {/* Bottom Harness Ecosystem, Telemetry & Identity Strip */}
+        {/* Bottom Anti-Sleep Shield, Licensed Harness Ecosystem & Identity Strip */}
         <div className="space-y-2.5 border-t border-[#e5e3dc] pt-3 text-xs">
-          {catalog && (
+          {opsStatus && (
+            <button
+              type="button"
+              onClick={() => setTab('ops')}
+              className="w-full rounded-lg border border-[#e5e3dc] bg-white/90 px-2.5 py-2 text-left transition hover:border-[#111110]"
+            >
+              <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[#8a877f]">
+                <span className="inline-flex items-center gap-1">
+                  <Sun
+                    className={`h-3 w-3 ${
+                      opsStatus.keep_awake.active ? 'text-[#0e6b44]' : 'text-[#8a877f]'
+                    }`}
+                  />
+                  {opsStatus.keep_awake.active ? 'Awake Shield On' : `Awake: ${opsStatus.config.keep_awake_mode}`}
+                </span>
+                <span className="font-mono-code text-[#111110]">{opsStatus.readiness_score}%</span>
+              </div>
+              <div className="mt-1.5 flex flex-wrap gap-1">
+                {opsStatus.licenses.map((lic) => {
+                  const short =
+                    lic.runner_id === 'claude-max'
+                      ? 'Claude'
+                      : lic.runner_id === 'gemini-ultra'
+                        ? 'AGY'
+                        : lic.runner_id === 'pi'
+                          ? 'Pi'
+                          : lic.runner_id === 'codex'
+                            ? 'Codex'
+                            : 'OpenCode';
+                  const dot =
+                    lic.probe.status === 'ready'
+                      ? 'bg-[#10b981]'
+                      : lic.probe.status === 'needs_login' || lic.probe.status === 'cli_missing_desktop_ready'
+                        ? 'bg-[#f59e0b]'
+                        : 'bg-[#d4d1c7]';
+                  return (
+                    <span
+                      key={lic.runner_id}
+                      title={`${lic.display_name}: ${lic.probe.status_detail}`}
+                      className="font-mono-code inline-flex items-center gap-1 rounded border border-[#e5e3dc] bg-[#faf9f6] px-1.5 py-0.5 text-[10px] text-[#57554e]"
+                    >
+                      <span className={`h-1.5 w-1.5 rounded-full ${dot}`} />
+                      {short}
+                    </span>
+                  );
+                })}
+              </div>
+            </button>
+          )}
+          {!opsStatus && catalog && (
             <div className="rounded-lg border border-[#e5e3dc] bg-white/80 px-2.5 py-2">
               <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8a877f]">
                 Agent Harnesses
@@ -462,6 +532,14 @@ export function App() {
             )}
             <button
               type="button"
+              onClick={() => setTab('ops')}
+              aria-label="Open Ops and Licenses"
+              className="relative rounded-lg border border-[#d4d1c7] bg-white p-1.5 text-[#57554e]"
+            >
+              <Activity className={`h-4 w-4 ${opsStatus?.keep_awake.active ? 'text-[#0e6b44]' : ''}`} />
+            </button>
+            <button
+              type="button"
               onClick={() => setTab('inbox')}
               aria-label="Open Oversight Inbox"
               className="relative rounded-lg border border-[#d4d1c7] bg-white p-1.5 text-[#57554e]"
@@ -520,6 +598,15 @@ export function App() {
               onOpenInbox={() => setTab('inbox')}
               onOpenServices={() => setTab('services')}
               onOpenTrain={() => setTab('train')}
+            />
+          )}
+
+          {tab === 'factory' && (
+            <FactoryLoopView
+              status={factoryStatus}
+              projects={scopedProjects}
+              readOnly={Boolean(readOnly)}
+              onRefresh={() => void refreshAll()}
             />
           )}
 
@@ -601,6 +688,14 @@ export function App() {
               rolloutEvents={scopedRolloutEvents}
               projects={scopedProjects}
               activeClient={activeClient}
+              readOnly={Boolean(readOnly)}
+              onRefresh={() => void refreshAll()}
+            />
+          )}
+
+          {tab === 'ops' && (
+            <OpsView
+              ops={opsStatus}
               readOnly={Boolean(readOnly)}
               onRefresh={() => void refreshAll()}
             />

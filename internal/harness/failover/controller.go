@@ -149,15 +149,35 @@ func (c *Controller) SwitchModel(
 
 	// Step 5: Ensure MCP wiring and boot target runner inside the EXACT SAME Git worktree.
 	_ = harness.WriteWorktreeMCPConfig(run.WorktreePath, c.DFBinary, c.BrokerSocket, run.ID)
+	modelToUse := targetAdapter.DefaultModel()
+	stripAPIKeys := true
+	customBinary := ""
+	if c.Store != nil {
+		if lic, err := c.Store.GetHarnessLicense(ctx, targetRunner); err == nil {
+			stripAPIKeys = lic.StripAPIKeys || lic.LicenseMode == "subscription_oauth"
+			if strings.TrimSpace(lic.ModelOverride) != "" {
+				modelToUse = strings.TrimSpace(lic.ModelOverride)
+			}
+			customBinary = strings.TrimSpace(lic.CustomBinary)
+		}
+	}
 	launchCmd := targetAdapter.BuildLaunchCmd(harness.LaunchSpec{
 		WorktreePath: run.WorktreePath,
 		PromptFile:   handoffPath,
 		ResumeID:     run.ResumeIDs[targetRunner],
-		Model:        targetAdapter.DefaultModel(),
+		Model:        modelToUse,
 		DFBinary:     c.DFBinary,
 		BrokerSocket: c.BrokerSocket,
 		RunID:        run.ID,
 	})
+	if customBinary != "" && len(launchCmd) > 0 {
+		if resolved := harness.ResolveBinary(customBinary, customBinary); resolved != "" {
+			launchCmd[0] = resolved
+		}
+	}
+	if len(launchCmd) > 0 && harness.ResolveBinary(launchCmd[0], "") != "" {
+		launchCmd = harness.WrapSubscriptionEnv(launchCmd, stripAPIKeys)
+	}
 
 	newSessionID := run.BackendSessionID
 	if backend != nil {
@@ -181,7 +201,7 @@ func (c *Controller) SwitchModel(
 	// Step 6: Update run state, record failover timestamp, preserve task lease & swap runner:* label.
 	run.BackendSessionID = newSessionID
 	run.ActiveRunner = targetRunner
-	run.ActiveModel = targetAdapter.DefaultModel()
+	run.ActiveModel = modelToUse
 	run.State = "working"
 	if automatic {
 		run.FailoverTimestamps = append(recent, now.Format(time.RFC3339Nano))
