@@ -5,6 +5,10 @@ provider "google" {
 }
 
 locals {
+  use_existing_vpc = var.existing_vpc_name != ""
+  network_name     = local.use_existing_vpc ? var.existing_vpc_name : google_compute_network.darkfactory[0].name
+  subnetwork_id    = local.use_existing_vpc ? "projects/${var.project_id}/regions/${var.region}/subnetworks/${var.existing_subnet_name}" : google_compute_subnetwork.darkfactory[0].id
+
   common_labels = {
     app         = "darkfactory"
     env         = var.environment
@@ -14,25 +18,59 @@ locals {
     managed_by  = "terraform"
     repo        = "darkfactory"
   }
+
+  obs_startup_script = <<-EOF
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p /usr/local/bin /var/lib/darkfactory-obs
+    if ! command -v tailscale >/dev/null 2>&1; then
+      curl -fsSL https://tailscale.com/install.sh | sh || true
+    fi
+    cat >/etc/systemd/system/darkfactory-obs.service <<'UNIT'
+    [Unit]
+    Description=darkfactory SRE Observability & Incident Hub
+    After=network-online.target tailscaled.service
+    Wants=network-online.target
+
+    [Service]
+    Type=simple
+    ExecStart=/usr/local/bin/df sre-hub --listen 0.0.0.0:8444 --lan --data-dir /var/lib/darkfactory-obs
+    Restart=always
+    RestartSec=5
+    NoNewPrivileges=true
+    ProtectSystem=strict
+    ReadWritePaths=/var/lib/darkfactory-obs
+
+    [Install]
+    WantedBy=multi-user.target
+    UNIT
+    systemctl daemon-reload
+    if [ -x /usr/local/bin/df ]; then
+      systemctl enable --now darkfactory-obs.service || true
+    fi
+  EOF
 }
 
 resource "google_compute_network" "darkfactory" {
+  count                   = local.use_existing_vpc ? 0 : 1
   name                    = "darkfactory-${var.environment}-vpc"
   auto_create_subnetworks = false
 }
 
 resource "google_compute_subnetwork" "darkfactory" {
+  count                    = local.use_existing_vpc ? 0 : 1
   name                     = "darkfactory-${var.environment}-subnet"
   region                   = var.region
-  network                  = google_compute_network.darkfactory.id
+  network                  = google_compute_network.darkfactory[0].id
   ip_cidr_range            = "10.42.0.0/24"
   private_ip_google_access = true
 }
 
 # Zero public inbound access: all SSH, HTTPS (Tailscale Serve), and Mosh traffic runs over Tailscale WireGuard.
 resource "google_compute_firewall" "deny_all_ingress" {
+  count     = local.use_existing_vpc ? 0 : 1
   name      = "darkfactory-${var.environment}-deny-all-ingress"
-  network   = google_compute_network.darkfactory.name
+  network   = google_compute_network.darkfactory[0].name
   direction = "INGRESS"
   priority  = 1000
 
@@ -43,26 +81,47 @@ resource "google_compute_firewall" "deny_all_ingress" {
   source_ranges = ["0.0.0.0/0"]
 }
 
+# Scoped Identity-Aware Proxy SSH rule for zero-public-IP bootstrap & binary deploys onto darkfactory-obs.
+resource "google_compute_firewall" "allow_iap_ssh_obs" {
+  count     = var.enable_sre_obs_plane && var.enable_iap_ssh_firewall ? 1 : 0
+  name      = "darkfactory-${var.environment}-allow-iap-ssh-obs"
+  network   = local.network_name
+  direction = "INGRESS"
+  priority  = 900
+
+  allow {
+    protocol = "tcp"
+    ports    = ["22"]
+  }
+
+  source_ranges = ["35.235.240.0/20"]
+  target_tags   = ["darkfactory-obs"]
+}
+
 resource "google_compute_router" "nat_router" {
+  count   = local.use_existing_vpc ? 0 : 1
   name    = "darkfactory-${var.environment}-router"
   region  = var.region
-  network = google_compute_network.darkfactory.id
+  network = google_compute_network.darkfactory[0].id
 }
 
 resource "google_compute_router_nat" "egress_nat" {
+  count                              = local.use_existing_vpc ? 0 : 1
   name                               = "darkfactory-${var.environment}-nat"
-  router                             = google_compute_router.nat_router.name
+  router                             = google_compute_router.nat_router[0].name
   region                             = var.region
   nat_ip_allocate_option             = "AUTO_ONLY"
   source_subnetwork_ip_ranges_to_nat = "ALL_SUBNETWORKS_ALL_IP_RANGES"
 }
 
 resource "google_service_account" "host" {
+  count        = var.enable_agent_host ? 1 : 0
   account_id   = "sa-darkfactory-host"
   display_name = "darkfactory remote agent host identity"
 }
 
 resource "google_service_account" "recorder" {
+  count        = var.enable_tsrecorder ? 1 : 0
   account_id   = "sa-darkfactory-recorder"
   display_name = "darkfactory Tailscale SSH tsrecorder identity"
 }
@@ -70,10 +129,11 @@ resource "google_service_account" "recorder" {
 resource "google_service_account" "obs" {
   count        = var.enable_sre_obs_plane ? 1 : 0
   account_id   = "sa-darkfactory-obs"
-  display_name = "darkfactory Stage 2 SRE Observability & Incident Triage identity"
+  display_name = "darkfactory SRE Observability & Incident Hub identity"
 }
 
 resource "google_compute_instance" "darkfactory_host" {
+  count        = var.enable_agent_host ? 1 : 0
   name         = "darkfactory-${var.environment}-host-01"
   machine_type = var.host_machine_type
   zone         = var.zone
@@ -89,12 +149,12 @@ resource "google_compute_instance" "darkfactory_host" {
   }
 
   network_interface {
-    subnetwork = google_compute_subnetwork.darkfactory.id
+    subnetwork = local.subnetwork_id
     # Intentionally NO access_config block: zero public IPv4 address.
   }
 
   service_account {
-    email  = google_service_account.host.email
+    email  = google_service_account.host[0].email
     scopes = ["https://www.googleapis.com/auth/logging.write", "https://www.googleapis.com/auth/monitoring.write"]
   }
 
@@ -111,6 +171,7 @@ resource "google_compute_instance" "darkfactory_host" {
 }
 
 resource "google_compute_instance" "tsrecorder" {
+  count        = var.enable_tsrecorder ? 1 : 0
   name         = "darkfactory-${var.environment}-tsrecorder"
   machine_type = var.recorder_machine_type
   zone         = var.zone
@@ -128,12 +189,12 @@ resource "google_compute_instance" "tsrecorder" {
   }
 
   network_interface {
-    subnetwork = google_compute_subnetwork.darkfactory.id
+    subnetwork = local.subnetwork_id
     # Intentionally NO access_config block: reached strictly over Tailscale mesh.
   }
 
   service_account {
-    email  = google_service_account.recorder.email
+    email  = google_service_account.recorder[0].email
     scopes = ["https://www.googleapis.com/auth/logging.write"]
   }
 
@@ -149,7 +210,7 @@ resource "google_compute_instance" "tsrecorder" {
   }
 }
 
-# Stage 2: Dedicated SRE Observability & Incident Plane (reached over Tailscale by group:sre via tag:darkfactory-obs).
+# Stage 2: Dedicated SRE Observability & Incident Hub (reached over Tailscale by group:sre via tag:darkfactory-obs).
 resource "google_compute_instance" "darkfactory_obs" {
   count        = var.enable_sre_obs_plane ? 1 : 0
   name         = "darkfactory-${var.environment}-obs-01"
@@ -163,13 +224,13 @@ resource "google_compute_instance" "darkfactory_obs" {
   boot_disk {
     initialize_params {
       image = "ubuntu-os-cloud/ubuntu-2404-lts-amd64"
-      size  = 150
+      size  = var.obs_disk_gb
       type  = "pd-balanced"
     }
   }
 
   network_interface {
-    subnetwork = google_compute_subnetwork.darkfactory.id
+    subnetwork = local.subnetwork_id
     # Intentionally NO access_config block: zero public IPv4 address.
   }
 
@@ -189,8 +250,10 @@ resource "google_compute_instance" "darkfactory_obs" {
     enable_integrity_monitoring = true
   }
 
+  metadata_startup_script = local.obs_startup_script
+
   metadata = {
-    enable-oslogin         = "FALSE"
+    enable-oslogin         = "TRUE"
     block-project-ssh-keys = "TRUE"
   }
 }

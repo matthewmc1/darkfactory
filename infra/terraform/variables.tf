@@ -1,5 +1,5 @@
 variable "project_id" {
-  description = "GCP project ID where the darkfactory host and tsrecorder VM are provisioned."
+  description = "GCP project ID where darkfactory resources are provisioned."
   type        = string
 }
 
@@ -21,16 +21,40 @@ variable "environment" {
   default     = "ops"
 }
 
-variable "host_machine_type" {
-  description = "Compute Engine machine type for the shared darkfactory agent host."
+variable "existing_vpc_name" {
+  description = "Optional existing VPC network name to attach VMs to (avoids creating a duplicate VPC/Cloud NAT)."
   type        = string
-  default     = "n2-standard-16"
+  default     = ""
+}
+
+variable "existing_subnet_name" {
+  description = "Optional existing subnetwork name inside existing_vpc_name."
+  type        = string
+  default     = ""
+}
+
+variable "enable_agent_host" {
+  description = "Provision the heavy remote Linux agent host VM (set false when running agents on a local/dedicated Mac)."
+  type        = bool
+  default     = true
+}
+
+variable "enable_tsrecorder" {
+  description = "Provision the dedicated Tailscale SSH tsrecorder VM."
+  type        = bool
+  default     = true
+}
+
+variable "host_machine_type" {
+  description = "Compute Engine machine type for the shared darkfactory agent host (when enable_agent_host = true)."
+  type        = string
+  default     = "e2-medium"
 }
 
 variable "host_disk_gb" {
-  description = "NVMe / SSD persistent boot disk size in GB for isolated worktrees and Rootless container layers."
+  description = "Persistent SSD boot disk size in GB for the remote agent host."
   type        = number
-  default     = 500
+  default     = 100
 }
 
 variable "recorder_machine_type" {
@@ -40,13 +64,25 @@ variable "recorder_machine_type" {
 }
 
 variable "enable_sre_obs_plane" {
-  description = "Provision a dedicated Stage 2 SRE Observability & Incident Triage VM scoped to Tailscale group:sre (tag:darkfactory-obs)."
+  description = "Provision the dedicated Stage 2 SRE Observability & Incident Hub VM (tag:darkfactory-obs)."
   type        = bool
   default     = true
 }
 
 variable "obs_machine_type" {
-  description = "Compute Engine machine type for the dedicated GCP SRE Observability & OTel Collector node."
+  description = "Compute Engine machine type for the dedicated GCP SRE Observability Hub."
   type        = string
-  default     = "e2-medium"
+  default     = "e2-small"
+}
+
+variable "obs_disk_gb" {
+  description = "Persistent boot disk size in GB for the SRE Observability Hub."
+  type        = number
+  default     = 50
+}
+
+variable "enable_iap_ssh_firewall" {
+  description = "Allow zero-public-IP Identity-Aware Proxy SSH (35.235.240.0/20) to darkfactory-obs for bootstrap deploys."
+  type        = bool
+  default     = true
 }
