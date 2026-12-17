@@ -24,6 +24,7 @@ import (
 	"github.com/matthewmc1/darkfactory/internal/auth"
 	"github.com/matthewmc1/darkfactory/internal/broker"
 	"github.com/matthewmc1/darkfactory/internal/config"
+	"github.com/matthewmc1/darkfactory/internal/factory"
 	"github.com/matthewmc1/darkfactory/internal/gateway"
 	"github.com/matthewmc1/darkfactory/internal/gitauth"
 	"github.com/matthewmc1/darkfactory/internal/harness"
@@ -38,7 +39,7 @@ import (
 	"github.com/matthewmc1/darkfactory/internal/watchdog"
 )
 
-var version = "0.7.0"
+var version = "0.8.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -84,6 +85,8 @@ func main() {
 		err = cmdServices(args)
 	case "ops":
 		err = cmdOps(args)
+	case "factory":
+		err = cmdFactory(args)
 	case "version", "--version", "-v":
 		fmt.Printf("darkfactory %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
 	case "help", "-h", "--help":
@@ -124,6 +127,7 @@ Engineer CLI (local or --remote https://<host>.<tailnet>.ts.net):
   df repo    list | add --name <org/repo> --path <dir> | remove --id <id>
   df services                                        Show live Rootless Compose previews & staging health
   df ops     status | awake <auto|always|off> | autopilot <on|off> | tick | test-alert
+  df factory status | tick | labels-init | objectives | plan | review-pr | approve-issue | sre-incidents | simulate-incident
 `)
 }
 
@@ -162,12 +166,14 @@ func cmdGateway(args []string) error {
 
 	ka := watchdog.NewKeepAwakeManager()
 	defer ka.Release()
+	factoryEng := factory.NewEngine(st, taskEng, dispatcher, 0)
 	srv := &gateway.Server{
 		Config:    cfg,
 		Store:     st,
 		Tasks:     taskEng,
 		Auth:      auth.NewTailscaleAuth(cfg, st),
 		KeepAwake: ka,
+		Factory:   factoryEng,
 		ResolveBroker: func(p auth.Principal) (broker.Broker, error) {
 			if p.BrokerSocket == "" {
 				return nil, fmt.Errorf("no broker socket configured for uid %d", p.UID)
@@ -416,6 +422,20 @@ func cmdDev(args []string) error {
 		seedChangeTrain(context.Background(), st)
 	}
 
+	factoryEng := factory.NewEngine(st, taskEng, dispatcher, uid)
+	if host, err := os.Hostname(); err == nil {
+		_, _ = st.UpsertWorkerNode(context.Background(), store.WorkerNode{
+			ID:           "local-" + strings.ToLower(strings.TrimSpace(host)),
+			Hostname:     host,
+			OS:           runtime.GOOS,
+			Arch:         runtime.GOARCH,
+			Capabilities: []string{"claude-max", "gemini-ultra", "tmux"},
+			MaxSlots:     3,
+			Status:       "online",
+		})
+	}
+	_, _ = factoryEng.ScanAllObjectives(context.Background(), "")
+
 	srv := &gateway.Server{
 		Config: cfg,
 		Store:  st,
@@ -433,6 +453,7 @@ func cmdDev(args []string) error {
 			return localBrk, nil
 		},
 		LocalBroker: localBrk,
+		Factory:     factoryEng,
 		Services:    services.NewCollector(st, cfg.StagingServices),
 		Notify:      dispatcher,
 	}
@@ -1466,6 +1487,96 @@ func cmdProject(args []string) error {
 		out, code, err = apiCall(http.MethodGet, base+"/api/v1/insights", nil)
 	default:
 		return fmt.Errorf("unknown project subcommand %q (expected list|new|sync-arch|insights)", sub)
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(out))
+	if code >= 300 {
+		return fmt.Errorf("HTTP %d", code)
+	}
+	return nil
+}
+
+func cmdFactory(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: df factory status | tick [--repo owner/repo] | labels-init --repo <owner/repo> | objectives | plan [--repo owner/repo] [--create] | review-pr --repo <owner/repo> --pr <num> | approve-issue --repo <owner/repo> --issue <num> | approve-pr --id <prr_id> | sre-incidents | simulate-incident --service <svc> --title <t>")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("factory "+sub, flag.ExitOnError)
+	remote := fs.String("remote", "", "darkfactory gateway URL")
+	repo := fs.String("repo", "", "GitHub owner/repo")
+	prNum := fs.Int("pr", 0, "GitHub PR number")
+	issueNum := fs.Int("issue", 0, "GitHub issue number")
+	id := fs.String("id", "", "PR review or incident ID")
+	createGH := fs.Bool("create", false, "create proposed tickets on GitHub (labeled needs-human)")
+	service := fs.String("service", "exotherm-web", "GCP/OTel service name for simulated incident")
+	severity := fs.String("severity", "P1", "incident severity (P0|P1|P2|P3)")
+	title := fs.String("title", "Cloud Run 5xx Error Spike", "simulated incident title")
+	_ = fs.Parse(args[1:])
+
+	base := apiBaseURL(*remote)
+	var (
+		out  []byte
+		code int
+		err  error
+	)
+	switch sub {
+	case "status":
+		out, code, err = apiCall(http.MethodGet, base+"/api/v1/factory/status", nil)
+	case "tick":
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/factory/tick", map[string]any{"repo": *repo})
+	case "labels-init":
+		if *repo == "" {
+			return fmt.Errorf("--repo owner/name is required")
+		}
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/factory/labels/init", map[string]any{"repo": *repo})
+	case "objectives":
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/factory/objectives/scan", map[string]any{"repo": *repo})
+	case "plan":
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/factory/planner/run", map[string]any{
+			"repo":          *repo,
+			"create_github": *createGH,
+		})
+	case "review-pr":
+		if *repo == "" || *prNum <= 0 {
+			return fmt.Errorf("--repo and --pr are required")
+		}
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/factory/prs/review", map[string]any{
+			"repo":      *repo,
+			"pr_number": *prNum,
+		})
+	case "approve-issue":
+		if *repo == "" || *issueNum <= 0 {
+			return fmt.Errorf("--repo and --issue are required")
+		}
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/factory/issues/approve-ai-ready", map[string]any{
+			"repo":         *repo,
+			"issue_number": *issueNum,
+		})
+	case "approve-pr":
+		if *id == "" {
+			return fmt.Errorf("--id <prr_...> is required")
+		}
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/factory/prs/"+*id+"/approve-merge", map[string]any{})
+	case "sre-incidents":
+		out, code, err = apiCall(http.MethodGet, base+"/api/v1/sre/incidents", nil)
+	case "simulate-incident":
+		out, code, err = apiCall(http.MethodPost, base+"/api/v1/sre/webhooks/gcp", map[string]any{
+			"incident": map[string]any{
+				"incident_id":    fmt.Sprintf("sim-%d", time.Now().Unix()),
+				"policy_name":    *title,
+				"condition_name": "Error rate exceeded SLO guardrail",
+				"severity":       *severity,
+				"summary":        fmt.Sprintf("Simulated GCP Cloud Monitoring alert on %s", *service),
+				"state":          "open",
+				"resource": map[string]any{
+					"labels": map[string]any{"service_name": *service},
+				},
+			},
+		})
+	default:
+		return fmt.Errorf("unknown factory subcommand %q", sub)
 	}
 	if err != nil {
 		return err

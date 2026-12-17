@@ -1,4 +1,4 @@
-import { Activity, Cpu, FolderGit2, GitMerge, Inbox, KanbanSquare, Plus, Rocket, Search, Server, X } from 'lucide-react';
+import { Activity, Cpu, FolderGit2, GitMerge, Inbox, KanbanSquare, Plus, Rocket, Search, Server, Target, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeUnit, FactoryProject, Run, ServiceStatus, TaskItem } from '../types';
 
@@ -10,7 +10,7 @@ interface CommandPaletteProps {
   services: ServiceStatus[];
   readOnly: boolean;
   onClose: () => void;
-  onNavigate: (tab: 'projects' | 'train' | 'inbox' | 'tasks' | 'sessions' | 'services' | 'ops') => void;
+  onNavigate: (tab: 'projects' | 'factory' | 'train' | 'inbox' | 'tasks' | 'sessions' | 'services' | 'ops') => void;
   onSelectTask: (taskId: string) => void;
   onSelectRun: (runId: string) => void;
   onNewProject: () => void;
@@ -58,6 +58,7 @@ export function CommandPalette({
   const items = useMemo<PaletteItem[]>(() => {
     const base: PaletteItem[] = [
       { id: 'nav-projects', section: 'Navigate', title: 'Go to Factory Projects & Oversight', icon: FolderGit2, action: () => { onNavigate('projects'); onClose(); } },
+      { id: 'nav-factory', section: 'Navigate', title: 'Go to Factory Loop, Objectives & SRE Plane', icon: Target, action: () => { onNavigate('factory'); onClose(); } },
       { id: 'nav-train', section: 'Navigate', title: 'Go to Speculative Merge Train (Change-ID Stacks)', icon: GitMerge, action: () => { onNavigate('train'); onClose(); } },
       { id: 'nav-tasks', section: 'Navigate', title: 'Go to Shared Agentic Tasks', icon: KanbanSquare, action: () => { onNavigate('tasks'); onClose(); } },
       { id: 'nav-sessions', section: 'Navigate', title: 'Go to Multi-Harness Sessions', icon: Cpu, action: () => { onNavigate('sessions'); onClose(); } },

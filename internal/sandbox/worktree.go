@@ -97,7 +97,10 @@ func CreateWIPCheckpoint(ctx context.Context, worktreePath, fromRunner, toRunner
 	}
 	msg := fmt.Sprintf("wip(df): checkpoint [%s->%s] %s", fromRunner, toRunner, time.Now().UTC().Format(time.RFC3339))
 	if _, err := runGit(ctx, worktreePath, "commit", "--no-verify", "-m", msg); err != nil {
-		return "", false, err
+		// Fresh headless Linux hosts & CI runners may lack global git user.name/email; fall back cleanly.
+		if _, err2 := runGit(ctx, worktreePath, "-c", "user.name=darkfactory", "-c", "user.email=darkfactory@local.invalid", "commit", "--no-verify", "-m", msg); err2 != nil {
+			return "", false, err
+		}
 	}
 	sha, err := runGit(ctx, worktreePath, "rev-parse", "--short", "HEAD")
 	return strings.TrimSpace(sha), true, err

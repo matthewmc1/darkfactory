@@ -14,6 +14,7 @@ import {
   Server,
   ShieldCheck,
   Sun,
+  Target,
   Wifi,
   WifiOff,
 } from 'lucide-react';
@@ -29,6 +30,7 @@ import type {
   ChangeUnit,
   ControlEvent,
   FactoryProject,
+  FactoryStatusResponse,
   HarnessCatalog,
   MeResponse,
   MergeBatch,
@@ -41,6 +43,7 @@ import type {
   TaskItem,
 } from './types';
 import { ChangesView } from './views/ChangesView';
+import { FactoryLoopView } from './views/FactoryLoopView';
 import { InboxView } from './views/InboxView';
 import { OpsView } from './views/OpsView';
 import { ProjectsView } from './views/ProjectsView';
@@ -49,7 +52,7 @@ import { SessionDetailView } from './views/SessionDetailView';
 import { SessionsView } from './views/SessionsView';
 import { TasksBoardView } from './views/TasksBoardView';
 
-type TabKey = 'projects' | 'train' | 'tasks' | 'sessions' | 'services' | 'ops' | 'inbox';
+type TabKey = 'projects' | 'factory' | 'train' | 'tasks' | 'sessions' | 'services' | 'ops' | 'inbox';
 
 export function App() {
   const [tab, setTab] = useState<TabKey>('projects');
@@ -80,6 +83,7 @@ export function App() {
   const [rollouts, setRollouts] = useState<Rollout[]>([]);
   const [rolloutEvents, setRolloutEvents] = useState<RolloutEvent[]>([]);
   const [opsStatus, setOpsStatus] = useState<OpsStatusResponse | null>(null);
+  const [factoryStatus, setFactoryStatus] = useState<FactoryStatusResponse | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [pushState, setPushState] = useState<'idle' | 'enabled' | 'unsupported'>('idle');
   const lastEventIdRef = useRef<number>(0);
@@ -101,6 +105,7 @@ export function App() {
         rolloutsData,
         timelineData,
         opsData,
+        factoryData,
       ] = await Promise.all([
         api.me(),
         api.listProjects().catch(() => [] as FactoryProject[]),
@@ -116,6 +121,7 @@ export function App() {
         api.listRollouts().catch(() => [] as Rollout[]),
         api.listRolloutTimeline().catch(() => [] as RolloutEvent[]),
         api.getOpsStatus().catch(() => null),
+        api.getFactoryStatus().catch(() => null),
       ]);
       setMe(meData);
       setProjects(projectsData);
@@ -131,6 +137,7 @@ export function App() {
       setRollouts(rolloutsData);
       setRolloutEvents(timelineData);
       if (opsData) setOpsStatus(opsData);
+      if (factoryData) setFactoryStatus(factoryData);
     } catch {
       // Views show specific operational errors on interaction.
     }
@@ -280,8 +287,13 @@ export function App() {
     (c) => c.train_state === 'queued' || c.train_state === 'needs_architect',
   ).length;
 
+  const factoryAttentionCount = factoryStatus
+    ? factoryStatus.funnel.escalated_prs + factoryStatus.funnel.open_incidents + factoryStatus.funnel.needs_human_issues
+    : 0;
+
   const navItems: Array<{ key: TabKey; label: string; mobileLabel: string; icon: typeof Inbox; badge?: number }> = [
     { key: 'projects', label: 'Projects', mobileLabel: 'Projects', icon: FolderGit2, badge: scopedProjects.length },
+    { key: 'factory', label: 'Factory Loop & SRE', mobileLabel: 'Loop', icon: Target, badge: factoryAttentionCount },
     { key: 'train', label: 'Merge Train', mobileLabel: 'Train', icon: GitMerge, badge: trainQueuedCount },
     { key: 'tasks', label: 'Tasks', mobileLabel: 'Tasks', icon: KanbanSquare, badge: scopedTasks.filter((t) => t.status === 'planned').length },
     { key: 'sessions', label: 'Sessions', mobileLabel: 'Sessions', icon: Cpu, badge: scopedRuns.filter((r) => r.state === 'working').length },
@@ -586,6 +598,15 @@ export function App() {
               onOpenInbox={() => setTab('inbox')}
               onOpenServices={() => setTab('services')}
               onOpenTrain={() => setTab('train')}
+            />
+          )}
+
+          {tab === 'factory' && (
+            <FactoryLoopView
+              status={factoryStatus}
+              projects={scopedProjects}
+              readOnly={Boolean(readOnly)}
+              onRefresh={() => void refreshAll()}
             />
           )}
 

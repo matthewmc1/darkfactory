@@ -1,0 +1,1065 @@
+package factory
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/matthewmc1/darkfactory/internal/harness"
+	"github.com/matthewmc1/darkfactory/internal/notify"
+	"github.com/matthewmc1/darkfactory/internal/store"
+	"github.com/matthewmc1/darkfactory/internal/tasks"
+)
+
+const (
+	LabelNeedsHuman   = "needs-human"
+	LabelAIReady      = "ai-ready"
+	LabelAIInProgress = "ai-in-progress"
+	LabelAIReview     = "ai-review"
+	LabelIncident     = "incident"
+)
+
+// StandardLabelSpec defines the factory label contract synced onto managed repositories.
+type StandardLabelSpec struct {
+	Name        string
+	Color       string
+	Description string
+}
+
+var StandardFactoryLabels = []StandardLabelSpec{
+	{Name: LabelNeedsHuman, Color: "D93F0B", Description: "Awaiting human decision, approval, or high-risk PR review"},
+	{Name: LabelAIReady, Color: "0E8A16", Description: "Human-approved ticket cleared for autonomous darkfactory agent pickup"},
+	{Name: LabelAIInProgress, Color: "1D76DB", Description: "Actively claimed by a darkfactory worker with atomic scope locks"},
+	{Name: LabelAIReview, Color: "5319E7", Description: "PR open and undergoing CI + cross-harness adversarial review"},
+	{Name: "risk:low", Color: "0E8A16", Description: "Low risk (eligible for auto-merge when CI + adversarial review pass)"},
+	{Name: "risk:medium", Color: "FBCA04", Description: "Medium risk — requires direct human review before merge"},
+	{Name: "risk:high", Color: "B60205", Description: "High risk — hard-gated by static floor or adversarial review"},
+	{Name: LabelIncident, Color: "B60205", Description: "Observability / SRE production or staging incident"},
+	{Name: "workstream:product", Color: "0052CC", Description: "Product feature & UX workstream"},
+	{Name: "workstream:platform", Color: "006B75", Description: "Shared platform, CI/CD, and architecture workstream"},
+	{Name: "workstream:sre", Color: "D93F0B", Description: "Reliability, observability, SLO & incident triage workstream"},
+	{Name: "workstream:growth", Color: "C2E0C6", Description: "Onboarding funnel, SEO, content & marketing workstream"},
+}
+
+// GitHubIssue represents an open issue returned by GitHub.
+type GitHubIssue struct {
+	Number int      `json:"number"`
+	Title  string   `json:"title"`
+	Body   string   `json:"body"`
+	URL    string   `json:"url"`
+	State  string   `json:"state"`
+	Labels []string `json:"labels"`
+}
+
+// GitHubPR represents an open pull request returned by GitHub.
+type GitHubPR struct {
+	Number       int      `json:"number"`
+	Title        string   `json:"title"`
+	Body         string   `json:"body"`
+	URL          string   `json:"url"`
+	Branch       string   `json:"branch"`
+	HeadSHA      string   `json:"head_sha"`
+	Labels       []string `json:"labels"`
+	FilesChanged int      `json:"files_changed"`
+	LinesChanged int      `json:"lines_changed"`
+	TouchedPaths []string `json:"touched_paths"`
+	CIStatus     string   `json:"ci_status"` // passing | failing | pending
+	Draft        bool     `json:"draft"`
+}
+
+// GitHubClient abstracts gh CLI (Stage 1) and GitHub App REST/GraphQL webhooks (Stage 2).
+type GitHubClient interface {
+	EnsureStandardLabels(ctx context.Context, repo string) error
+	ListOpenIssues(ctx context.Context, repo string) ([]GitHubIssue, error)
+	CreateIssue(ctx context.Context, repo, title, body string, labels []string) (int, string, error)
+	EditIssueLabels(ctx context.Context, repo string, number int, add, remove []string) error
+	ListOpenPRs(ctx context.Context, repo string) ([]GitHubPR, error)
+	GetPRDiff(ctx context.Context, repo string, number int) (string, error)
+	CommentPR(ctx context.Context, repo string, number int, body string) error
+	EditPRLabels(ctx context.Context, repo string, number int, add, remove []string) error
+	SquashMergePR(ctx context.Context, repo string, number int, subject string) error
+	CheckProjectV2Scope(ctx context.Context) (bool, string)
+	MirrorToProjectV2(ctx context.Context, owner string, projectNumber int, contentURL string) error
+}
+
+// GHCLIClient implements GitHubClient via the authenticated `gh` CLI binary.
+type GHCLIClient struct{}
+
+func (c *GHCLIClient) ghBin() (string, error) {
+	bin := harness.ResolveBinary("gh", "")
+	if bin == "" {
+		return "", fmt.Errorf("gh CLI not found in PATH")
+	}
+	return bin, nil
+}
+
+func (c *GHCLIClient) runGH(ctx context.Context, args ...string) ([]byte, error) {
+	bin, err := c.ghBin()
+	if err != nil {
+		return nil, err
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, bin, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("gh %s failed: %w: %s", strings.Join(args[:minInt(len(args), 3)], " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
+func (c *GHCLIClient) EnsureStandardLabels(ctx context.Context, repo string) error {
+	for _, spec := range StandardFactoryLabels {
+		if _, err := c.runGH(ctx, "label", "create", spec.Name,
+			"--repo", repo,
+			"--color", spec.Color,
+			"--description", spec.Description,
+			"--force"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *GHCLIClient) ListOpenIssues(ctx context.Context, repo string) ([]GitHubIssue, error) {
+	out, err := c.runGH(ctx, "issue", "list",
+		"--repo", repo,
+		"--state", "open",
+		"--limit", "100",
+		"--json", "number,title,body,url,state,labels")
+	if err != nil {
+		return nil, err
+	}
+	var raw []struct {
+		Number int    `json:"number"`
+		Title  string `json:"title"`
+		Body   string `json:"body"`
+		URL    string `json:"url"`
+		State  string `json:"state"`
+		Labels []struct {
+			Name string `json:"name"`
+		} `json:"labels"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		return nil, err
+	}
+	res := make([]GitHubIssue, 0, len(raw))
+	for _, r := range raw {
+		labels := make([]string, 0, len(r.Labels))
+		for _, l := range r.Labels {
+			labels = append(labels, l.Name)
+		}
+		res = append(res, GitHubIssue{
+			Number: r.Number,
+			Title:  r.Title,
+			Body:   r.Body,
+			URL:    r.URL,
+			State:  strings.ToLower(r.State),
+			Labels: labels,
+		})
+	}
+	return res, nil
+}
+
+var issueNumberTailRe = regexp.MustCompile(`/issues/(\d+)$`)
+
+func (c *GHCLIClient) CreateIssue(ctx context.Context, repo, title, body string, labels []string) (int, string, error) {
+	args := []string{"issue", "create", "--repo", repo, "--title", title, "--body", body}
+	for _, l := range labels {
+		if strings.TrimSpace(l) != "" {
+			args = append(args, "--label", strings.TrimSpace(l))
+		}
+	}
+	out, err := c.runGH(ctx, args...)
+	if err != nil {
+		return 0, "", err
+	}
+	url := strings.TrimSpace(string(out))
+	num := 0
+	if m := issueNumberTailRe.FindStringSubmatch(url); len(m) == 2 {
+		num, _ = strconv.Atoi(m[1])
+	}
+	return num, url, nil
+}
+
+func (c *GHCLIClient) EditIssueLabels(ctx context.Context, repo string, number int, add, remove []string) error {
+	args := []string{"issue", "edit", strconv.Itoa(number), "--repo", repo}
+	for _, l := range add {
+		if strings.TrimSpace(l) != "" {
+			args = append(args, "--add-label", strings.TrimSpace(l))
+		}
+	}
+	for _, l := range remove {
+		if strings.TrimSpace(l) != "" {
+			args = append(args, "--remove-label", strings.TrimSpace(l))
+		}
+	}
+	if len(args) == 5 {
+		return nil
+	}
+	_, err := c.runGH(ctx, args...)
+	return err
+}
+
+func (c *GHCLIClient) ListOpenPRs(ctx context.Context, repo string) ([]GitHubPR, error) {
+	out, err := c.runGH(ctx, "pr", "list",
+		"--repo", repo,
+		"--state", "open",
+		"--limit", "50",
+		"--json", "number,title,body,url,headRefName,headRefOid,labels,files,additions,deletions,statusCheckRollup,isDraft")
+	if err != nil {
+		return nil, err
+	}
+	var raw []struct {
+		Number      int    `json:"number"`
+		Title       string `json:"title"`
+		Body        string `json:"body"`
+		URL         string `json:"url"`
+		HeadRefName string `json:"headRefName"`
+		HeadRefOid  string `json:"headRefOid"`
+		Additions   int    `json:"additions"`
+		Deletions   int    `json:"deletions"`
+		IsDraft     bool   `json:"isDraft"`
+		Labels      []struct {
+			Name string `json:"name"`
+		} `json:"labels"`
+		Files []struct {
+			Path string `json:"path"`
+		} `json:"files"`
+		StatusCheckRollup []struct {
+			Conclusion string `json:"conclusion"`
+			Status     string `json:"status"`
+			State      string `json:"state"`
+		} `json:"statusCheckRollup"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		return nil, err
+	}
+	res := make([]GitHubPR, 0, len(raw))
+	for _, r := range raw {
+		labels := make([]string, 0, len(r.Labels))
+		for _, l := range r.Labels {
+			labels = append(labels, l.Name)
+		}
+		paths := make([]string, 0, len(r.Files))
+		for _, f := range r.Files {
+			paths = append(paths, f.Path)
+		}
+		ci := computeRollupStatus(r.StatusCheckRollup)
+		res = append(res, GitHubPR{
+			Number:       r.Number,
+			Title:        r.Title,
+			Body:         r.Body,
+			URL:          r.URL,
+			Branch:       r.HeadRefName,
+			HeadSHA:      r.HeadRefOid,
+			Labels:       labels,
+			FilesChanged: len(paths),
+			LinesChanged: r.Additions + r.Deletions,
+			TouchedPaths: paths,
+			CIStatus:     ci,
+			Draft:        r.IsDraft,
+		})
+	}
+	return res, nil
+}
+
+func computeRollupStatus(checks []struct {
+	Conclusion string `json:"conclusion"`
+	Status     string `json:"status"`
+	State      string `json:"state"`
+}) string {
+	if len(checks) == 0 {
+		return "passing" // repos without configured status checks report empty rollup
+	}
+	hasPending := false
+	for _, chk := range checks {
+		conc := strings.ToUpper(strings.TrimSpace(chk.Conclusion))
+		st := strings.ToUpper(strings.TrimSpace(chk.Status))
+		legacy := strings.ToUpper(strings.TrimSpace(chk.State))
+		if conc == "FAILURE" || conc == "TIMED_OUT" || conc == "CANCELLED" || conc == "ACTION_REQUIRED" || legacy == "FAILURE" || legacy == "ERROR" {
+			return "failing"
+		}
+		if (st != "" && st != "COMPLETED") || legacy == "PENDING" || (conc == "" && legacy == "") {
+			hasPending = true
+		}
+	}
+	if hasPending {
+		return "pending"
+	}
+	return "passing"
+}
+
+func (c *GHCLIClient) GetPRDiff(ctx context.Context, repo string, number int) (string, error) {
+	out, err := c.runGH(ctx, "pr", "diff", strconv.Itoa(number), "--repo", repo)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+func (c *GHCLIClient) CommentPR(ctx context.Context, repo string, number int, body string) error {
+	_, err := c.runGH(ctx, "pr", "comment", strconv.Itoa(number), "--repo", repo, "--body", body)
+	return err
+}
+
+func (c *GHCLIClient) EditPRLabels(ctx context.Context, repo string, number int, add, remove []string) error {
+	args := []string{"pr", "edit", strconv.Itoa(number), "--repo", repo}
+	for _, l := range add {
+		if strings.TrimSpace(l) != "" {
+			args = append(args, "--add-label", strings.TrimSpace(l))
+		}
+	}
+	for _, l := range remove {
+		if strings.TrimSpace(l) != "" {
+			args = append(args, "--remove-label", strings.TrimSpace(l))
+		}
+	}
+	if len(args) == 5 {
+		return nil
+	}
+	_, err := c.runGH(ctx, args...)
+	return err
+}
+
+func (c *GHCLIClient) SquashMergePR(ctx context.Context, repo string, number int, subject string) error {
+	args := []string{"pr", "merge", strconv.Itoa(number), "--repo", repo, "--squash", "--delete-branch"}
+	if strings.TrimSpace(subject) != "" {
+		args = append(args, "--subject", strings.TrimSpace(subject))
+	}
+	_, err := c.runGH(ctx, args...)
+	return err
+}
+
+func (c *GHCLIClient) CheckProjectV2Scope(ctx context.Context) (bool, string) {
+	out, err := c.runGH(ctx, "auth", "status")
+	if err != nil {
+		return false, "gh CLI not authenticated (`gh auth login`)"
+	}
+	s := string(out)
+	if strings.Contains(s, "project") {
+		return true, "GitHub Project v2 scope active"
+	}
+	return false, "Project v2 mirror ready once granted: run `gh auth refresh -s project`"
+}
+
+func (c *GHCLIClient) MirrorToProjectV2(ctx context.Context, owner string, projectNumber int, contentURL string) error {
+	if strings.TrimSpace(owner) == "" || projectNumber <= 0 || strings.TrimSpace(contentURL) == "" {
+		return nil
+	}
+	ok, _ := c.CheckProjectV2Scope(ctx)
+	if !ok {
+		return nil
+	}
+	_, err := c.runGH(ctx, "project", "item-add", strconv.Itoa(projectNumber), "--owner", owner, "--url", contentURL)
+	return err
+}
+
+// Engine orchestrates the continuous GitHub ai-ready -> PR -> adversarial risk review -> merge/escalate loop,
+// per-app Objective Function scanning/planning, SRE incident triage, and Worker job queuing.
+type Engine struct {
+	Store    *store.Store
+	Tasks    *tasks.Engine
+	GitHub   GitHubClient
+	Reviewer AdversarialReviewer
+	Notify   *notify.Dispatcher
+	OwnerUID int
+}
+
+// LoopTickReport summarizes a single deterministic factory loop pass.
+type LoopTickReport struct {
+	TickAt            string   `json:"tick_at"`
+	ObjectivesScanned int      `json:"objectives_scanned"`
+	AIReadyQueued     []string `json:"ai_ready_queued"`
+	PRsReviewed       []string `json:"prs_reviewed"`
+	PRsAutoMerged     []string `json:"prs_auto_merged"`
+	PRsEscalated      []string `json:"prs_escalated"`
+	Errors            []string `json:"errors"`
+}
+
+func NewEngine(st *store.Store, taskEng *tasks.Engine, notif *notify.Dispatcher, ownerUID int) *Engine {
+	return &Engine{
+		Store:    st,
+		Tasks:    taskEng,
+		GitHub:   &GHCLIClient{},
+		Reviewer: &CLIAdversarialReviewer{Store: st},
+		Notify:   notif,
+		OwnerUID: ownerUID,
+	}
+}
+
+func (e *Engine) gh() GitHubClient {
+	if e.GitHub == nil {
+		e.GitHub = &GHCLIClient{}
+	}
+	return e.GitHub
+}
+
+func (e *Engine) reviewer() AdversarialReviewer {
+	if e.Reviewer == nil {
+		e.Reviewer = &CLIAdversarialReviewer{Store: e.Store}
+	}
+	return e.Reviewer
+}
+
+// ScanAllObjectives refreshes `apps/*/objective.yaml` for all registered repositories (or one filter repo).
+func (e *Engine) ScanAllObjectives(ctx context.Context, repoFilter string) ([]store.AppObjective, error) {
+	if e.Store == nil {
+		return nil, nil
+	}
+	repos, err := e.Store.ListRepos(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range repos {
+		if repoFilter != "" && r.Name != repoFilter {
+			continue
+		}
+		if r.LocalPath == "" {
+			continue
+		}
+		objs, err := ScanRepoObjectives(r.Name, r.LocalPath)
+		if err != nil {
+			continue
+		}
+		for _, o := range objs {
+			_, _ = e.Store.UpsertAppObjective(ctx, o)
+		}
+	}
+	return e.Store.ListAppObjectives(ctx, repoFilter)
+}
+
+// Tick executes one end-to-end pass of the continuous GitHub -> Workstream -> Adversarial Review -> Merge loop.
+func (e *Engine) Tick(ctx context.Context, repoFilter string) LoopTickReport {
+	rep := LoopTickReport{
+		TickAt:        store.NowUTC(),
+		AIReadyQueued: []string{},
+		PRsReviewed:   []string{},
+		PRsAutoMerged: []string{},
+		PRsEscalated:  []string{},
+		Errors:        []string{},
+	}
+	if e.Store == nil {
+		return rep
+	}
+
+	cfg, err := e.Store.GetFactoryLoopConfig(ctx)
+	if err != nil {
+		rep.Errors = append(rep.Errors, "load config: "+err.Error())
+		return rep
+	}
+
+	objs, _ := e.ScanAllObjectives(ctx, repoFilter)
+	rep.ObjectivesScanned = len(objs)
+
+	repos, err := e.Store.ListRepos(ctx)
+	if err != nil {
+		rep.Errors = append(rep.Errors, "list repos: "+err.Error())
+		return rep
+	}
+
+	for _, repo := range repos {
+		if repoFilter != "" && repo.Name != repoFilter {
+			continue
+		}
+		if !strings.Contains(repo.Name, "/") {
+			continue
+		}
+		if strings.HasPrefix(repo.Name, "org/") {
+			continue // skip seeded demo placeholder repos
+		}
+
+		// 1. Poll GitHub issues & queue `ai-ready` items into tasks + WorkerJobs.
+		issues, err := e.gh().ListOpenIssues(ctx, repo.Name)
+		if err != nil {
+			rep.Errors = append(rep.Errors, fmt.Sprintf("%s issues: %v", repo.Name, err))
+		} else {
+			e.syncRepoIssues(ctx, cfg, repo, issues, &rep)
+		}
+
+		// 2. Poll open GitHub PRs, run static floor + cross-harness adversarial review, auto-merge low risk or escalate medium/high.
+		prs, err := e.gh().ListOpenPRs(ctx, repo.Name)
+		if err != nil {
+			rep.Errors = append(rep.Errors, fmt.Sprintf("%s prs: %v", repo.Name, err))
+		} else {
+			for _, pr := range prs {
+				if pr.Draft {
+					continue
+				}
+				e.processOpenPR(ctx, cfg, repo, pr, &rep)
+			}
+		}
+	}
+
+	return rep
+}
+
+func (e *Engine) syncRepoIssues(ctx context.Context, cfg store.FactoryLoopConfig, repo store.RegisteredRepo, issues []GitHubIssue, rep *LoopTickReport) {
+	existingJobs, _ := e.Store.ListWorkerJobs(ctx, "", 200)
+	activeJobByIssue := map[string]bool{}
+	for _, j := range existingJobs {
+		if j.GitHubIssueNumber > 0 && j.Status != "failed" {
+			activeJobByIssue[fmt.Sprintf("%s#%d", j.RepoName, j.GitHubIssueNumber)] = true
+		}
+	}
+
+	for _, iss := range issues {
+		key := fmt.Sprintf("%s#%d", repo.Name, iss.Number)
+		appName := extractPrefixedLabel(iss.Labels, "app:")
+		ws := extractPrefixedLabel(iss.Labels, "workstream:")
+		if ws == "" {
+			ws = "product"
+		}
+		priority := 1
+		if hasLabel(iss.Labels, LabelIncident) || hasLabel(iss.Labels, "priority:p0") {
+			priority = 0
+		}
+
+		_ = e.Store.UpsertProjectIssue(ctx, &store.ProjectIssue{
+			RepoID:       repo.ID,
+			RepoName:     repo.Name,
+			Source:       "github",
+			GitHubNumber: iss.Number,
+			Title:        iss.Title,
+			BodyMarkdown: iss.Body,
+			HTMLURL:      iss.URL,
+			State:        iss.State,
+			Priority:     priority,
+			Labels:       iss.Labels,
+		})
+
+		// Only enqueue issues explicitly labeled `ai-ready` and NOT gated by `needs-human` or already `ai-in-progress`.
+		if !hasLabel(iss.Labels, LabelAIReady) || hasLabel(iss.Labels, LabelNeedsHuman) || hasLabel(iss.Labels, LabelAIInProgress) {
+			continue
+		}
+		if activeJobByIssue[key] {
+			continue
+		}
+
+		taskID := fmt.Sprintf("GH-%d", iss.Number)
+		scopePath := fmt.Sprintf("%s:**", repo.Name)
+		if appName != "" {
+			scopePath = fmt.Sprintf("%s:apps/%s/**", repo.Name, appName)
+		}
+		prompt := iss.Body
+		if appName != "" {
+			if obj, err := e.Store.GetAppObjective(ctx, repo.Name, appName); err == nil {
+				prompt = FormatObjectiveContext(obj) + "\n---\n" + iss.Body
+			}
+		}
+
+		if e.Tasks != nil {
+			if _, err := e.Tasks.GetTask(ctx, taskID); err != nil {
+				_, _ = e.Tasks.CreateTask(ctx, tasks.Caller{UID: e.OwnerUID, Login: "github-loop"}, tasks.CreateTaskReq{
+					ID:                taskID,
+					Repo:              repo.Name,
+					Title:             iss.Title,
+					SpecMarkdown:      prompt,
+					Priority:          priority,
+					Labels:            append([]string{LabelAIReady, "workstream:" + ws}, iss.Labels...),
+					ScopePaths:        []string{scopePath},
+					GitHubIssueNumber: iss.Number,
+					GitHubIssueURL:    iss.URL,
+				})
+			}
+		}
+
+		job, err := e.Store.EnqueueWorkerJob(ctx, store.WorkerJob{
+			RepoName:          repo.Name,
+			TaskID:            taskID,
+			GitHubIssueNumber: iss.Number,
+			AppName:           appName,
+			Workstream:        ws,
+			Title:             iss.Title,
+			Prompt:            prompt,
+			ScopePaths:        []string{scopePath},
+			Status:            "queued",
+		})
+		if err == nil {
+			activeJobByIssue[key] = true
+			rep.AIReadyQueued = append(rep.AIReadyQueued, fmt.Sprintf("%s#%d (%s)", repo.Name, iss.Number, job.ID))
+			_, _ = e.Store.RecordWatchdogEvent(ctx, store.WatchdogEvent{
+				Kind:     "factory_ai_ready",
+				Severity: "info",
+				Repo:     repo.Name,
+				Summary:  fmt.Sprintf("Queued ai-ready issue #%d (%s) as worker job %s", iss.Number, iss.Title, job.ID),
+			})
+			_ = e.gh().MirrorToProjectV2(ctx, cfg.GitHubProjectOwner, cfg.GitHubProjectNumber, iss.URL)
+		}
+	}
+}
+
+func (e *Engine) processOpenPR(ctx context.Context, cfg store.FactoryLoopConfig, repo store.RegisteredRepo, pr GitHubPR, rep *LoopTickReport) {
+	existing, hasExisting := e.Store.GetPRReviewByNumber(ctx, repo.Name, pr.Number)
+	if hasExisting == nil && (existing.State == "auto_merged" || existing.State == "approved_merged" || existing.State == "closed") {
+		return
+	}
+
+	appName := extractPrefixedLabel(pr.Labels, "app:")
+	ws := extractPrefixedLabel(pr.Labels, "workstream:")
+	if ws == "" {
+		ws = "product"
+	}
+
+	extraSensitive := append([]string{}, cfg.ExtraSensitivePaths...)
+	appDailyCap := 0
+	objectiveContext := ""
+	if appName != "" {
+		if obj, err := e.Store.GetAppObjective(ctx, repo.Name, appName); err == nil {
+			extraSensitive = append(extraSensitive, obj.RiskOverrides.ExtraSensitivePaths...)
+			appDailyCap = obj.RiskOverrides.AutoMergeDailyCap
+			objectiveContext = FormatObjectiveContext(obj)
+		}
+	}
+	if pm, ok := LoadPortfolioManifest(repo.LocalPath); ok && len(pm.SensitiveGlobs) > 0 {
+		extraSensitive = append(extraSensitive, pm.SensitiveGlobs...)
+	}
+
+	staticRes := EvaluateStaticRiskFloor(pr.TouchedPaths, pr.FilesChanged, pr.LinesChanged, extraSensitive)
+	if appName == "" && len(staticRes.TouchedApps) == 1 {
+		appName = staticRes.TouchedApps[0]
+		if obj, err := e.Store.GetAppObjective(ctx, repo.Name, appName); err == nil {
+			extraSensitive = append(extraSensitive, obj.RiskOverrides.ExtraSensitivePaths...)
+			appDailyCap = obj.RiskOverrides.AutoMergeDailyCap
+			objectiveContext = FormatObjectiveContext(obj)
+			staticRes = EvaluateStaticRiskFloor(pr.TouchedPaths, pr.FilesChanged, pr.LinesChanged, extraSensitive)
+		}
+	}
+
+	builderRunner := inferBuilderRunner(pr)
+	record := store.PRReview{
+		RepoName:        repo.Name,
+		PRNumber:        pr.Number,
+		PRURL:           pr.URL,
+		Title:           pr.Title,
+		Branch:          pr.Branch,
+		HeadSHA:         pr.HeadSHA,
+		AppName:         appName,
+		Workstream:      ws,
+		BuilderRunner:   builderRunner,
+		FilesChanged:    pr.FilesChanged,
+		LinesChanged:    pr.LinesChanged,
+		TouchedPaths:    pr.TouchedPaths,
+		StaticRiskFloor: staticRes.Floor,
+		StaticReasons:   staticRes.Reasons,
+		CIStatus:        pr.CIStatus,
+		State:           "pending_review",
+	}
+	if hasExisting == nil {
+		record.ID = existing.ID
+		record.IssueNumber = existing.IssueNumber
+		record.TaskID = existing.TaskID
+		record.ReviewerRunner = existing.ReviewerRunner
+		record.AIRiskLevel = existing.AIRiskLevel
+		record.AIVerdict = existing.AIVerdict
+		record.ObjectiveScore = existing.ObjectiveScore
+		record.Findings = existing.Findings
+		record.ReviewSummary = existing.ReviewSummary
+		record.CIRetryCount = existing.CIRetryCount
+		record.ApprovalID = existing.ApprovalID
+		record.State = existing.State
+	}
+
+	// Run fresh cross-harness adversarial review when new PR or HeadSHA updated or still pending.
+	needReview := hasExisting != nil || existing.HeadSHA != pr.HeadSHA || record.AIVerdict == "" || record.AIVerdict == "pending"
+	if needReview {
+		diffText, _ := e.gh().GetPRDiff(ctx, repo.Name, pr.Number)
+		res, err := e.reviewer().ReviewPR(ctx, AdversarialReviewRequest{
+			RepoName:         repo.Name,
+			PRNumber:         pr.Number,
+			Title:            pr.Title,
+			Branch:           pr.Branch,
+			HeadSHA:          pr.HeadSHA,
+			BuilderRunner:    builderRunner,
+			TouchedPaths:     pr.TouchedPaths,
+			DiffExcerpt:      diffText,
+			StaticFloor:      staticRes,
+			ObjectiveContext: objectiveContext,
+		})
+		if err != nil {
+			record.ReviewerRunner = PickAdversarialRunner(builderRunner)
+			record.AIRiskLevel = RiskMedium
+			record.AIVerdict = "needs_human"
+			record.ReviewSummary = fmt.Sprintf("Adversarial review error (%v) — escalated to human.", err)
+		} else {
+			record.ReviewerRunner = res.ReviewerRunner
+			record.AIRiskLevel = res.RiskLevel
+			record.AIVerdict = res.Verdict
+			record.ObjectiveScore = res.ObjectiveScore
+			record.Findings = res.Findings
+			record.ReviewSummary = res.Summary
+		}
+		rep.PRsReviewed = append(rep.PRsReviewed, fmt.Sprintf("%s#%d", repo.Name, pr.Number))
+	}
+
+	if pr.CIStatus == "failing" && hasExisting == nil && existing.HeadSHA != pr.HeadSHA {
+		record.CIRetryCount++
+	}
+
+	autoMergedToday, _ := e.Store.CountAutoMergedToday(ctx, repo.Name)
+	disp := DecidePRDisposition(record, cfg, autoMergedToday, appDailyCap)
+	record.EffectiveRisk = disp.EffectiveRisk
+
+	// Post structured comment on GitHub when a new review ran.
+	if needReview {
+		comment := FormatPRReviewComment(record, disp)
+		_ = e.gh().CommentPR(ctx, repo.Name, pr.Number, comment)
+		riskAdd := []string{LabelAIReview, "risk:" + disp.EffectiveRisk}
+		riskRemove := otherRiskLabels(disp.EffectiveRisk)
+		_ = e.gh().EditPRLabels(ctx, repo.Name, pr.Number, riskAdd, riskRemove)
+	}
+
+	switch disp.Action {
+	case "auto_merge":
+		if err := e.gh().SquashMergePR(ctx, repo.Name, pr.Number, fmt.Sprintf("%s (#%d)", pr.Title, pr.Number)); err != nil {
+			record.State = "escalated_human"
+			record.ReviewSummary += fmt.Sprintf(" (Auto-merge failed: %v)", err)
+			rep.Errors = append(rep.Errors, fmt.Sprintf("auto-merge %s#%d: %v", repo.Name, pr.Number, err))
+		} else {
+			record.State = "auto_merged"
+			record.MergedAt = store.NowUTC()
+			rep.PRsAutoMerged = append(rep.PRsAutoMerged, fmt.Sprintf("%s#%d", repo.Name, pr.Number))
+			_, _ = e.Store.RecordWatchdogEvent(ctx, store.WatchdogEvent{
+				Kind:     "factory_auto_merge",
+				Severity: "info",
+				Repo:     repo.Name,
+				Summary:  fmt.Sprintf("Auto-merged low-risk PR #%d (%s) after adversarial %s approval & green CI", pr.Number, pr.Title, record.ReviewerRunner),
+			})
+			e.sendRedactedAlert(ctx, "Auto-merged low-risk PR", fmt.Sprintf("%s PR #%d auto-merged (%s)", repo.Name, pr.Number, pr.Title))
+		}
+
+	case "escalate_human":
+		wasEscalated := record.State == "escalated_human" && record.ApprovalID != ""
+		record.State = "escalated_human"
+		if !wasEscalated {
+			_ = e.gh().EditPRLabels(ctx, repo.Name, pr.Number, []string{LabelNeedsHuman, "risk:" + disp.EffectiveRisk}, nil)
+			anchorRunID := e.ensurePRApprovalRun(ctx, repo.Name, pr, record.BuilderRunner)
+			app := &store.Approval{
+				RunID:          anchorRunID,
+				OwnerUID:       e.OwnerUID,
+				Kind:           "pr_merge",
+				Summary:        fmt.Sprintf("[%s RISK] PR #%d %s — %s", strings.ToUpper(disp.EffectiveRisk), pr.Number, pr.Title, disp.Reason),
+				CommandPreview: fmt.Sprintf("gh pr merge %d --repo %s --squash", pr.Number, repo.Name),
+				DiffStat:       fmt.Sprintf("%d files · %d lines · static=%s · ai=%s", pr.FilesChanged, pr.LinesChanged, record.StaticRiskFloor, record.AIRiskLevel),
+			}
+			if err := e.Store.CreateApproval(ctx, app); err == nil {
+				record.ApprovalID = app.ID
+			}
+			rep.PRsEscalated = append(rep.PRsEscalated, fmt.Sprintf("%s#%d (%s)", repo.Name, pr.Number, disp.EffectiveRisk))
+			_, _ = e.Store.RecordWatchdogEvent(ctx, store.WatchdogEvent{
+				Kind:     "factory_pr_escalated",
+				Severity: "warn",
+				Repo:     repo.Name,
+				Summary:  fmt.Sprintf("Escalated %s-risk PR #%d (%s) to human review: %s", disp.EffectiveRisk, pr.Number, pr.Title, disp.Reason),
+			})
+			e.sendRedactedAlert(ctx, "Human PR Review Required", fmt.Sprintf("%s PR #%d (%s risk) needs approval", repo.Name, pr.Number, disp.EffectiveRisk))
+		}
+	default:
+		record.State = "pending_review"
+	}
+
+	_, _ = e.Store.UpsertPRReview(ctx, record)
+}
+
+// ReviewSinglePR runs an immediate static floor + cross-harness adversarial review for one PR.
+func (e *Engine) ReviewSinglePR(ctx context.Context, repoName string, prNumber int) (store.PRReview, PRDisposition, error) {
+	cfg, err := e.Store.GetFactoryLoopConfig(ctx)
+	if err != nil {
+		return store.PRReview{}, PRDisposition{}, err
+	}
+	repo, err := e.Store.GetRepoByName(ctx, repoName)
+	if err != nil {
+		repo = store.RegisteredRepo{Name: repoName}
+	}
+	prs, err := e.gh().ListOpenPRs(ctx, repoName)
+	if err != nil {
+		return store.PRReview{}, PRDisposition{}, err
+	}
+	var target *GitHubPR
+	for i := range prs {
+		if prs[i].Number == prNumber {
+			target = &prs[i]
+			break
+		}
+	}
+	if target == nil {
+		return store.PRReview{}, PRDisposition{}, fmt.Errorf("open PR #%d not found in %s", prNumber, repoName)
+	}
+	// Reset existing verdict so a fresh review always runs on explicit trigger.
+	if ex, err := e.Store.GetPRReviewByNumber(ctx, repoName, prNumber); err == nil {
+		ex.AIVerdict = "pending"
+		ex.AIRiskLevel = "pending"
+		_, _ = e.Store.UpsertPRReview(ctx, ex)
+	}
+	rep := LoopTickReport{TickAt: store.NowUTC()}
+	e.processOpenPR(ctx, cfg, repo, *target, &rep)
+	updated, err := e.Store.GetPRReviewByNumber(ctx, repoName, prNumber)
+	if err != nil {
+		return store.PRReview{}, PRDisposition{}, err
+	}
+	autoToday, _ := e.Store.CountAutoMergedToday(ctx, repoName)
+	disp := DecidePRDisposition(updated, cfg, autoToday, 0)
+	return updated, disp, nil
+}
+
+// ApproveIssueAIReady flips a `needs-human` GitHub issue to `ai-ready` and queues it for the next agent loop.
+func (e *Engine) ApproveIssueAIReady(ctx context.Context, repoName string, issueNumber int) (store.WorkerJob, error) {
+	if err := e.gh().EditIssueLabels(ctx, repoName, issueNumber, []string{LabelAIReady}, []string{LabelNeedsHuman}); err != nil {
+		return store.WorkerJob{}, err
+	}
+	// Find issue details in local cache or GitHub.
+	title := fmt.Sprintf("GitHub Issue #%d", issueNumber)
+	body := ""
+	issueURL := ""
+	labels := []string{LabelAIReady}
+	if issues, err := e.gh().ListOpenIssues(ctx, repoName); err == nil {
+		for _, iss := range issues {
+			if iss.Number == issueNumber {
+				title = iss.Title
+				body = iss.Body
+				issueURL = iss.URL
+				labels = iss.Labels
+				break
+			}
+		}
+	}
+	repoID := ""
+	if reg, err := e.Store.GetRepoByName(ctx, repoName); err == nil {
+		repoID = reg.ID
+	}
+	_ = e.Store.UpsertProjectIssue(ctx, &store.ProjectIssue{
+		RepoID:       repoID,
+		RepoName:     repoName,
+		Source:       "github",
+		GitHubNumber: issueNumber,
+		Title:        title,
+		BodyMarkdown: body,
+		HTMLURL:      issueURL,
+		State:        "open",
+		Priority:     1,
+		Labels:       labels,
+	})
+	appName := extractPrefixedLabel(labels, "app:")
+	ws := extractPrefixedLabel(labels, "workstream:")
+	if ws == "" {
+		ws = "product"
+	}
+	scopePath := fmt.Sprintf("%s:**", repoName)
+	if appName != "" {
+		scopePath = fmt.Sprintf("%s:apps/%s/**", repoName, appName)
+	}
+	taskID := fmt.Sprintf("GH-%d", issueNumber)
+	if e.Tasks != nil {
+		if _, err := e.Tasks.GetTask(ctx, taskID); err != nil {
+			_, _ = e.Tasks.CreateTask(ctx, tasks.Caller{UID: e.OwnerUID, Login: "human-approved"}, tasks.CreateTaskReq{
+				ID:                taskID,
+				Repo:              repoName,
+				Title:             title,
+				SpecMarkdown:      body,
+				Priority:          1,
+				Labels:            labels,
+				ScopePaths:        []string{scopePath},
+				GitHubIssueNumber: issueNumber,
+				GitHubIssueURL:    issueURL,
+			})
+		}
+	}
+	job, err := e.Store.EnqueueWorkerJob(ctx, store.WorkerJob{
+		RepoName:          repoName,
+		TaskID:            taskID,
+		GitHubIssueNumber: issueNumber,
+		AppName:           appName,
+		Workstream:        ws,
+		Title:             title,
+		Prompt:            body,
+		ScopePaths:        []string{scopePath},
+		Status:            "queued",
+	})
+	if err == nil {
+		_, _ = e.Store.RecordWatchdogEvent(ctx, store.WatchdogEvent{
+			Kind:     "factory_issue_approved",
+			Severity: "info",
+			Repo:     repoName,
+			Summary:  fmt.Sprintf("Human approved %s#%d -> ai-ready (queued worker job %s)", repoName, issueNumber, job.ID),
+		})
+	}
+	return job, err
+}
+
+// ApproveAndMergePR executes human 1-tap approval & squash-merge for an escalated medium/high-risk PR.
+func (e *Engine) ApproveAndMergePR(ctx context.Context, prReviewID, actorLogin string) (store.PRReview, error) {
+	pr, err := e.Store.GetPRReview(ctx, prReviewID)
+	if err != nil {
+		return store.PRReview{}, err
+	}
+	if err := e.gh().SquashMergePR(ctx, pr.RepoName, pr.PRNumber, fmt.Sprintf("%s (#%d)", pr.Title, pr.PRNumber)); err != nil {
+		return pr, err
+	}
+	_ = e.gh().EditPRLabels(ctx, pr.RepoName, pr.PRNumber, nil, []string{LabelNeedsHuman})
+	pr.State = "approved_merged"
+	pr.MergedAt = store.NowUTC()
+	pr.ReviewSummary = strings.TrimSpace(pr.ReviewSummary + fmt.Sprintf(" [Human approved & merged by %s]", actorLogin))
+	if pr.ApprovalID != "" {
+		_, _ = e.Store.ResolveApproval(ctx, pr.ApprovalID, e.OwnerUID, "approved", "Approved & merged via darkfactory by "+actorLogin)
+	}
+	updated, err := e.Store.UpsertPRReview(ctx, pr)
+	if err == nil {
+		_, _ = e.Store.RecordWatchdogEvent(ctx, store.WatchdogEvent{
+			Kind:     "factory_human_merge",
+			Severity: "info",
+			Repo:     pr.RepoName,
+			Summary:  fmt.Sprintf("%s approved & merged %s-risk PR #%d (%s)", actorLogin, pr.EffectiveRisk, pr.PRNumber, pr.Title),
+		})
+	}
+	return updated, err
+}
+
+// RunPlanner scans per-app objective functions and pitches structured `needs-human` tickets for KPI gaps.
+func (e *Engine) RunPlanner(ctx context.Context, repoFilter string, createOnGitHub bool) ([]PlannedTicketProposal, error) {
+	objs, err := e.ScanAllObjectives(ctx, repoFilter)
+	if err != nil {
+		return nil, err
+	}
+	cfg, _ := e.Store.GetFactoryLoopConfig(ctx)
+	var all []PlannedTicketProposal
+
+	for _, obj := range objs {
+		existingIssues, _ := e.Store.ListProjectIssues(ctx, obj.RepoName)
+		titles := make([]string, 0, len(existingIssues))
+		for _, iss := range existingIssues {
+			titles = append(titles, iss.Title)
+		}
+		proposals := GenerateObjectiveProposals(obj, titles)
+		for i := range proposals {
+			p := &proposals[i]
+			if createOnGitHub && strings.Contains(obj.RepoName, "/") && !strings.HasPrefix(obj.RepoName, "org/") {
+				num, url, err := e.gh().CreateIssue(ctx, obj.RepoName, p.Title, p.BodyMarkdown, p.Labels)
+				if err == nil {
+					p.GitHubNumber = num
+					p.GitHubURL = url
+					p.Created = true
+					repoID := ""
+					if reg, err := e.Store.GetRepoByName(ctx, obj.RepoName); err == nil {
+						repoID = reg.ID
+					}
+					_ = e.Store.UpsertProjectIssue(ctx, &store.ProjectIssue{
+						RepoID:       repoID,
+						RepoName:     obj.RepoName,
+						Source:       "github",
+						GitHubNumber: num,
+						Title:        p.Title,
+						BodyMarkdown: p.BodyMarkdown,
+						HTMLURL:      url,
+						State:        "open",
+						Priority:     1,
+						Labels:       p.Labels,
+					})
+					_ = e.gh().MirrorToProjectV2(ctx, cfg.GitHubProjectOwner, cfg.GitHubProjectNumber, url)
+					_, _ = e.Store.RecordWatchdogEvent(ctx, store.WatchdogEvent{
+						Kind:     "factory_planner_proposal",
+						Severity: "info",
+						Repo:     obj.RepoName,
+						Summary:  fmt.Sprintf("Objective Planner proposed needs-human ticket #%d: %s", num, p.Title),
+					})
+				}
+			}
+			all = append(all, *p)
+		}
+	}
+	return all, nil
+}
+
+func (e *Engine) ensurePRApprovalRun(ctx context.Context, repoName string, pr GitHubPR, builderRunner string) string {
+	runID := fmt.Sprintf("run_pr_%s_%d", strings.ReplaceAll(repoName, "/", "_"), pr.Number)
+	if _, err := e.Store.GetRun(ctx, runID); err == nil {
+		return runID
+	}
+	run := &store.Run{
+		ID:           runID,
+		OwnerUID:     e.OwnerUID,
+		OwnerLogin:   "github-loop",
+		Repo:         repoName,
+		Branch:       pr.Branch,
+		Title:        fmt.Sprintf("PR #%d: %s", pr.Number, pr.Title),
+		Prompt:       pr.Body,
+		Backend:      "github",
+		ActiveRunner: builderRunner,
+		State:        "waiting_approval",
+	}
+	_ = e.Store.CreateRun(ctx, run)
+	return runID
+}
+
+func (e *Engine) sendRedactedAlert(ctx context.Context, title, body string) {
+	if e.Notify == nil || e.Store == nil {
+		return
+	}
+	opsCfg, err := e.Store.GetFactoryOpsConfig(ctx)
+	if err != nil {
+		return
+	}
+	e.Notify.NotifyChannels(ctx, e.OwnerUID, "factory_alert", title, body, "", notify.ChannelOptions{
+		NtfyTopic:       opsCfg.NtfyTopic,
+		SlackWebhookURL: opsCfg.SlackWebhookURL,
+		MacOSNotify:     opsCfg.MacOSNotifyEnabled,
+	})
+}
+
+func hasLabel(labels []string, target string) bool {
+	t := strings.ToLower(strings.TrimSpace(target))
+	for _, l := range labels {
+		if strings.ToLower(strings.TrimSpace(l)) == t {
+			return true
+		}
+	}
+	return false
+}
+
+func extractPrefixedLabel(labels []string, prefix string) string {
+	p := strings.ToLower(prefix)
+	for _, l := range labels {
+		ll := strings.ToLower(strings.TrimSpace(l))
+		if strings.HasPrefix(ll, p) {
+			return strings.TrimSpace(l[len(prefix):])
+		}
+	}
+	return ""
+}
+
+func otherRiskLabels(keep string) []string {
+	var out []string
+	for _, lvl := range []string{RiskLow, RiskMedium, RiskHigh} {
+		if lvl != keep {
+			out = append(out, "risk:"+lvl)
+		}
+	}
+	return out
+}
+
+func inferBuilderRunner(pr GitHubPR) string {
+	for _, l := range pr.Labels {
+		if strings.HasPrefix(strings.ToLower(l), "runner:") {
+			return strings.TrimSpace(l[len("runner:"):])
+		}
+	}
+	lower := strings.ToLower(pr.Branch + " " + pr.Body)
+	if strings.Contains(lower, "gemini") || strings.Contains(lower, "agy") {
+		return harness.RunnerGeminiUltra
+	}
+	return harness.RunnerClaudeMax
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}

@@ -1,0 +1,53 @@
+version: 1
+app: darkfactory
+display_name: darkfactory Control Plane
+owner: matthewmc1
+mission: "Automate continuous multi-workstream agent engineering with defense-in-depth adversarial risk review, anti-sleep reliability, and SRE observability."
+north_star:
+  metric: autonomous_pr_merge_rate_pct
+  target: 85.0
+  current: 45.0
+  unit: "%"
+  direction: higher_is_better
+  source: manual
+kpis:
+  - id: test_race_pass_pct
+    label: "Go -race & Web Test Pass Rate"
+    target: 100.0
+    current: 100.0
+    unit: "%"
+    direction: higher_is_better
+    workstream: platform
+  - id: license_failover_readiness
+    label: "Dual-License Failover Readiness (Claude + AGY)"
+    target: 100.0
+    current: 50.0
+    unit: "%"
+    direction: higher_is_better
+    workstream: platform
+  - id: incident_mttr_min
+    label: "SRE Incident Triage Time"
+    target: 5.0
+    current: 12.0
+    unit: "min"
+    direction: lower_is_better
+    workstream: sre
+slo_guardrails:
+  error_rate_max_pct: 0.5
+  p95_latency_ms: 250
+  uptime_min_pct: 99.9
+  monthly_spend_cap_usd: 100
+workstreams:
+  - product
+  - platform
+  - sre
+  - growth
+risk_overrides:
+  auto_merge_daily_cap: 8
+  extra_sensitive_paths:
+    - "internal/auth/**"
+    - "internal/sandbox/**"
+observability:
+  gcp_service: darkfactory-hub
+  otel_service_name: darkfactory-gateway
+  health_url: "http://127.0.0.1:8443/healthz"

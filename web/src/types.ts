@@ -622,3 +622,207 @@ export interface OpsStatusResponse {
   readiness_score: number;
   readiness_items: ReadinessCheckItem[];
 }
+
+export interface FactoryLoopConfig {
+  enabled: boolean;
+  poll_interval_sec: number;
+  auto_merge_enabled: boolean;
+  daily_auto_merge_cap: number;
+  max_ci_retries: number;
+  github_project_owner: string;
+  github_project_number: number;
+  planner_enabled: boolean;
+  planner_interval_min: number;
+  extra_sensitive_paths: string[];
+  updated_at: string;
+}
+
+export interface FactoryPipelineFunnel {
+  needs_human_issues: number;
+  ai_ready_issues: number;
+  queued_jobs: number;
+  active_jobs: number;
+  pending_pr_reviews: number;
+  escalated_prs: number;
+  auto_merged_today: number;
+  auto_merged_total: number;
+  open_incidents: number;
+}
+
+export interface AppKPI {
+  id: string;
+  label: string;
+  target: number;
+  current: number;
+  unit?: string;
+  direction?: string;
+  workstream?: string;
+}
+
+export interface AppObjective {
+  id: string;
+  repo_name: string;
+  app_name: string;
+  display_name: string;
+  owner: string;
+  mission: string;
+  manifest_path: string;
+  portfolio_weight: number;
+  north_star_metric: string;
+  north_star_target: number;
+  north_star_current: number;
+  north_star_unit: string;
+  north_star_source: string;
+  kpis: AppKPI[];
+  slo_guardrails: {
+    error_rate_max_pct: number;
+    p95_latency_ms: number;
+    uptime_min_pct: number;
+    monthly_spend_cap_usd: number;
+  };
+  workstreams: string[];
+  risk_overrides: {
+    auto_merge_daily_cap?: number;
+    extra_sensitive_paths?: string[];
+  };
+  observability: {
+    gcp_service?: string;
+    otel_service_name?: string;
+    posthog_project_tag?: string;
+    health_url?: string;
+  };
+  gap_score: number;
+  updated_at: string;
+}
+
+export interface PRReviewFinding {
+  severity: string;
+  category: string;
+  path?: string;
+  message: string;
+}
+
+export interface PRReview {
+  id: string;
+  repo_name: string;
+  pr_number: number;
+  pr_url: string;
+  title: string;
+  branch: string;
+  head_sha: string;
+  issue_number?: number;
+  task_id?: string;
+  app_name?: string;
+  workstream: string;
+  builder_runner: string;
+  reviewer_runner: string;
+  files_changed: number;
+  lines_changed: number;
+  touched_paths: string[];
+  static_risk_floor: 'low' | 'medium' | 'high' | string;
+  static_reasons: string[];
+  ai_risk_level: string;
+  ai_verdict: string;
+  effective_risk: 'low' | 'medium' | 'high' | string;
+  objective_score: number;
+  findings: PRReviewFinding[];
+  review_summary: string;
+  ci_status: string;
+  ci_retry_count: number;
+  state: string;
+  approval_id?: string;
+  merged_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SREIncident {
+  id: string;
+  repo_name: string;
+  app_name: string;
+  service_name: string;
+  source: string;
+  external_id?: string;
+  severity: 'P0' | 'P1' | 'P2' | 'P3' | string;
+  title: string;
+  summary: string;
+  logs_snippet?: string;
+  stacktrace?: string;
+  suspect_sha?: string;
+  suspect_author?: string;
+  github_issue_number?: number;
+  github_issue_url?: string;
+  fix_pr_number?: number;
+  fix_pr_url?: string;
+  status: string;
+  triage_notes?: string;
+  created_at: string;
+  updated_at: string;
+  resolved_at?: string;
+}
+
+export interface WorkerNode {
+  id: string;
+  hostname: string;
+  os: string;
+  arch: string;
+  tailscale_ip?: string;
+  capabilities: string[];
+  max_slots: number;
+  active_slots: number;
+  status: string;
+  last_heartbeat_at: string;
+  registered_at: string;
+}
+
+export interface WorkerJob {
+  id: string;
+  repo_name: string;
+  task_id?: string;
+  github_issue_number?: number;
+  app_name?: string;
+  workstream: string;
+  title: string;
+  prompt: string;
+  preferred_runner?: string;
+  scope_paths: string[];
+  worker_id?: string;
+  run_id?: string;
+  pr_number?: number;
+  pr_url?: string;
+  status: string;
+  result_summary?: string;
+  created_at: string;
+  leased_at?: string;
+  completed_at?: string;
+  updated_at: string;
+}
+
+export interface PlannedTicketProposal {
+  repo_name: string;
+  app_name: string;
+  workstream: string;
+  title: string;
+  body_markdown: string;
+  expected_impact: string;
+  scope_paths: string[];
+  predicted_risk: string;
+  labels: string[];
+  github_number?: number;
+  github_url?: string;
+  created: boolean;
+}
+
+export interface FactoryStatusResponse {
+  config: FactoryLoopConfig;
+  funnel: FactoryPipelineFunnel;
+  project_v2_ready: boolean;
+  project_v2_detail: string;
+  objectives: AppObjective[];
+  pr_reviews: PRReview[];
+  needs_human_issues: ProjectIssue[];
+  ai_ready_issues: ProjectIssue[];
+  incidents: SREIncident[];
+  workers: WorkerNode[];
+  jobs: WorkerJob[];
+}

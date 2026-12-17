@@ -1,23 +1,46 @@
-// Reference Tailscale policy for darkfactory (Grants + SSH 12h Check Mode + Enforced tsrecorder)
+// Reference Tailscale policy for darkfactory (Stage 2 Split Hub + SRE Observability + Dedicated Mac Workers)
 // Apply via Tailscale Admin Console or GitOps with your organization's IdP groups.
 {
   "tagOwners": {
     "tag:darkfactory-host": ["autogroup:admin"],
+    "tag:darkfactory-hub": ["autogroup:admin"],
+    "tag:darkfactory-obs": ["autogroup:admin"],
+    "tag:mac-worker": ["autogroup:admin"],
     "tag:tsrecorder": ["autogroup:admin"]
   },
   "groups": {
     "group:engineers": [
-      // Populate with IdP logins, e.g. "engineer@example.invalid"
+      // Populate with engineer IdP logins, e.g. "engineer@example.invalid"
+    ],
+    "group:sre": [
+      // Populate with SRE IdP logins, e.g. "sre@example.invalid"
     ]
   },
   "grants": [
     {
+      // Engineers access the Central GCP Hub (tasks, workstreams, PR risk approvals, live sessions) and Mac workers.
       "src": ["group:engineers"],
-      "dst": ["tag:darkfactory-host"],
+      "dst": ["tag:darkfactory-host", "tag:darkfactory-hub", "tag:mac-worker"],
       "ip": [
         "tcp:22",
         "tcp:443",
         "udp:60000-61000"
+      ]
+    },
+    {
+      // SRE team gets scoped zero-trust access strictly to the GCP Observability & Incident Triage plane.
+      "src": ["group:sre"],
+      "dst": ["tag:darkfactory-obs"],
+      "ip": [
+        "tcp:443"
+      ]
+    },
+    {
+      // Dedicated Mac Worker nodes pull ai-ready jobs & submit PR review telemetry to the Central GCP Hub over HTTPS.
+      "src": ["tag:mac-worker"],
+      "dst": ["tag:darkfactory-hub"],
+      "ip": [
+        "tcp:443"
       ]
     }
   ],
@@ -25,7 +48,7 @@
     {
       "action": "check",
       "src": ["group:engineers"],
-      "dst": ["tag:darkfactory-host"],
+      "dst": ["tag:darkfactory-host", "tag:darkfactory-hub", "tag:mac-worker"],
       "users": ["autogroup:nonroot"],
       "checkPeriod": "12h",
       "recorder": ["tag:tsrecorder"],

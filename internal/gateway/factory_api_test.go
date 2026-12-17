@@ -1,0 +1,120 @@
+package gateway
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/matthewmc1/darkfactory/internal/auth"
+	"github.com/matthewmc1/darkfactory/internal/config"
+	"github.com/matthewmc1/darkfactory/internal/factory"
+	"github.com/matthewmc1/darkfactory/internal/store"
+	"github.com/matthewmc1/darkfactory/internal/tasks"
+)
+
+func TestFactoryStatusConfigSREWebhookAndWorkerQueueAPI(t *testing.T) {
+	st, err := store.Open(":memory:", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := tasks.NewEngine(st, 0)
+	fEng := factory.NewEngine(st, eng, nil, 1001)
+
+	srv := &Server{
+		Config:  config.DefaultHostConfig(),
+		Store:   st,
+		Tasks:   eng,
+		Factory: fEng,
+		Auth: &auth.DevLoopbackAuth{
+			Principal: auth.Principal{UID: 1001, Username: "eng1", TailscaleLogin: "eng1@example.invalid", Role: "admin"},
+			Store:     st,
+		},
+	}
+	h := srv.Handler()
+	req := func(method, target string, body string) *http.Request {
+		var r *http.Request
+		if body == "" {
+			r = httptest.NewRequest(method, target, nil)
+		} else {
+			r = httptest.NewRequest(method, target, bytes.NewBufferString(body))
+		}
+		r.RemoteAddr = "127.0.0.1:44123"
+		return r
+	}
+
+	// 1. GET /api/v1/factory/status returns clean default config and pipeline funnel.
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req(http.MethodGet, "/api/v1/factory/status", ""))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/factory/status => %d: %s", rr.Code, rr.Body.String())
+	}
+	var stResp FactoryStatusResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &stResp); err != nil {
+		t.Fatal(err)
+	}
+	if !stResp.Config.AutoMergeEnabled || stResp.Config.DailyAutoMergeCap != 8 || stResp.Config.MaxCIRetries != 2 {
+		t.Fatalf("unexpected default factory loop config: %+v", stResp.Config)
+	}
+
+	// 2. PATCH /api/v1/factory/config persists updates.
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req(http.MethodPatch, "/api/v1/factory/config", `{"daily_auto_merge_cap":5,"max_ci_retries":3,"github_project_owner":"matthewmc1","github_project_number":4}`))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/v1/factory/config => %d: %s", rr.Code, rr.Body.String())
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &stResp); err != nil {
+		t.Fatal(err)
+	}
+	if stResp.Config.DailyAutoMergeCap != 5 || stResp.Config.MaxCIRetries != 3 || stResp.Config.GitHubProjectNumber != 4 {
+		t.Fatalf("config patch not saved: %+v", stResp.Config)
+	}
+
+	// 3. POST /api/v1/sre/webhooks/gcp ingests & triages a GCP Cloud Monitoring incident.
+	gcpBody := `{"incident":{"incident_id":"gcp-1","policy_name":"High 5xx Rate","severity":"CRITICAL","summary":"502 spike on /api","state":"open","resource":{"labels":{"service_name":"exotherm-web"}}}}`
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req(http.MethodPost, "/api/v1/sre/webhooks/gcp", gcpBody))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/sre/webhooks/gcp => %d: %s", rr.Code, rr.Body.String())
+	}
+	var incResp struct {
+		OK       bool              `json:"ok"`
+		Incident store.SREIncident `json:"incident"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &incResp); err != nil || !incResp.OK || incResp.Incident.Severity != "P0" {
+		t.Fatalf("unexpected SRE webhook response: %s", rr.Body.String())
+	}
+
+	// 4. POST /api/v1/workers/register + lease + complete proves Stage 2 Hub<->Worker contract.
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req(http.MethodPost, "/api/v1/workers/register", `{"id":"mac-mini-01","hostname":"mac-mini","os":"darwin","arch":"arm64","capabilities":["claude-max","gemini-ultra"],"max_slots":4}`))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("register worker => %d: %s", rr.Code, rr.Body.String())
+	}
+	if _, err := st.EnqueueWorkerJob(t.Context(), store.WorkerJob{
+		RepoName:        "matthewmc1/darkfactory",
+		Title:           "Queued test job",
+		PreferredRunner: "claude-max",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req(http.MethodPost, "/api/v1/workers/jobs/lease", `{"worker_id":"mac-mini-01","capabilities":["claude-max"]}`))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("lease job => %d: %s", rr.Code, rr.Body.String())
+	}
+	var leaseResp struct {
+		OK  bool            `json:"ok"`
+		Job store.WorkerJob `json:"job"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &leaseResp); err != nil || leaseResp.Job.ID == "" || leaseResp.Job.Status != "leased" {
+		t.Fatalf("unexpected lease response: %s", rr.Body.String())
+	}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req(http.MethodPost, "/api/v1/workers/jobs/"+leaseResp.Job.ID+"/complete", `{"status":"completed","pr_number":42,"result_summary":"Opened PR #42"}`))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("complete job => %d: %s", rr.Code, rr.Body.String())
+	}
+}

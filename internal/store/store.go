@@ -204,6 +204,7 @@ func (s *Store) migrate() error {
 		{4, "migrations/004_projects_arch_rollouts.sql"},
 		{5, "migrations/005_clients_harnesses.sql"},
 		{6, "migrations/006_ops_licenses_integrations.sql"},
+		{7, "migrations/007_factory_loop_objectives_sre.sql"},
 	}
 	for _, m := range migrations {
 		if m.version > 1 {
