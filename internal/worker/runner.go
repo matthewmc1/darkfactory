@@ -1,0 +1,696 @@
+package worker
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/matthewmc1/darkfactory/internal/harness"
+	"github.com/matthewmc1/darkfactory/internal/sandbox"
+	"github.com/matthewmc1/darkfactory/internal/store"
+	"github.com/matthewmc1/darkfactory/internal/watchdog"
+)
+
+// Config configures the autonomous Mac/Linux worker daemon (`df worker`).
+type Config struct {
+	HubURL            string            // e.g. http://127.0.0.1:8443 or https://darkfactory.<tailnet>.ts.net
+	WorkerID          string            // stable node identifier
+	WorkspacesDir     string            // base dir for repo checkouts & isolated worktrees
+	RepoPaths         map[string]string // optional pre-cloned owner/repo -> local path map
+	MaxSlots          int               // max parallel isolated worktrees on this worker
+	PollInterval      time.Duration
+	HeartbeatInterval time.Duration
+	MaxVerifyRetries  int
+	DryRun            bool // test full lease -> worktree -> verify -> complete loop without real LLM/git push
+	KeepAwakeMode     string
+	HTTPClient        *http.Client
+	LogWriter         io.Writer
+}
+
+// ExecResult summarizes one headless agent execution turn inside an isolated worktree.
+type ExecResult struct {
+	Runner  string
+	Summary string
+	Output  string
+}
+
+// Executor runs a coding agent inside an isolated git worktree.
+type Executor interface {
+	Execute(ctx context.Context, workdir string, job store.WorkerJob, runner, prompt string) (ExecResult, error)
+}
+
+// CLIExecutor invokes real subscription-authenticated `claude` / `agy` CLIs with API key scrubbing.
+type CLIExecutor struct{}
+
+func (CLIExecutor) Execute(ctx context.Context, workdir string, _ store.WorkerJob, runner, prompt string) (ExecResult, error) {
+	probe := harness.ProbeHarnessAuth(ctx, runner, "")
+	if !probe.Installed || !probe.Authenticated || probe.BinaryPath == "" {
+		return ExecResult{}, fmt.Errorf("runner %s is not installed and authenticated (%s)", runner, probe.StatusDetail)
+	}
+	var args []string
+	switch runner {
+	case harness.RunnerClaudeMax:
+		args = []string{probe.BinaryPath, "-p", prompt, "--permission-mode", "acceptEdits", "--model", "opus"}
+	case harness.RunnerGeminiUltra:
+		args = []string{probe.BinaryPath, "--mode", "accept-edits", "-p", prompt}
+	default:
+		args = []string{probe.BinaryPath, "-p", prompt}
+	}
+	wrapped := harness.WrapSubscriptionEnv(args, true)
+	cmdCtx, cancel := context.WithTimeout(ctx, 25*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, wrapped[0], wrapped[1:]...)
+	cmd.Dir = workdir
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	err := cmd.Run()
+	text := strings.TrimSpace(out.String())
+	if err != nil {
+		return ExecResult{Runner: runner, Output: tailText(text, 2000)}, fmt.Errorf("%s failed: %w", runner, err)
+	}
+	return ExecResult{
+		Runner:  runner,
+		Summary: tailText(text, 600),
+		Output:  tailText(text, 4000),
+	}, nil
+}
+
+// Runner polls the darkfactory Hub for queued `ai-ready` WorkerJobs, executes them inside
+// isolated git worktrees with verification retries, opens PRs, and triggers adversarial review.
+type Runner struct {
+	Cfg       Config
+	Executor  Executor
+	KeepAwake *watchdog.KeepAwakeManager
+
+	activeSlots atomic.Int32
+	wg          sync.WaitGroup
+}
+
+func NewRunner(cfg Config) *Runner {
+	if cfg.HubURL == "" {
+		cfg.HubURL = "http://127.0.0.1:8443"
+	}
+	cfg.HubURL = strings.TrimRight(cfg.HubURL, "/")
+	if cfg.WorkerID == "" {
+		host, _ := os.Hostname()
+		if host == "" {
+			host = "worker"
+		}
+		cfg.WorkerID = fmt.Sprintf("%s-%s", runtime.GOOS, strings.ToLower(strings.TrimSpace(host)))
+	}
+	if cfg.WorkspacesDir == "" {
+		home, _ := os.UserHomeDir()
+		cfg.WorkspacesDir = filepath.Join(home, ".darkfactory", "worker-workspaces")
+	}
+	if cfg.RepoPaths == nil {
+		cfg.RepoPaths = map[string]string{}
+	}
+	if cfg.MaxSlots <= 0 {
+		cfg.MaxSlots = 2
+	}
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = 10 * time.Second
+	}
+	if cfg.HeartbeatInterval <= 0 {
+		cfg.HeartbeatInterval = 30 * time.Second
+	}
+	if cfg.MaxVerifyRetries <= 0 {
+		cfg.MaxVerifyRetries = 2
+	}
+	if cfg.KeepAwakeMode == "" {
+		cfg.KeepAwakeMode = "auto"
+	}
+	if cfg.HTTPClient == nil {
+		cfg.HTTPClient = &http.Client{Timeout: 30 * time.Second}
+	}
+	if cfg.LogWriter == nil {
+		cfg.LogWriter = os.Stdout
+	}
+	return &Runner{
+		Cfg:       cfg,
+		Executor:  CLIExecutor{},
+		KeepAwake: watchdog.NewKeepAwakeManager(),
+	}
+}
+
+func (r *Runner) logf(format string, args ...any) {
+	fmt.Fprintf(r.Cfg.LogWriter, "[df-worker %s] "+format+"\n", append([]any{time.Now().UTC().Format("15:04:05")}, args...)...)
+}
+
+// DetectCapabilities probes live installed & authenticated subscription harnesses on this worker host.
+func (r *Runner) DetectCapabilities(ctx context.Context) []string {
+	var caps []string
+	if r.Cfg.DryRun {
+		return []string{harness.RunnerClaudeMax, harness.RunnerGeminiUltra, "dry-run"}
+	}
+	for _, runnerID := range []string{harness.RunnerClaudeMax, harness.RunnerGeminiUltra, harness.RunnerPi, harness.RunnerCodex, harness.RunnerOpenCode} {
+		p := harness.ProbeHarnessAuth(ctx, runnerID, "")
+		if p.Installed && p.Authenticated {
+			caps = append(caps, runnerID)
+		}
+	}
+	if harness.ResolveBinary("tmux", "") != "" {
+		caps = append(caps, "tmux")
+	}
+	if harness.ResolveBinary("herdr", "") != "" {
+		caps = append(caps, "herdr")
+	}
+	return caps
+}
+
+// RegisterOrHeartbeat publishes this worker's capabilities and live slot load to the Hub.
+func (r *Runner) RegisterOrHeartbeat(ctx context.Context) error {
+	host, _ := os.Hostname()
+	caps := r.DetectCapabilities(ctx)
+	payload := store.WorkerNode{
+		ID:           r.Cfg.WorkerID,
+		Hostname:     host,
+		OS:           runtime.GOOS,
+		Arch:         runtime.GOARCH,
+		Capabilities: caps,
+		MaxSlots:     r.Cfg.MaxSlots,
+		ActiveSlots:  int(r.activeSlots.Load()),
+		Status:       "online",
+	}
+	return r.postJSON(ctx, "/api/v1/workers/register", payload, nil)
+}
+
+// Run starts the continuous register -> heartbeat -> lease -> execute loop until ctx is canceled.
+func (r *Runner) Run(ctx context.Context) error {
+	defer r.KeepAwake.Release()
+	if err := os.MkdirAll(r.Cfg.WorkspacesDir, 0o750); err != nil {
+		return err
+	}
+	if err := r.RegisterOrHeartbeat(ctx); err != nil {
+		r.logf("initial hub registration failed (will retry): %v", err)
+	} else {
+		r.logf("connected to hub %s (id=%s, max_slots=%d, dry_run=%v)", r.Cfg.HubURL, r.Cfg.WorkerID, r.Cfg.MaxSlots, r.Cfg.DryRun)
+	}
+
+	pollTicker := time.NewTicker(r.Cfg.PollInterval)
+	hbTicker := time.NewTicker(r.Cfg.HeartbeatInterval)
+	defer pollTicker.Stop()
+	defer hbTicker.Stop()
+
+	// Immediate first pass so queued jobs start without waiting for poll interval.
+	_, _ = r.PollOnce(ctx)
+
+	for {
+		select {
+		case <-ctx.Done():
+			r.logf("shutting down worker; waiting for active slots to finish...")
+			r.wg.Wait()
+			return nil
+		case <-hbTicker.C:
+			_ = r.RegisterOrHeartbeat(ctx)
+			r.KeepAwake.Sync(r.Cfg.KeepAwakeMode, int(r.activeSlots.Load()), 420)
+		case <-pollTicker.C:
+			_, _ = r.PollOnce(ctx)
+		}
+	}
+}
+
+// PollOnce attempts to lease one job if a concurrency slot is free, executing it asynchronously
+// (or synchronously via ProcessJobOnce in tests/CLI --once mode).
+func (r *Runner) PollOnce(ctx context.Context) (bool, error) {
+	if int(r.activeSlots.Load()) >= r.Cfg.MaxSlots {
+		return false, nil
+	}
+	job, err := r.leaseNext(ctx)
+	if err != nil || job == nil {
+		return false, err
+	}
+	r.activeSlots.Add(1)
+	r.KeepAwake.Sync(r.Cfg.KeepAwakeMode, int(r.activeSlots.Load()), 420)
+	r.wg.Add(1)
+	go func(j store.WorkerJob) {
+		defer r.wg.Done()
+		defer func() {
+			r.activeSlots.Add(-1)
+			r.KeepAwake.Sync(r.Cfg.KeepAwakeMode, int(r.activeSlots.Load()), 420)
+			_ = r.RegisterOrHeartbeat(context.Background())
+		}()
+		r.executeLeasedJob(ctx, j)
+	}(*job)
+	return true, nil
+}
+
+// ProcessJobOnce synchronously leases and executes a single job (ideal for `--once` and unit tests).
+func (r *Runner) ProcessJobOnce(ctx context.Context) (*store.WorkerJob, error) {
+	if err := os.MkdirAll(r.Cfg.WorkspacesDir, 0o750); err != nil {
+		return nil, err
+	}
+	job, err := r.leaseNext(ctx)
+	if err != nil || job == nil {
+		return nil, err
+	}
+	r.activeSlots.Add(1)
+	defer r.activeSlots.Add(-1)
+	r.executeLeasedJob(ctx, *job)
+	return job, nil
+}
+
+func (r *Runner) leaseNext(ctx context.Context) (*store.WorkerJob, error) {
+	caps := r.DetectCapabilities(ctx)
+	var resp struct {
+		OK  bool             `json:"ok"`
+		Job *store.WorkerJob `json:"job"`
+	}
+	if err := r.postJSON(ctx, "/api/v1/workers/jobs/lease", map[string]any{
+		"worker_id":    r.Cfg.WorkerID,
+		"capabilities": caps,
+	}, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Job, nil
+}
+
+func (r *Runner) executeLeasedJob(ctx context.Context, job store.WorkerJob) {
+	r.logf("leased job %s (%s #%d: %s)", job.ID, job.RepoName, job.GitHubIssueNumber, job.Title)
+	_ = r.reportJob(ctx, job.ID, "running", "", 0, "", "Preparing isolated worktree")
+
+	chosenRunner := r.pickRunner(ctx, job.PreferredRunner)
+	if chosenRunner == "" && !r.Cfg.DryRun {
+		msg := "No authenticated Claude Pro Max or Antigravity (AGY) license available on this worker."
+		r.logf("job %s aborted: %s", job.ID, msg)
+		_ = r.reportJob(ctx, job.ID, "failed", "", 0, "", msg)
+		return
+	}
+	if chosenRunner == "" {
+		chosenRunner = harness.RunnerClaudeMax
+	}
+
+	repoPath, err := r.ensureRepoCheckout(ctx, job.RepoName)
+	if err != nil {
+		r.failJob(ctx, job, fmt.Sprintf("prepare repo checkout %s: %v", job.RepoName, err))
+		return
+	}
+
+	slug := sanitizeSlug(job.Title)
+	branch := fmt.Sprintf("agent/gh-%d-%s", job.GitHubIssueNumber, slug)
+	if job.GitHubIssueNumber == 0 {
+		branch = fmt.Sprintf("agent/%s-%s", strings.ToLower(job.ID), slug)
+	}
+	wtPath := filepath.Join(r.Cfg.WorkspacesDir, "worktrees", fmt.Sprintf("%s-%d", job.ID, time.Now().Unix()))
+	baseBranch := detectBaseBranch(ctx, repoPath)
+
+	if err := createIsolatedWorktree(ctx, repoPath, wtPath, branch, baseBranch); err != nil {
+		r.failJob(ctx, job, fmt.Sprintf("create worktree %s: %v", branch, err))
+		return
+	}
+	defer cleanupWorktree(repoPath, wtPath)
+
+	if !r.Cfg.DryRun && job.GitHubIssueNumber > 0 {
+		_ = editGHLabels(ctx, job.RepoName, job.GitHubIssueNumber, []string{"ai-in-progress"}, []string{"ai-ready"})
+	}
+
+	// Build scoped execution prompt.
+	prompt := buildWorkerPrompt(job, branch)
+	var lastSummary string
+
+	for attempt := 0; attempt <= r.Cfg.MaxVerifyRetries; attempt++ {
+		if attempt > 0 {
+			r.logf("job %s verification retry %d/%d", job.ID, attempt, r.Cfg.MaxVerifyRetries)
+		}
+		res, execErr := r.Executor.Execute(ctx, wtPath, job, chosenRunner, prompt)
+		if execErr != nil {
+			r.failJob(ctx, job, fmt.Sprintf("agent execution (%s) failed: %v", chosenRunner, execErr))
+			return
+		}
+		lastSummary = res.Summary
+
+		// Run repo-specific verification checks inside the isolated worktree.
+		verifyOut, verifyErr := runRepoVerification(ctx, wtPath, job.AppName)
+		if verifyErr == nil {
+			break
+		}
+		if attempt >= r.Cfg.MaxVerifyRetries {
+			r.failJob(ctx, job, fmt.Sprintf("verification failed after %d retries:\n%s", r.Cfg.MaxVerifyRetries, tailText(verifyOut, 1200)))
+			return
+		}
+		prompt = fmt.Sprintf("Verification checks failed on attempt %d/%d. Fix ONLY the failing issue inside your declared scope paths (%s) and re-verify.\n\nFailure output:\n%s",
+			attempt+1, r.Cfg.MaxVerifyRetries, strings.Join(job.ScopePaths, ", "), tailText(verifyOut, 3000))
+	}
+
+	// Stage & commit changes inside isolated worktree.
+	changed, commitErr := commitWorktreeChanges(ctx, wtPath, job, chosenRunner)
+	if commitErr != nil {
+		r.failJob(ctx, job, fmt.Sprintf("git commit failed: %v", commitErr))
+		return
+	}
+	if !changed {
+		r.logf("job %s completed with no file changes", job.ID)
+		_ = r.reportJob(ctx, job.ID, "completed", "", 0, "", "Completed cleanly (no repository changes needed). "+lastSummary)
+		return
+	}
+
+	if r.Cfg.DryRun {
+		r.logf("job %s dry-run succeeded on branch %s", job.ID, branch)
+		_ = r.reportJob(ctx, job.ID, "completed", "", 0, "", fmt.Sprintf("Dry-run verified & committed on %s (%s). %s", branch, chosenRunner, lastSummary))
+		return
+	}
+
+	// Push branch & open real GitHub PR, then immediately invoke Hub cross-harness adversarial review!
+	if err := pushBranch(ctx, wtPath, branch); err != nil {
+		r.failJob(ctx, job, fmt.Sprintf("git push %s failed: %v", branch, err))
+		return
+	}
+	prNum, prURL, err := openGitHubPR(ctx, wtPath, job, branch, baseBranch, chosenRunner, lastSummary)
+	if err != nil {
+		r.failJob(ctx, job, fmt.Sprintf("open PR failed: %v", err))
+		return
+	}
+	r.logf("job %s opened PR #%d (%s) — triggering Hub adversarial review", job.ID, prNum, prURL)
+	_ = r.reportJob(ctx, job.ID, "completed", "", prNum, prURL, fmt.Sprintf("Opened PR #%d via %s", prNum, chosenRunner))
+	_ = r.postJSON(ctx, "/api/v1/factory/prs/review", map[string]any{
+		"repo":      job.RepoName,
+		"pr_number": prNum,
+	}, nil)
+}
+
+func (r *Runner) failJob(ctx context.Context, job store.WorkerJob, reason string) {
+	r.logf("job %s failed: %s", job.ID, reason)
+	if !r.Cfg.DryRun && job.GitHubIssueNumber > 0 {
+		_ = editGHLabels(ctx, job.RepoName, job.GitHubIssueNumber, []string{"needs-human"}, []string{"ai-in-progress"})
+	}
+	_ = r.reportJob(ctx, job.ID, "failed", "", 0, "", reason)
+}
+
+func (r *Runner) reportJob(ctx context.Context, jobID, status, runID string, prNum int, prURL, summary string) error {
+	return r.postJSON(ctx, "/api/v1/workers/jobs/"+jobID+"/complete", map[string]any{
+		"status":         status,
+		"run_id":         runID,
+		"pr_number":      prNum,
+		"pr_url":         prURL,
+		"result_summary": summary,
+	}, nil)
+}
+
+func (r *Runner) pickRunner(ctx context.Context, preferred string) string {
+	caps := r.DetectCapabilities(ctx)
+	capSet := map[string]bool{}
+	for _, c := range caps {
+		capSet[c] = true
+	}
+	if preferred != "" && capSet[preferred] {
+		return preferred
+	}
+	for _, order := range []string{harness.RunnerClaudeMax, harness.RunnerGeminiUltra, harness.RunnerPi, harness.RunnerCodex, harness.RunnerOpenCode} {
+		if capSet[order] {
+			return order
+		}
+	}
+	return ""
+}
+
+func (r *Runner) ensureRepoCheckout(ctx context.Context, repoName string) (string, error) {
+	if p, ok := r.Cfg.RepoPaths[repoName]; ok && p != "" {
+		if _, err := os.Stat(filepath.Join(p, ".git")); err == nil {
+			return p, nil
+		}
+	}
+	// Ask Hub if a local checkout path is registered for this repo (Stage 1 local convenience).
+	var reposResp struct {
+		Repos []store.RegisteredRepo `json:"repos"`
+	}
+	if err := r.getJSON(ctx, "/api/v1/repos", &reposResp); err == nil {
+		for _, reg := range reposResp.Repos {
+			if reg.Name == repoName && reg.LocalPath != "" {
+				if _, err := os.Stat(filepath.Join(reg.LocalPath, ".git")); err == nil {
+					return reg.LocalPath, nil
+				}
+			}
+		}
+	}
+	// Stage 2 dedicated worker: clone into WorkspacesDir/repos/<owner>__<repo>.
+	safeName := strings.ReplaceAll(repoName, "/", "__")
+	target := filepath.Join(r.Cfg.WorkspacesDir, "repos", safeName)
+	if _, err := os.Stat(filepath.Join(target, ".git")); err == nil {
+		_ = exec.CommandContext(ctx, "git", "-C", target, "fetch", "origin", "--prune").Run()
+		return target, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+		return "", err
+	}
+	ghBin := harness.ResolveBinary("gh", "")
+	if ghBin == "" {
+		return "", fmt.Errorf("gh CLI required to clone %s", repoName)
+	}
+	out, err := exec.CommandContext(ctx, ghBin, "repo", "clone", repoName, target).CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("gh repo clone %s: %w: %s", repoName, err, strings.TrimSpace(string(out)))
+	}
+	return target, nil
+}
+
+func detectBaseBranch(ctx context.Context, repoPath string) string {
+	out, err := exec.CommandContext(ctx, "git", "-C", repoPath, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").Output()
+	if err == nil {
+		b := strings.TrimPrefix(strings.TrimSpace(string(out)), "origin/")
+		if b != "" {
+			return b
+		}
+	}
+	if err := exec.CommandContext(ctx, "git", "-C", repoPath, "rev-parse", "--verify", "main").Run(); err == nil {
+		return "main"
+	}
+	return "HEAD"
+}
+
+func createIsolatedWorktree(ctx context.Context, repoPath, wtPath, branch, baseBranch string) error {
+	if err := os.MkdirAll(filepath.Dir(wtPath), 0o750); err != nil {
+		return err
+	}
+	startPoint := baseBranch
+	if err := exec.CommandContext(ctx, "git", "-C", repoPath, "rev-parse", "--verify", "origin/"+baseBranch).Run(); err == nil {
+		startPoint = "origin/" + baseBranch
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", repoPath, "worktree", "add", "-B", branch, wtPath, startPoint)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func cleanupWorktree(repoPath, wtPath string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	_ = exec.CommandContext(ctx, "git", "-C", repoPath, "worktree", "remove", "--force", wtPath).Run()
+	_ = os.RemoveAll(wtPath)
+}
+
+func runRepoVerification(ctx context.Context, wtPath, appName string) (string, error) {
+	cmdCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+
+	// 1. Substrate / monorepo scoped check script if present.
+	if _, err := os.Stat(filepath.Join(wtPath, "scripts", "check-all.sh")); err == nil {
+		args := []string{"scripts/check-all.sh", "--changed"}
+		if appName != "" {
+			args = []string{"scripts/check-all.sh", "--app", appName}
+		}
+		out, err := exec.CommandContext(cmdCtx, "bash", args...).CombinedOutput()
+		return string(out), err
+	}
+	// 2. Go repo verification.
+	if _, err := os.Stat(filepath.Join(wtPath, "go.mod")); err == nil {
+		cmd := exec.CommandContext(cmdCtx, "go", "test", "./...")
+		cmd.Dir = wtPath
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	// 3. App-scoped package.json verification.
+	if appName != "" {
+		appDir := filepath.Join(wtPath, "apps", appName)
+		if _, err := os.Stat(filepath.Join(appDir, "package.json")); err == nil {
+			cmd := exec.CommandContext(cmdCtx, "npm", "test")
+			cmd.Dir = appDir
+			out, err := cmd.CombinedOutput()
+			return string(out), err
+		}
+	}
+	return "no repository test runner detected (clean pass)", nil
+}
+
+func commitWorktreeChanges(ctx context.Context, wtPath string, job store.WorkerJob, runner string) (bool, error) {
+	statusOut, err := exec.CommandContext(ctx, "git", "-C", wtPath, "status", "--porcelain").Output()
+	if err != nil {
+		return false, err
+	}
+	if strings.TrimSpace(string(statusOut)) == "" {
+		return false, nil
+	}
+	if out, err := exec.CommandContext(ctx, "git", "-C", wtPath, "add", "-A").CombinedOutput(); err != nil {
+		return false, fmt.Errorf("git add: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	scope := job.AppName
+	if scope == "" {
+		scope = job.Workstream
+	}
+	msg := fmt.Sprintf("feat(%s): %s", scope, job.Title)
+	if job.GitHubIssueNumber > 0 {
+		msg += fmt.Sprintf("\n\nCloses #%d\nBuilt-By: darkfactory (%s)", job.GitHubIssueNumber, runner)
+	}
+	if _, err := exec.CommandContext(ctx, "git", "-C", wtPath, "commit", "-m", msg).CombinedOutput(); err != nil {
+		out, err2 := exec.CommandContext(ctx, "git", "-C", wtPath,
+			"-c", "user.name=darkfactory", "-c", "user.email=darkfactory@local.invalid",
+			"commit", "-m", msg).CombinedOutput()
+		if err2 != nil {
+			return false, fmt.Errorf("git commit: %w: %s", err2, strings.TrimSpace(string(out)))
+		}
+	}
+	return true, nil
+}
+
+func pushBranch(ctx context.Context, wtPath, branch string) error {
+	out, err := exec.CommandContext(ctx, "git", "-C", wtPath, "push", "-u", "origin", branch).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+var prURLNumRe = regexp.MustCompile(`/pull/(\d+)$`)
+
+func openGitHubPR(ctx context.Context, wtPath string, job store.WorkerJob, branch, baseBranch, runner, summary string) (int, string, error) {
+	ghBin := harness.ResolveBinary("gh", "")
+	if ghBin == "" {
+		return 0, "", fmt.Errorf("gh CLI not found")
+	}
+	body := fmt.Sprintf("## Autonomous Factory PR\n\n- **Worker Job:** `%s`\n- **Builder Harness:** `%s`\n- **Workstream:** `%s`\n", job.ID, runner, job.Workstream)
+	if job.GitHubIssueNumber > 0 {
+		body += fmt.Sprintf("- **Resolves:** Closes #%d\n", job.GitHubIssueNumber)
+	}
+	if summary != "" {
+		body += fmt.Sprintf("\n### Implementation Notes\n%s\n", summary)
+	}
+	body += "\n> Submitted automatically by `df worker`. Cross-harness adversarial risk review runs next."
+
+	args := []string{"pr", "create", "--repo", job.RepoName, "--base", baseBranch, "--head", branch, "--title", job.Title, "--body", body, "--label", "ai-review"}
+	if job.Workstream != "" {
+		args = append(args, "--label", "workstream:"+job.Workstream)
+	}
+	cmd := exec.CommandContext(ctx, ghBin, args...)
+	cmd.Dir = wtPath
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return 0, "", fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	prURL := strings.TrimSpace(string(out))
+	prNum := 0
+	if m := prURLNumRe.FindStringSubmatch(prURL); len(m) == 2 {
+		prNum, _ = strconv.Atoi(m[1])
+	}
+	return prNum, prURL, nil
+}
+
+func editGHLabels(ctx context.Context, repo string, issueNum int, add, remove []string) error {
+	ghBin := harness.ResolveBinary("gh", "")
+	if ghBin == "" {
+		return nil
+	}
+	args := []string{"issue", "edit", strconv.Itoa(issueNum), "--repo", repo}
+	for _, l := range add {
+		args = append(args, "--add-label", l)
+	}
+	for _, l := range remove {
+		args = append(args, "--remove-label", l)
+	}
+	return exec.CommandContext(ctx, ghBin, args...).Run()
+}
+
+func buildWorkerPrompt(job store.WorkerJob, branch string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "You are an autonomous darkfactory worker operating inside isolated worktree branch `%s` for repository `%s`.\n", branch, job.RepoName)
+	fmt.Fprintf(&b, "Task: %s (Issue #%d · Workstream: %s)\n", job.Title, job.GitHubIssueNumber, job.Workstream)
+	if len(job.ScopePaths) > 0 {
+		fmt.Fprintf(&b, "Strict Scope Paths (DO NOT edit files outside these paths): %s\n", strings.Join(job.ScopePaths, ", "))
+	}
+	b.WriteString("\nInstructions:\n")
+	b.WriteString("1. Follow AGENTS.md, CLAUDE.md, and the app's objective.yaml KPIs & SLO guardrails.\n")
+	b.WriteString("2. Make clean, minimal, well-tested edits strictly inside your scope paths.\n")
+	b.WriteString("3. Do NOT push or merge directly; leave your verified changes in the worktree for df worker to test, commit, and open a PR.\n\n")
+	b.WriteString("Specification:\n")
+	b.WriteString(job.Prompt)
+	return b.String()
+}
+
+func (r *Runner) postJSON(ctx context.Context, path string, payload any, out any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.Cfg.HubURL+path, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := r.Cfg.HTTPClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("POST %s => HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if out != nil && len(body) > 0 {
+		return json.Unmarshal(body, out)
+	}
+	return nil
+}
+
+func (r *Runner) getJSON(ctx context.Context, path string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.Cfg.HubURL+path, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := r.Cfg.HTTPClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("GET %s => HTTP %d", path, resp.StatusCode)
+	}
+	return json.Unmarshal(body, out)
+}
+
+var nonSlugRe = regexp.MustCompile(`[^a-z0-9]+`)
+
+func sanitizeSlug(s string) string {
+	clean := nonSlugRe.ReplaceAllString(strings.ToLower(s), "-")
+	clean = strings.Trim(clean, "-")
+	if len(clean) > 36 {
+		clean = strings.Trim(clean[:36], "-")
+	}
+	if clean == "" {
+		return "task"
+	}
+	return clean
+}
+
+func tailText(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return "... " + s[len(s)-max:]
+}
+
+var _ = sandbox.CreateWIPCheckpoint

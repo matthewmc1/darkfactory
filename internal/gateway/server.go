@@ -167,6 +167,10 @@ func (s *Server) withWriteAuth(h authedHandler) http.HandlerFunc {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "read-only share links cannot perform mutating or PTY actions"})
 			return
 		}
+		if strings.EqualFold(strings.TrimSpace(p.Role), "sre") {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "sre role is scoped to /api/v1/sre/* observability and incident endpoints"})
+			return
+		}
 		h(w, r, p)
 	})
 }

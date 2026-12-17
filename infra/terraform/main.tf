@@ -67,6 +67,12 @@ resource "google_service_account" "recorder" {
   display_name = "darkfactory Tailscale SSH tsrecorder identity"
 }
 
+resource "google_service_account" "obs" {
+  count        = var.enable_sre_obs_plane ? 1 : 0
+  account_id   = "sa-darkfactory-obs"
+  display_name = "darkfactory Stage 2 SRE Observability & Incident Triage identity"
+}
+
 resource "google_compute_instance" "darkfactory_host" {
   name         = "darkfactory-${var.environment}-host-01"
   machine_type = var.host_machine_type
@@ -129,6 +135,52 @@ resource "google_compute_instance" "tsrecorder" {
   service_account {
     email  = google_service_account.recorder.email
     scopes = ["https://www.googleapis.com/auth/logging.write"]
+  }
+
+  shielded_instance_config {
+    enable_secure_boot          = true
+    enable_vtpm                 = true
+    enable_integrity_monitoring = true
+  }
+
+  metadata = {
+    enable-oslogin         = "FALSE"
+    block-project-ssh-keys = "TRUE"
+  }
+}
+
+# Stage 2: Dedicated SRE Observability & Incident Plane (reached over Tailscale by group:sre via tag:darkfactory-obs).
+resource "google_compute_instance" "darkfactory_obs" {
+  count        = var.enable_sre_obs_plane ? 1 : 0
+  name         = "darkfactory-${var.environment}-obs-01"
+  machine_type = var.obs_machine_type
+  zone         = var.zone
+  tags         = ["darkfactory-obs"]
+  labels = merge(local.common_labels, {
+    component = "sre-observability"
+  })
+
+  boot_disk {
+    initialize_params {
+      image = "ubuntu-os-cloud/ubuntu-2404-lts-amd64"
+      size  = 150
+      type  = "pd-balanced"
+    }
+  }
+
+  network_interface {
+    subnetwork = google_compute_subnetwork.darkfactory.id
+    # Intentionally NO access_config block: zero public IPv4 address.
+  }
+
+  service_account {
+    email = google_service_account.obs[0].email
+    scopes = [
+      "https://www.googleapis.com/auth/logging.read",
+      "https://www.googleapis.com/auth/logging.write",
+      "https://www.googleapis.com/auth/monitoring.read",
+      "https://www.googleapis.com/auth/monitoring.write",
+    ]
   }
 
   shielded_instance_config {
