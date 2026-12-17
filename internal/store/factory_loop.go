@@ -343,6 +343,36 @@ func (s *Store) GetAppObjective(ctx context.Context, repoName, appName string) (
 	return scanAppObjective(row)
 }
 
+func (s *Store) GetAppObjectiveByID(ctx context.Context, id string) (AppObjective, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, repo_name, app_name, display_name, owner, mission, manifest_path,
+		       portfolio_weight, north_star_metric, north_star_target, north_star_current,
+		       north_star_unit, north_star_source, kpis_json, slo_json, workstreams_json,
+		       risk_overrides_json, observability_json, gap_score, updated_at
+		FROM app_objectives WHERE id = ?
+	`, id)
+	return scanAppObjective(row)
+}
+
+// SweepStaleWorkerJobs re-queues jobs stuck in leased/running past maxAge so crashed workers never stall work.
+func (s *Store) SweepStaleWorkerJobs(ctx context.Context, maxAge time.Duration) (int, error) {
+	if maxAge <= 0 {
+		maxAge = 45 * time.Minute
+	}
+	cutoff := time.Now().UTC().Add(-maxAge).Format(time.RFC3339Nano)
+	now := NowUTC()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE worker_jobs
+		SET status = 'queued', worker_id = '', leased_at = '', result_summary = 'Re-queued after stale worker lease expired', updated_at = ?
+		WHERE status IN ('leased', 'running') AND updated_at < ?
+	`, now, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
 func (s *Store) ListAppObjectives(ctx context.Context, repoName string) ([]AppObjective, error) {
 	q := `
 		SELECT id, repo_name, app_name, display_name, owner, mission, manifest_path,

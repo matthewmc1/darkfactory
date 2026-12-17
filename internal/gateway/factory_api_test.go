@@ -2,6 +2,9 @@ package gateway
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -116,5 +119,50 @@ func TestFactoryStatusConfigSREWebhookAndWorkerQueueAPI(t *testing.T) {
 	h.ServeHTTP(rr, req(http.MethodPost, "/api/v1/workers/jobs/"+leaseResp.Job.ID+"/complete", `{"status":"completed","pr_number":42,"result_summary":"Opened PR #42"}`))
 	if rr.Code != http.StatusOK {
 		t.Fatalf("complete job => %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 5. Verify GitHub App webhook HMAC enforcement (401 without valid signature, 200 with valid signature).
+	t.Setenv("DARKFACTORY_GITHUB_WEBHOOK_SECRET", "test-secret-xyz")
+	whBody := `{"action":"labeled","label":{"name":"bug"},"repository":{"full_name":"matthewmc1/darkfactory"}}`
+	badReq := req(http.MethodPost, "/api/v1/webhooks/github", whBody)
+	badReq.Header.Set("X-GitHub-Event", "issues")
+	badReq.Header.Set("X-Hub-Signature-256", "sha256=0000")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, badReq)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on invalid webhook signature, got %d", rr.Code)
+	}
+	mac := hmac.New(sha256.New, []byte("test-secret-xyz"))
+	mac.Write([]byte(whBody))
+	goodReq := req(http.MethodPost, "/api/v1/webhooks/github", whBody)
+	goodReq.Header.Set("X-GitHub-Event", "issues")
+	goodReq.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, goodReq)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid webhook signature, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 6. Verify strict Engineer vs SRE RBAC isolation (Stage 2 GCP split).
+	sreSrv := &Server{
+		Config:  config.DefaultHostConfig(),
+		Store:   st,
+		Tasks:   eng,
+		Factory: fEng,
+		Auth: &auth.DevLoopbackAuth{
+			Principal: auth.Principal{UID: 2002, Username: "sre1", TailscaleLogin: "sre1@example.invalid", Role: "sre"},
+			Store:     st,
+		},
+	}
+	sh := sreSrv.Handler()
+	rr = httptest.NewRecorder()
+	sh.ServeHTTP(rr, req(http.MethodGet, "/api/v1/sre/incidents", ""))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("SRE principal should access /api/v1/sre/incidents, got %d", rr.Code)
+	}
+	rr = httptest.NewRecorder()
+	sh.ServeHTTP(rr, req(http.MethodPatch, "/api/v1/factory/config", `{"auto_merge_enabled":false}`))
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("SRE principal MUST be forbidden from mutating Hub config, got %d", rr.Code)
 	}
 }

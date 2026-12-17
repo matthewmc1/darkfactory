@@ -54,6 +54,22 @@ export function FactoryLoopView({ status, projects, readOnly, onRefresh }: Props
   const [banner, setBanner] = useState<string | null>(null);
   const [proposals, setProposals] = useState<PlannedTicketProposal[]>([]);
   const [selectedRepo, setSelectedRepo] = useState<string>('');
+  const [showSettings, setShowSettings] = useState(false);
+  const [capInput, setCapInput] = useState<string>('');
+  const [pollInput, setPollInput] = useState<string>('');
+  const [projOwnerInput, setProjOwnerInput] = useState<string>('');
+  const [projNumInput, setProjNumInput] = useState<string>('');
+  const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
+
+  const copyCommand = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedCmd(key);
+      window.setTimeout(() => setCopiedCmd(null), 1800);
+    } catch {
+      setBanner(`Copy manually: ${text}`);
+    }
+  };
 
   const realRepos = projects.filter((p) => p.name.includes('/') && !p.name.startsWith('org/'));
   const targetRepo = selectedRepo || realRepos[0]?.name || 'matthewmc1/darkfactory';
@@ -186,40 +202,147 @@ export function FactoryLoopView({ status, projects, readOnly, onRefresh }: Props
       </div>
 
       {/* Defense-in-Depth Policy Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#e5e3dc] bg-white px-4 py-3 text-xs">
-        <div className="flex flex-wrap items-center gap-4">
-          <span className="inline-flex items-center gap-1.5 font-medium text-[#111110]">
-            <ShieldCheck className="h-4 w-4 text-[#0e6b44]" />
-            Defense-in-Depth Auto-Merge:
-          </span>
-          <button
-            type="button"
-            disabled={readOnly || busy !== null}
-            onClick={() =>
-              runAction('toggle-am', async () => {
-                await api.updateFactoryConfig({ auto_merge_enabled: !config.auto_merge_enabled });
-                return `Low-risk auto-merge ${!config.auto_merge_enabled ? 'ENABLED' : 'PAUSED (dry-run)'}.`;
-              })
-            }
-            className={`rounded-full border px-2.5 py-0.5 font-semibold transition ${
-              config.auto_merge_enabled
-                ? 'border-[#b7e2cd] bg-[#e7f4ee] text-[#0e6b44]'
-                : 'border-[#f4d7aa] bg-[#fef4e5] text-[#9a5504]'
-            }`}
-          >
-            {config.auto_merge_enabled ? 'LOW RISK AUTO-MERGE ON' : 'DRY-RUN (HUMAN MERGE ONLY)'}
-          </button>
-          <span className="text-[#57554e]">
-            Static Floor: auth / billing / infra / CI / migrations forced ≥ <strong>medium</strong>
-          </span>
-          <span className="text-[#57554e]">CI retries: <strong>{config.max_ci_retries}</strong></span>
+      <div className="rounded-xl border border-[#e5e3dc] bg-white px-4 py-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="inline-flex items-center gap-1.5 font-medium text-[#111110]">
+              <ShieldCheck className="h-4 w-4 text-[#0e6b44]" />
+              Autonomous Loop:
+            </span>
+            <button
+              type="button"
+              disabled={readOnly || busy !== null}
+              onClick={() =>
+                runAction('toggle-loop', async () => {
+                  await api.updateFactoryConfig({ enabled: !config.enabled });
+                  return `Continuous background GitHub loop ${!config.enabled ? 'ENABLED' : 'PAUSED'}.`;
+                })
+              }
+              className={`rounded-full border px-2.5 py-0.5 font-semibold transition ${
+                config.enabled
+                  ? 'border-[#b7e2cd] bg-[#e7f4ee] text-[#0e6b44]'
+                  : 'border-[#e5e3dc] bg-[#f4f3ee] text-[#57554e]'
+              }`}
+            >
+              {config.enabled ? `LOOP ON (${config.poll_interval_sec}s)` : 'LOOP PAUSED'}
+            </button>
+            <button
+              type="button"
+              disabled={readOnly || busy !== null}
+              onClick={() =>
+                runAction('toggle-am', async () => {
+                  await api.updateFactoryConfig({ auto_merge_enabled: !config.auto_merge_enabled });
+                  return `Low-risk auto-merge ${!config.auto_merge_enabled ? 'ENABLED' : 'PAUSED (dry-run)'}.`;
+                })
+              }
+              className={`rounded-full border px-2.5 py-0.5 font-semibold transition ${
+                config.auto_merge_enabled
+                  ? 'border-[#b7e2cd] bg-[#e7f4ee] text-[#0e6b44]'
+                  : 'border-[#f4d7aa] bg-[#fef4e5] text-[#9a5504]'
+              }`}
+            >
+              {config.auto_merge_enabled ? 'LOW RISK AUTO-MERGE ON' : 'DRY-RUN (HUMAN MERGE ONLY)'}
+            </button>
+            <span className="text-[#57554e]">
+              Static Floor: auth / billing / infra / CI / migrations forced ≥ <strong>medium</strong>
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#57554e]">
+            <span>
+              Webhooks:{' '}
+              <strong className={status.github_webhook_configured ? 'text-[#0e6b44]' : 'text-[#8a877f]'}>
+                {status.github_webhook_configured ? 'HMAC Active' : 'Polling (Stage 1)'}
+              </strong>
+            </span>
+            <span>
+              Project v2:{' '}
+              <span className={status.project_v2_ready ? 'font-semibold text-[#0e6b44]' : 'font-medium text-[#9a5504]'}>
+                {status.project_v2_ready ? 'Synced' : 'Needs `gh auth refresh -s project`'}
+              </span>
+            </span>
+            {!readOnly && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCapInput(String(config.daily_auto_merge_cap));
+                  setPollInput(String(config.poll_interval_sec));
+                  setProjOwnerInput(config.github_project_owner || '');
+                  setProjNumInput(String(config.github_project_number || 0));
+                  setShowSettings((v) => !v);
+                }}
+                className="rounded border border-[#e5e3dc] bg-[#faf9f6] px-2 py-0.5 font-medium text-[#111110] hover:border-[#111110]"
+              >
+                {showSettings ? 'Hide Policy' : 'Edit Policy'}
+              </button>
+            )}
+          </div>
         </div>
-        <div className="text-[11px] text-[#57554e]">
-          Project v2 Mirror:{' '}
-          <span className={status.project_v2_ready ? 'font-semibold text-[#0e6b44]' : 'font-medium text-[#9a5504]'}>
-            {status.project_v2_detail}
-          </span>
-        </div>
+
+        {showSettings && !readOnly && (
+          <div className="mt-3 grid gap-3 border-t border-[#e5e3dc] pt-3 sm:grid-cols-5">
+            <label className="block">
+              <span className="text-[10px] font-semibold uppercase text-[#8a877f]">Poll Interval (s)</span>
+              <input
+                type="number"
+                min={15}
+                value={pollInput}
+                onChange={(e) => setPollInput(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-2.5 py-1.5 text-xs text-[#111110]"
+              />
+            </label>
+            <label className="block">
+              <span className="text-[10px] font-semibold uppercase text-[#8a877f]">Daily Auto-Merge Cap</span>
+              <input
+                type="number"
+                min={0}
+                value={capInput}
+                onChange={(e) => setCapInput(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-2.5 py-1.5 text-xs text-[#111110]"
+              />
+            </label>
+            <label className="block">
+              <span className="text-[10px] font-semibold uppercase text-[#8a877f]">GitHub Project Owner</span>
+              <input
+                type="text"
+                placeholder="your-org"
+                value={projOwnerInput}
+                onChange={(e) => setProjOwnerInput(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-2.5 py-1.5 text-xs text-[#111110]"
+              />
+            </label>
+            <label className="block">
+              <span className="text-[10px] font-semibold uppercase text-[#8a877f]">Project v2 #</span>
+              <input
+                type="number"
+                min={0}
+                value={projNumInput}
+                onChange={(e) => setProjNumInput(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-2.5 py-1.5 text-xs text-[#111110]"
+              />
+            </label>
+            <div className="flex items-end">
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() =>
+                  runAction('save-policy', async () => {
+                    await api.updateFactoryConfig({
+                      poll_interval_sec: Math.max(15, Number(pollInput) || 60),
+                      daily_auto_merge_cap: Math.max(0, Number(capInput) || 0),
+                      github_project_owner: projOwnerInput.trim(),
+                      github_project_number: Math.max(0, Number(projNumInput) || 0),
+                    });
+                    setShowSettings(false);
+                    return 'Updated autonomous factory loop policy and GitHub Project v2 settings.';
+                  })
+                }
+                className="w-full rounded-lg bg-[#111110] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#2a2a28] disabled:opacity-50"
+              >
+                Save Policy
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Section 1: Adversarial PR Risk Queue & Needs-Human Issue Promotion */}
@@ -671,6 +794,31 @@ export function FactoryLoopView({ status, projects, readOnly, onRefresh }: Props
               </div>
             </div>
           )}
+
+          {/* Connect Autonomous Mac Worker CLI / LaunchAgent */}
+          <div className="mt-4 rounded-lg border border-[#e5e3dc] bg-[#faf9f6] p-3 text-[11px]">
+            <div className="font-semibold text-[#111110]">Run Autonomous Mac Worker (`df worker`)</div>
+            <div className="mt-2 space-y-1.5">
+              {[
+                { key: 'local', label: 'Stage 1 Local', cmd: './bin/df worker --hub http://127.0.0.1:8443 --max-slots 2' },
+                { key: 'launchd', label: 'Stage 2 24/7 LaunchAgent', cmd: './bin/df worker install-launchd --hub https://darkfactory.<tailnet>.ts.net --max-slots 3' },
+              ].map((item) => (
+                <div key={item.key} className="flex items-center justify-between gap-2 rounded bg-white px-2 py-1.5 ring-1 ring-[#e5e3dc]">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[10px] font-medium text-[#8a877f]">{item.label}</div>
+                    <code className="block truncate font-mono-code text-[10px] text-[#111110]">{item.cmd}</code>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void copyCommand(item.key, item.cmd)}
+                    className="shrink-0 rounded border border-[#e5e3dc] px-2 py-0.5 text-[10px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110]"
+                  >
+                    {copiedCmd === item.key ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
         </section>
       </div>
     </div>

@@ -816,6 +816,16 @@ export interface PlannedTicketProposal {
 export interface FactoryStatusResponse {
   config: FactoryLoopConfig;
   funnel: FactoryPipelineFunnel;
+  last_tick?: {
+    tick_at: string;
+    objectives_scanned: number;
+    ai_ready_queued: string[];
+    prs_reviewed: string[];
+    prs_auto_merged: string[];
+    prs_escalated: string[];
+    errors: string[];
+  };
+  github_webhook_configured?: boolean;
   project_v2_ready: boolean;
   project_v2_detail: string;
   objectives: AppObjective[];

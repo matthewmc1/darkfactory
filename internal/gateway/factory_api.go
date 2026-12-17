@@ -29,17 +29,19 @@ type FactoryPipelineFunnel struct {
 
 // FactoryStatusResponse is the unified snapshot backing the Factory Loop, Objectives, SRE & Worker Fleet UI.
 type FactoryStatusResponse struct {
-	Config           store.FactoryLoopConfig `json:"config"`
-	Funnel           FactoryPipelineFunnel   `json:"funnel"`
-	ProjectV2Ready   bool                    `json:"project_v2_ready"`
-	ProjectV2Detail  string                  `json:"project_v2_detail"`
-	Objectives       []store.AppObjective    `json:"objectives"`
-	PRReviews        []store.PRReview        `json:"pr_reviews"`
-	NeedsHumanIssues []store.ProjectIssue    `json:"needs_human_issues"`
-	AIReadyIssues    []store.ProjectIssue    `json:"ai_ready_issues"`
-	Incidents        []store.SREIncident     `json:"incidents"`
-	Workers          []store.WorkerNode      `json:"workers"`
-	Jobs             []store.WorkerJob       `json:"jobs"`
+	Config                  store.FactoryLoopConfig `json:"config"`
+	Funnel                  FactoryPipelineFunnel   `json:"funnel"`
+	LastTick                *factory.LoopTickReport `json:"last_tick,omitempty"`
+	GitHubWebhookConfigured bool                    `json:"github_webhook_configured"`
+	ProjectV2Ready          bool                    `json:"project_v2_ready"`
+	ProjectV2Detail         string                  `json:"project_v2_detail"`
+	Objectives              []store.AppObjective    `json:"objectives"`
+	PRReviews               []store.PRReview        `json:"pr_reviews"`
+	NeedsHumanIssues        []store.ProjectIssue    `json:"needs_human_issues"`
+	AIReadyIssues           []store.ProjectIssue    `json:"ai_ready_issues"`
+	Incidents               []store.SREIncident     `json:"incidents"`
+	Workers                 []store.WorkerNode      `json:"workers"`
+	Jobs                    []store.WorkerJob       `json:"jobs"`
 }
 
 func (s *Server) factoryEngine(p auth.Principal) *factory.Engine {
@@ -60,7 +62,11 @@ func (s *Server) registerFactoryRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/factory/prs/{id}/approve-merge", s.withWriteAuth(s.handleApproveAndMergePR))
 	mux.HandleFunc("GET /api/v1/factory/objectives", s.withAuth(s.handleListObjectives))
 	mux.HandleFunc("POST /api/v1/factory/objectives/scan", s.withWriteAuth(s.handleScanObjectives))
+	mux.HandleFunc("POST /api/v1/factory/objectives/{id}/metrics", s.withSREAuth(s.handleIngestObjectiveMetrics))
 	mux.HandleFunc("POST /api/v1/factory/planner/run", s.withWriteAuth(s.handleRunPlanner))
+
+	// Stage 2 Real-Time GitHub App Webhook Receiver (authenticated strictly via HMAC-SHA256).
+	mux.HandleFunc("POST /api/v1/webhooks/github", s.handleGitHubWebhook)
 
 	// SRE Observability & Incident Triage Plane (accessible to SRE role + Engineers/Admins).
 	mux.HandleFunc("GET /api/v1/sre/incidents", s.withSREAuth(s.handleListSREIncidents))
@@ -176,17 +182,19 @@ func (s *Server) buildFactoryStatus(ctx context.Context, p auth.Principal) Facto
 	}
 
 	return FactoryStatusResponse{
-		Config:           cfg,
-		Funnel:           funnel,
-		ProjectV2Ready:   projReady,
-		ProjectV2Detail:  projDetail,
-		Objectives:       objs,
-		PRReviews:        prs,
-		NeedsHumanIssues: needsHuman,
-		AIReadyIssues:    aiReady,
-		Incidents:        incidents,
-		Workers:          workers,
-		Jobs:             jobs,
+		Config:                  cfg,
+		Funnel:                  funnel,
+		LastTick:                eng.LastTickReport(),
+		GitHubWebhookConfigured: strings.TrimSpace(os.Getenv("DARKFACTORY_GITHUB_WEBHOOK_SECRET")) != "",
+		ProjectV2Ready:          projReady,
+		ProjectV2Detail:         projDetail,
+		Objectives:              objs,
+		PRReviews:               prs,
+		NeedsHumanIssues:        needsHuman,
+		AIReadyIssues:           aiReady,
+		Incidents:               incidents,
+		Workers:                 workers,
+		Jobs:                    jobs,
 	}
 }
 
@@ -373,6 +381,51 @@ func (s *Server) handleScanObjectives(w http.ResponseWriter, r *http.Request, p 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"objectives": objs})
+}
+
+func (s *Server) handleIngestObjectiveMetrics(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	var body factory.ObjectiveMetricsUpdate
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	eng := s.factoryEngine(p)
+	obj, inc, err := eng.IngestObjectiveMetrics(r.Context(), id, body)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "objective": obj, "incident": inc})
+}
+
+func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
+	secret := strings.TrimSpace(os.Getenv("DARKFACTORY_GITHUB_WEBHOOK_SECRET"))
+	if secret == "" {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "github webhook secret not configured (set DARKFACTORY_GITHUB_WEBHOOK_SECRET)"})
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1024*1024))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "read body failed"})
+		return
+	}
+	sig := r.Header.Get("X-Hub-Signature-256")
+	if !factory.VerifyGitHubWebhookSignature(secret, raw, sig) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid X-Hub-Signature-256"})
+		return
+	}
+	eventType := strings.TrimSpace(r.Header.Get("X-GitHub-Event"))
+	eng := s.Factory
+	if eng == nil {
+		eng = factory.NewEngine(s.Store, s.Tasks, s.Notify, 0)
+	}
+	out, err := eng.HandleGitHubWebhook(r.Context(), eventType, raw)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "outcome": out})
 }
 
 func (s *Server) handleRunPlanner(w http.ResponseWriter, r *http.Request, p auth.Principal) {

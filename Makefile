@@ -1,6 +1,6 @@
 .PHONY: web-install web-build web-sync build build-go build-linux build-release install-desktop test test-go test-web dev doctor tf-validate clean
 
-VERSION ?= 0.8.0
+VERSION ?= 0.9.0
 LDFLAGS := -s -w -X main.version=$(VERSION)
 BINARY := bin/df
 LINUX_BINARY := bin/df-linux-amd64

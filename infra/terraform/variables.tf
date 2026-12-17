@@ -38,3 +38,15 @@ variable "recorder_machine_type" {
   type        = string
   default     = "e2-small"
 }
+
+variable "enable_sre_obs_plane" {
+  description = "Provision a dedicated Stage 2 SRE Observability & Incident Triage VM scoped to Tailscale group:sre (tag:darkfactory-obs)."
+  type        = bool
+  default     = true
+}
+
+variable "obs_machine_type" {
+  description = "Compute Engine machine type for the dedicated GCP SRE Observability & OTel Collector node."
+  type        = string
+  default     = "e2-medium"
+}

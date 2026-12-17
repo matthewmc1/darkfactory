@@ -37,9 +37,10 @@ import (
 	"github.com/matthewmc1/darkfactory/internal/store"
 	"github.com/matthewmc1/darkfactory/internal/tasks"
 	"github.com/matthewmc1/darkfactory/internal/watchdog"
+	"github.com/matthewmc1/darkfactory/internal/worker"
 )
 
-var version = "0.8.0"
+var version = "0.9.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -87,6 +88,8 @@ func main() {
 		err = cmdOps(args)
 	case "factory":
 		err = cmdFactory(args)
+	case "worker":
+		err = cmdWorker(args)
 	case "version", "--version", "-v":
 		fmt.Printf("darkfactory %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
 	case "help", "-h", "--help":
@@ -110,6 +113,7 @@ Daemons & Local Desktop Mode:
   df gateway --config /etc/darkfactory/config.yaml   Run Tailscale WhoIs control plane (dfd)
   df broker  --uid <uid> --socket <path>             Run per-engineer isolated broker (dfd-user)
   df dev     [--listen 127.0.0.1:8443] [--seed]      Run zero-root local desktop mode on macOS/Linux
+  df worker  [--hub http://127.0.0.1:8443] [--max-slots 2] [--dry-run] [--once] | install-launchd  Run autonomous Mac/Linux execution worker
 
 Diagnostics & Agent Bridges:
   df doctor  [--local] [--remote <url>]              Verify desktop & remote host prerequisites
@@ -187,6 +191,7 @@ func cmdGateway(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	factoryEng.StartLoop(ctx)
 
 	// Background stale-lease sweeper (respecting approval_hold leases).
 	go func() {
@@ -461,6 +466,7 @@ func cmdDev(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	localBrk.StartSupervisor(ctx, 20*time.Second)
+	factoryEng.StartLoop(ctx)
 
 	httpSrv := &http.Server{Addr: *listen, Handler: srv.Handler()}
 	go func() {
@@ -1586,6 +1592,78 @@ func cmdFactory(args []string) error {
 		return fmt.Errorf("HTTP %d", code)
 	}
 	return nil
+}
+
+func cmdWorker(args []string) error {
+	if len(args) > 0 && (args[0] == "install-launchd" || args[0] == "print-launchd") {
+		sub := args[0]
+		fs := flag.NewFlagSet("worker "+sub, flag.ExitOnError)
+		hub := fs.String("hub", "https://darkfactory.tailnet.ts.net", "central darkfactory Hub URL")
+		workerID := fs.String("id", "", "stable worker node ID")
+		maxSlots := fs.Int("max-slots", 3, "max concurrent isolated agent worktrees")
+		_ = fs.Parse(args[1:])
+
+		dfBin, err := os.Executable()
+		if err != nil {
+			dfBin = "/usr/local/bin/df"
+		}
+		if *workerID == "" {
+			host, _ := os.Hostname()
+			*workerID = fmt.Sprintf("mac-%s", strings.ToLower(strings.TrimSpace(host)))
+		}
+		if sub == "print-launchd" {
+			fmt.Print(worker.RenderLaunchdPlist(dfBin, *hub, *workerID, *maxSlots, ""))
+			return nil
+		}
+		plistPath, err := worker.InstallLaunchdPlist(dfBin, *hub, *workerID, *maxSlots)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Installed LaunchAgent plist at %s\nLoad now with:\n  launchctl bootstrap gui/%d %s\n", plistPath, os.Getuid(), plistPath)
+		return nil
+	}
+
+	fs := flag.NewFlagSet("worker", flag.ExitOnError)
+	hub := fs.String("hub", apiBaseURL(""), "darkfactory Hub URL (local or GCP Tailscale HTTPS)")
+	workerID := fs.String("id", "", "worker node ID (defaults to os-hostname)")
+	workspacesDir := fs.String("workspaces", "", "directory for repo checkouts and isolated worktrees")
+	maxSlots := fs.Int("max-slots", 2, "maximum parallel isolated worktrees")
+	pollSec := fs.Int("poll-sec", 10, "hub queue poll interval in seconds")
+	maxRetries := fs.Int("max-retries", 2, "max automatic self-healing verification retries")
+	dryRun := fs.Bool("dry-run", false, "run full lease -> worktree -> verify lifecycle without pushing PRs")
+	once := fs.Bool("once", false, "lease and execute at most one queued job, then exit")
+	keepAwake := fs.String("awake", "auto", "keep-awake mode (auto|always|off)")
+	_ = fs.Parse(args)
+
+	r := worker.NewRunner(worker.Config{
+		HubURL:           *hub,
+		WorkerID:         *workerID,
+		WorkspacesDir:    *workspacesDir,
+		MaxSlots:         *maxSlots,
+		PollInterval:     time.Duration(*pollSec) * time.Second,
+		MaxVerifyRetries: *maxRetries,
+		DryRun:           *dryRun,
+		KeepAwakeMode:    *keepAwake,
+	})
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if *once {
+		if err := r.RegisterOrHeartbeat(ctx); err != nil {
+			return err
+		}
+		job, err := r.ProcessJobOnce(ctx)
+		if err != nil {
+			return err
+		}
+		if job == nil {
+			fmt.Println("No queued ai-ready jobs available on hub.")
+			return nil
+		}
+		fmt.Printf("Processed worker job %s (%s #%d)\n", job.ID, job.RepoName, job.GitHubIssueNumber)
+		return nil
+	}
+	return r.Run(ctx)
 }
 
 var _ = strconv.Itoa
