@@ -189,16 +189,39 @@ func extractShareToken(r *http.Request) string {
 	return strings.TrimSpace(r.Header.Get("X-Darkfactory-Share"))
 }
 
-// DevLoopbackAuth allows strictly loopback-only authentication for `df dev` on macOS/Linux workstations.
+// DevLoopbackAuth allows loopback-only authentication for `df dev`, or private LAN / Tailscale
+// CGNAT peers when AllowLAN is explicitly enabled (`df dev --lan`). Public internet IPs are always refused.
 type DevLoopbackAuth struct {
 	Principal Principal
 	Store     *store.Store
+	AllowLAN  bool
+}
+
+func isAllowedPrivatePeer(ipStr string) bool {
+	if ipStr == "127.0.0.1" || ipStr == "::1" || ipStr == "" || ipStr == "@" {
+		return true
+	}
+	parsed := net.ParseIP(ipStr)
+	if parsed == nil {
+		return false
+	}
+	if parsed.IsLoopback() || parsed.IsPrivate() || parsed.IsLinkLocalUnicast() {
+		return true
+	}
+	// Tailscale CGNAT 100.64.0.0/10
+	if ip4 := parsed.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+		return true
+	}
+	return false
 }
 
 func (d *DevLoopbackAuth) Authenticate(ctx context.Context, r *http.Request) (Principal, error) {
 	ip := extractPeerIP(r.RemoteAddr)
-	if ip != "127.0.0.1" && ip != "::1" && ip != "" && ip != "@" {
-		return Principal{}, fmt.Errorf("dev auth refuses non-loopback peer %q", ip)
+	isLoopback := ip == "127.0.0.1" || ip == "::1" || ip == "" || ip == "@"
+	if !isLoopback {
+		if !d.AllowLAN || !isAllowedPrivatePeer(ip) {
+			return Principal{}, fmt.Errorf("dev auth refuses non-loopback peer %q", ip)
+		}
 	}
 	if tok := extractShareToken(r); tok != "" && d.Store != nil {
 		if link, err := d.Store.LookupActiveShareLink(ctx, HashShareToken(tok)); err == nil {

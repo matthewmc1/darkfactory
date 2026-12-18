@@ -125,4 +125,19 @@ func TestDevLoopbackAuthRejectsNonLoopback(t *testing.T) {
 	if _, err := d.Authenticate(context.Background(), req); err == nil {
 		t.Fatal("expected non-loopback peer to be rejected by DevLoopbackAuth")
 	}
+
+	// With AllowLAN enabled, RFC1918 and Tailscale CGNAT peers pass while public IPs are still refused.
+	dLAN := &DevLoopbackAuth{Principal: Principal{UID: 501, Username: "dev", Role: "admin"}, AllowLAN: true}
+	for _, allowed := range []string{"192.168.1.50:12345", "10.10.0.5:443", "100.88.12.5:8443"} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.RemoteAddr = allowed
+		if _, err := dLAN.Authenticate(context.Background(), r); err != nil {
+			t.Fatalf("expected private peer %s allowed with AllowLAN=true, got %v", allowed, err)
+		}
+	}
+	pub := httptest.NewRequest(http.MethodGet, "/", nil)
+	pub.RemoteAddr = "8.8.8.8:54321"
+	if _, err := dLAN.Authenticate(context.Background(), pub); err == nil {
+		t.Fatal("expected public internet IP 8.8.8.8 to be rejected even with AllowLAN=true")
+	}
 }

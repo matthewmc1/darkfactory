@@ -24,15 +24,16 @@ import {
 import { useEffect, useState } from 'react';
 import { api } from '../api';
 import { ALL_HARNESS_OPTIONS, HarnessBadge, KpiStrip, PageHeader } from '../components/ui';
-import type { HarnessLicenseStatus, OpsStatusResponse } from '../types';
+import type { FactoryStatusResponse, HarnessLicenseStatus, OpsStatusResponse } from '../types';
 
 interface OpsViewProps {
   ops: OpsStatusResponse | null;
+  factory?: FactoryStatusResponse | null;
   readOnly: boolean;
   onRefresh: () => void;
 }
 
-export function OpsView({ ops, readOnly, onRefresh }: OpsViewProps) {
+export function OpsView({ ops, factory, readOnly, onRefresh }: OpsViewProps) {
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -769,6 +770,88 @@ export function OpsView({ ops, readOnly, onRefresh }: OpsViewProps) {
           </div>
         )}
       </section>
+      {/* Autonomous Loop Policy, GitHub Project v2 & Mac Worker Setup */}
+      {factory && (
+        <section className="rounded-xl border border-[#e5e3dc] bg-white p-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-[#111110]">Autonomous GitHub Loop & Worker Setup</h2>
+              <p className="mt-0.5 text-xs text-[#57554e]">
+                Low-risk PRs auto-merge after cross-harness adversarial review + green CI; medium/high-risk PRs always escalate to Decisions.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={readOnly || busy !== null}
+                onClick={async () => {
+                  setBusy('loop-toggle');
+                  try {
+                    await api.updateFactoryConfig({ enabled: !factory.config.enabled });
+                    setNotice(`Continuous loop ${!factory.config.enabled ? 'ENABLED' : 'PAUSED'}.`);
+                    onRefresh();
+                  } finally {
+                    setBusy(null);
+                  }
+                }}
+                className={`rounded-full border px-3 py-1 text-xs font-semibold ${
+                  factory.config.enabled
+                    ? 'border-[#b7e2cd] bg-[#e7f4ee] text-[#0e6b44]'
+                    : 'border-[#e5e3dc] bg-[#f4f3ee] text-[#57554e]'
+                }`}
+              >
+                {factory.config.enabled ? `Loop ON (${factory.config.poll_interval_sec}s)` : 'Loop Paused'}
+              </button>
+              <button
+                type="button"
+                disabled={readOnly || busy !== null}
+                onClick={async () => {
+                  setBusy('am-toggle');
+                  try {
+                    await api.updateFactoryConfig({ auto_merge_enabled: !factory.config.auto_merge_enabled });
+                    setNotice(`Low-risk auto-merge ${!factory.config.auto_merge_enabled ? 'ENABLED' : 'PAUSED (dry-run)'}.`);
+                    onRefresh();
+                  } finally {
+                    setBusy(null);
+                  }
+                }}
+                className={`rounded-full border px-3 py-1 text-xs font-semibold ${
+                  factory.config.auto_merge_enabled
+                    ? 'border-[#b7e2cd] bg-[#e7f4ee] text-[#0e6b44]'
+                    : 'border-[#f4d7aa] bg-[#fef4e5] text-[#9a5504]'
+                }`}
+              >
+                {factory.config.auto_merge_enabled
+                  ? `Auto-Merge ON (cap ${factory.config.daily_auto_merge_cap}/day)`
+                  : 'Auto-Merge Dry-Run'}
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-4 grid gap-2 sm:grid-cols-2">
+            {[
+              { key: 'lan-hub', label: 'Run Hub on Local Network (Phone + LAN)', cmd: './bin/df dev --lan' },
+              { key: 'worker-run', label: 'Run Autonomous Mac Worker', cmd: './bin/df worker --hub http://127.0.0.1:8443 --max-slots 2' },
+              { key: 'worker-launchd', label: 'Install 24/7 Mac LaunchAgent', cmd: './bin/df worker install-launchd --hub http://127.0.0.1:8443 --max-slots 3' },
+              { key: 'gh-proj', label: 'Enable GitHub Project v2 Board Mirror', cmd: 'gh auth refresh -s project' },
+            ].map((item) => (
+              <div key={item.key} className="flex items-center justify-between gap-2 rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-3 py-2 text-xs">
+                <div className="min-w-0 flex-1">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8a877f]">{item.label}</div>
+                  <code className="block truncate font-mono-code text-[11px] text-[#111110]">{item.cmd}</code>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void copyCmd(item.key, item.cmd)}
+                  className="shrink-0 rounded border border-[#e5e3dc] bg-white px-2 py-1 text-[10px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110]"
+                >
+                  {copiedKey === item.key ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
     </div>
   );
 }

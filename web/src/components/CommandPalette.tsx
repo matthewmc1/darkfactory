@@ -1,4 +1,4 @@
-import { Activity, Cpu, FolderGit2, GitMerge, Inbox, KanbanSquare, Plus, Rocket, Search, Server, Target, X } from 'lucide-react';
+import { Cpu, FolderGit2, Inbox, Plus, Rocket, Search, SlidersHorizontal, Target, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeUnit, FactoryProject, Run, ServiceStatus, TaskItem } from '../types';
 
@@ -10,7 +10,7 @@ interface CommandPaletteProps {
   services: ServiceStatus[];
   readOnly: boolean;
   onClose: () => void;
-  onNavigate: (tab: 'projects' | 'factory' | 'train' | 'inbox' | 'tasks' | 'sessions' | 'services' | 'ops') => void;
+  onNavigate: (tab: 'decisions' | 'apps' | 'fleet' | 'ops') => void;
   onSelectTask: (taskId: string) => void;
   onSelectRun: (runId: string) => void;
   onNewProject: () => void;
@@ -57,14 +57,10 @@ export function CommandPalette({
 
   const items = useMemo<PaletteItem[]>(() => {
     const base: PaletteItem[] = [
-      { id: 'nav-projects', section: 'Navigate', title: 'Go to Factory Projects & Oversight', icon: FolderGit2, action: () => { onNavigate('projects'); onClose(); } },
-      { id: 'nav-factory', section: 'Navigate', title: 'Go to Factory Loop, Objectives & SRE Plane', icon: Target, action: () => { onNavigate('factory'); onClose(); } },
-      { id: 'nav-train', section: 'Navigate', title: 'Go to Speculative Merge Train (Change-ID Stacks)', icon: GitMerge, action: () => { onNavigate('train'); onClose(); } },
-      { id: 'nav-tasks', section: 'Navigate', title: 'Go to Shared Agentic Tasks', icon: KanbanSquare, action: () => { onNavigate('tasks'); onClose(); } },
-      { id: 'nav-sessions', section: 'Navigate', title: 'Go to Multi-Harness Sessions', icon: Cpu, action: () => { onNavigate('sessions'); onClose(); } },
-      { id: 'nav-services', section: 'Navigate', title: 'Go to Services & Rollouts Over Time', icon: Server, action: () => { onNavigate('services'); onClose(); } },
-      { id: 'nav-ops', section: 'Navigate', title: 'Go to Ops, Licenses & Anti-Sleep Monitoring', icon: Activity, action: () => { onNavigate('ops'); onClose(); } },
-      { id: 'nav-inbox', section: 'Navigate', title: 'Go to Triage Oversight Inbox', icon: Inbox, action: () => { onNavigate('inbox'); onClose(); } },
+      { id: 'nav-decisions', section: 'Navigate', title: 'Go to Decisions (PRs, Tickets & SRE Alerts)', icon: Inbox, action: () => { onNavigate('decisions'); onClose(); } },
+      { id: 'nav-apps', section: 'Navigate', title: 'Go to Apps & Goals (objective.yaml & Planner)', icon: Target, action: () => { onNavigate('apps'); onClose(); } },
+      { id: 'nav-fleet', section: 'Navigate', title: 'Go to Live Fleet & SRE Observability', icon: Cpu, action: () => { onNavigate('fleet'); onClose(); } },
+      { id: 'nav-ops', section: 'Navigate', title: 'Go to Ops, Licenses & Anti-Sleep Setup', icon: SlidersHorizontal, action: () => { onNavigate('ops'); onClose(); } },
     ];
     if (!readOnly) {
       base.unshift(
@@ -81,21 +77,7 @@ export function CommandPalette({
         subtitle: `${p.github_repo || p.name} · ${p.adr_accepted} ADRs · ${p.ready_wave_task_ids.length} wave-ready`,
         icon: FolderGit2,
         action: () => {
-          onNavigate('projects');
-          onClose();
-        },
-      });
-    }
-    for (const t of tasks) {
-      base.push({
-        id: `task-${t.id}`,
-        section: 'Tasks',
-        title: `${t.id} · ${t.title}`,
-        subtitle: `${t.repo} · ${t.status}`,
-        icon: KanbanSquare,
-        action: () => {
-          onNavigate('tasks');
-          onSelectTask(t.id);
+          onNavigate('apps');
           onClose();
         },
       });
@@ -116,25 +98,12 @@ export function CommandPalette({
     for (const s of services) {
       base.push({
         id: `svc-${s.id}`,
-        section: 'Services',
+        section: 'Health',
         title: s.name,
         subtitle: `${s.status} · ${s.compose_project || s.health_url || ''}`,
-        icon: Server,
+        icon: Target,
         action: () => {
-          onNavigate('services');
-          onClose();
-        },
-      });
-    }
-    for (const c of changes) {
-      base.push({
-        id: `chg-${c.id}`,
-        section: 'Merge Train',
-        title: `${c.change_id} · ${c.title}`,
-        subtitle: `${c.repo_name} · ${c.risk_tier} · ${c.train_state}`,
-        icon: GitMerge,
-        action: () => {
-          onNavigate('train');
+          onNavigate('fleet');
           onClose();
         },
       });

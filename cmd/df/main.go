@@ -40,7 +40,7 @@ import (
 	"github.com/matthewmc1/darkfactory/internal/worker"
 )
 
-var version = "0.9.0"
+var version = "0.10.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -90,6 +90,8 @@ func main() {
 		err = cmdFactory(args)
 	case "worker":
 		err = cmdWorker(args)
+	case "sre-hub":
+		err = cmdSREHub(args)
 	case "version", "--version", "-v":
 		fmt.Printf("darkfactory %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
 	case "help", "-h", "--help":
@@ -112,7 +114,8 @@ func printUsage() {
 Daemons & Local Desktop Mode:
   df gateway --config /etc/darkfactory/config.yaml   Run Tailscale WhoIs control plane (dfd)
   df broker  --uid <uid> --socket <path>             Run per-engineer isolated broker (dfd-user)
-  df dev     [--listen 127.0.0.1:8443] [--seed]      Run zero-root local desktop mode on macOS/Linux
+  df dev     [--listen 127.0.0.1:8443] [--lan] [--seed]      Run local desktop/LAN hub on macOS/Linux
+  df sre-hub [--listen 127.0.0.1:8444] [--lan] [--data-dir]  Run dedicated GCP SRE Observability & Incident Hub
   df worker  [--hub http://127.0.0.1:8443] [--max-slots 2] [--dry-run] [--once] | install-launchd  Run autonomous Mac/Linux execution worker
 
 Diagnostics & Agent Bridges:
@@ -316,13 +319,17 @@ func cmdBroker(args []string) error {
 
 func cmdDev(args []string) error {
 	fs := flag.NewFlagSet("dev", flag.ExitOnError)
-	listen := fs.String("listen", "127.0.0.1:8443", "loopback listen address")
+	listen := fs.String("listen", "127.0.0.1:8443", "listen address (defaults to 0.0.0.0:8443 when --lan is set)")
+	lan := fs.Bool("lan", false, "expose on local RFC1918 LAN & Tailscale mesh (public IPs still rejected)")
 	dataDir := fs.String("data-dir", ".darkfactory-dev", "local state directory")
-	seed := fs.Bool("seed", true, "seed sample tasks & demo approval on empty DB")
+	seed := fs.Bool("seed", false, "seed sample demo tasks, approvals & staging services on empty DB")
 	_ = fs.Parse(args)
 
-	if !strings.HasPrefix(*listen, "127.0.0.1:") && !strings.HasPrefix(*listen, "localhost:") && !strings.HasPrefix(*listen, "[::1]:") {
-		return fmt.Errorf("refusing non-loopback address %q in `df dev` mode (use `df gateway` + Tailscale for remote access)", *listen)
+	if *lan && *listen == "127.0.0.1:8443" {
+		*listen = "0.0.0.0:8443"
+	}
+	if !*lan && !strings.HasPrefix(*listen, "127.0.0.1:") && !strings.HasPrefix(*listen, "localhost:") && !strings.HasPrefix(*listen, "[::1]:") {
+		return fmt.Errorf("refusing non-loopback address %q without --lan (use --lan for private LAN or `df gateway` + Tailscale)", *listen)
 	}
 
 	absData, err := filepath.Abs(*dataDir)
@@ -357,21 +364,23 @@ func cmdDev(args []string) error {
 	cfg.ListenAddr = *listen
 	cfg.BaseWorkdir = absData
 	cfg.Notify.PublicBaseURL = "http://" + *listen
-	cfg.StagingServices = []config.StagingServiceConfig{
-		{
-			ID:             "stg-api-gateway",
-			Name:           "api-gateway (staging)",
-			ComposeProject: "staging-api-gateway",
-			HealthURL:      "internal://healthz",
-			PreviewURL:     "http://" + *listen + "/healthz",
-		},
-		{
-			ID:             "stg-worker-queue",
-			Name:           "billing-worker (staging)",
-			ComposeProject: "staging-billing-worker",
-			HealthURL:      "internal://healthz",
-			PreviewURL:     "http://" + *listen + "/healthz",
-		},
+	if *seed {
+		cfg.StagingServices = []config.StagingServiceConfig{
+			{
+				ID:             "stg-api-gateway",
+				Name:           "api-gateway (staging)",
+				ComposeProject: "staging-api-gateway",
+				HealthURL:      "internal://healthz",
+				PreviewURL:     "http://" + *listen + "/healthz",
+			},
+			{
+				ID:             "stg-worker-queue",
+				Name:           "billing-worker (staging)",
+				ComposeProject: "staging-billing-worker",
+				HealthURL:      "internal://healthz",
+				PreviewURL:     "http://" + *listen + "/healthz",
+			},
+		}
 	}
 
 	dfBin, _ := os.Executable()
@@ -439,7 +448,18 @@ func cmdDev(args []string) error {
 			Status:       "online",
 		})
 	}
-	_, _ = factoryEng.ScanAllObjectives(context.Background(), "")
+	objs, _ := factoryEng.ScanAllObjectives(context.Background(), "")
+	for _, o := range objs {
+		if strings.TrimSpace(o.Observability.HealthURL) != "" {
+			cfg.StagingServices = append(cfg.StagingServices, config.StagingServiceConfig{
+				ID:             "app-" + o.AppName,
+				Name:           o.DisplayName,
+				ComposeProject: o.Observability.GCPService,
+				HealthURL:      o.Observability.HealthURL,
+				PreviewURL:     o.Observability.HealthURL,
+			})
+		}
+	}
 
 	srv := &gateway.Server{
 		Config: cfg,
@@ -452,7 +472,8 @@ func cmdDev(args []string) error {
 				TailscaleLogin: login,
 				Role:           "admin",
 			},
-			Store: st,
+			Store:    st,
+			AllowLAN: *lan,
 		},
 		ResolveBroker: func(_ auth.Principal) (broker.Broker, error) {
 			return localBrk, nil
@@ -477,7 +498,16 @@ func cmdDev(args []string) error {
 	}()
 
 	fmt.Printf("darkfactory desktop dev server running at http://%s\n", *listen)
-	fmt.Printf("state directory: %s (loopback-only auth for %s)\n", absData, login)
+	if *lan {
+		for _, ip := range detectLocalLANIPs() {
+			_, port, _ := net.SplitHostPort(*listen)
+			if port == "" {
+				port = "8443"
+			}
+			fmt.Printf("local network access: http://%s:%s (RFC1918 / Tailscale private peers only)\n", ip, port)
+		}
+	}
+	fmt.Printf("state directory: %s (auth=%s for %s)\n", absData, map[bool]string{true: "private-lan", false: "loopback-only"}[*lan], login)
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		return err
 	}
@@ -1664,6 +1694,107 @@ func cmdWorker(args []string) error {
 		return nil
 	}
 	return r.Run(ctx)
+}
+
+func detectLocalLANIPs() []string {
+	var ips []string
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ips
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			var ip net.IP
+			switch v := addr.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip == nil || ip.IsLoopback() || ip.To4() == nil {
+				continue
+			}
+			if ip.IsPrivate() || (ip.To4()[0] == 100 && ip.To4()[1] >= 64 && ip.To4()[1] <= 127) {
+				ips = append(ips, ip.String())
+			}
+		}
+	}
+	return ips
+}
+
+// cmdSREHub runs the lightweight dedicated GCP SRE Observability & Incident Hub (`darkfactory-obs.service`).
+func cmdSREHub(args []string) error {
+	fs := flag.NewFlagSet("sre-hub", flag.ExitOnError)
+	listen := fs.String("listen", "127.0.0.1:8444", "listen address (loopback behind Tailscale Serve or private VPC)")
+	lan := fs.Bool("lan", true, "allow private VPC / Tailscale / RFC1918 peers")
+	dataDir := fs.String("data-dir", "/var/lib/darkfactory-obs", "persistent SRE SQLite state directory")
+	_ = fs.Parse(args)
+
+	absData, err := filepath.Abs(*dataDir)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(absData, 0o750); err != nil {
+		return err
+	}
+	st, err := store.Open(filepath.Join(absData, "sre-state.db"), filepath.Join(absData, "sre-audit.jsonl"))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	cfg := config.DefaultHostConfig()
+	cfg.ListenAddr = *listen
+	cfg.BaseWorkdir = absData
+	taskEng := tasks.NewEngine(st, 15*time.Minute)
+	dispatcher := &notify.Dispatcher{
+		Store: st,
+		Slack: notify.NewSlackNotifier(os.Getenv("DARKFACTORY_SLACK_WEBHOOK_URL"), os.Getenv("DARKFACTORY_PUBLIC_BASE_URL")),
+	}
+	factoryEng := factory.NewEngine(st, taskEng, dispatcher, 0)
+
+	srv := &gateway.Server{
+		Config:  cfg,
+		Store:   st,
+		Tasks:   taskEng,
+		Factory: factoryEng,
+		Auth: &auth.DevLoopbackAuth{
+			Principal: auth.Principal{
+				UID:            2000,
+				Username:       "sre-hub",
+				TailscaleLogin: "sre@darkfactory.obs",
+				Role:           "sre",
+			},
+			Store:    st,
+			AllowLAN: *lan,
+		},
+		Services: services.NewCollector(st, cfg.StagingServices),
+		Notify:   dispatcher,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	httpSrv := &http.Server{Addr: *listen, Handler: srv.Handler()}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutdownCtx)
+	}()
+
+	fmt.Printf("darkfactory SRE Observability Hub running at http://%s (state=%s, role=sre)\n", *listen, absData)
+	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		return err
+	}
+	return nil
 }
 
 var _ = strconv.Itoa
