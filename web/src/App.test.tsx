@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 
-describe('darkfactory v0.12.0 consolidated 4-screen editorial PWA + Orca Workspaces', () => {
+describe('darkfactory v0.13.0 consolidated 4-screen editorial PWA + Context Sessions', () => {
   beforeEach(() => {
     vi.stubGlobal(
       'WebSocket',
@@ -30,6 +30,25 @@ describe('darkfactory v0.12.0 consolidated 4-screen editorial PWA + Orca Workspa
             disk_free_gb: 82,
             disk_warn_gb: 15,
             vapid_enabled: true,
+          });
+        }
+        if (url.includes('/api/v1/factory/sessions/asess_1/review')) {
+          return ok({
+            ok: true,
+            session: {
+              id: 'asess_1',
+              kind: 'worker_job',
+              repo_name: 'matthewmc1/darkfactory',
+              app_name: 'constellation',
+              title: 'Add nightly streak banner',
+              trigger_source: 'worker',
+              delivery_status: 'delivered',
+              review_state: 'approved',
+              transcript: [],
+              delivery_artifacts: [],
+              started_at: '2026-12-23T20:00:00Z',
+              updated_at: '2026-12-23T20:05:00Z',
+            },
           });
         }
         if (url.includes('/api/v1/orca/status')) {
@@ -201,6 +220,32 @@ describe('darkfactory v0.12.0 consolidated 4-screen editorial PWA + Orca Workspa
               },
             ],
             jobs: [],
+            automation_sessions: [
+              {
+                id: 'asess_1',
+                kind: 'worker_job',
+                repo_name: 'matthewmc1/darkfactory',
+                app_name: 'constellation',
+                title: 'Add nightly streak banner',
+                trigger_source: 'worker',
+                runner: 'claude-max',
+                pr_number: 42,
+                pr_url: 'https://github.com/matthewmc1/darkfactory/pull/42',
+                branch: 'agent/streak-banner',
+                orca_workspace_id: 'r1::/wt/app-constellation',
+                context_prompt: 'Implement streak banner inside apps/constellation',
+                transcript: [
+                  { ts: '2026-12-23T20:01:00Z', stage: 'execution', actor: 'claude-max', summary: 'Edited StreakBanner.tsx' },
+                  { ts: '2026-12-23T20:02:00Z', stage: 'delivery', actor: 'df-worker', summary: 'Opened PR #42 and passed vitest' },
+                ],
+                delivery_status: 'awaiting_review',
+                delivery_summary: 'Opened PR #42; awaiting human review',
+                delivery_artifacts: [{ kind: 'pr', label: 'matthewmc1/darkfactory#42', url: 'https://github.com/matthewmc1/darkfactory/pull/42' }],
+                review_state: 'pending',
+                started_at: '2026-12-23T20:00:00Z',
+                updated_at: '2026-12-23T20:02:00Z',
+              },
+            ],
           });
         }
         if (url.includes('/api/v1/ops/status')) {
@@ -343,11 +388,21 @@ describe('darkfactory v0.12.0 consolidated 4-screen editorial PWA + Orca Workspa
       expect(screen.getByRole('button', { name: /Sync Orca Workspaces/i })).toBeInTheDocument();
     });
 
-    // 3. Live Fleet & SRE screen shows connected worker & PR ledger.
+    // 3. Live Fleet & SRE screen shows connected worker, Automation Context Sessions & delivery review.
     fireEvent.click(screen.getAllByRole('button', { name: /Live Fleet & SRE/i })[0]!);
     await waitFor(() => {
       expect(screen.getByText('mac-studio-worker')).toBeInTheDocument();
       expect(screen.getByText('SRE Observability & Incident Log')).toBeInTheDocument();
+      expect(screen.getByText('Add nightly streak banner')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByText('Add nightly streak banner'));
+    await waitFor(() => {
+      expect(screen.getByText('Edited StreakBanner.tsx')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Approve & Mark Delivered/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Approve & Mark Delivered/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Marked "Add nightly streak banner" reviewed & delivered/i)).toBeInTheDocument();
     });
 
     // 4. Ops & Setup screen shows Claude Pro Max license, Anti-Sleep Shield & Autonomous Loop setup.

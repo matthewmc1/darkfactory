@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -217,7 +218,78 @@ func (s *Server) handleOrcaHandoff(w http.ResponseWriter, r *http.Request, p aut
 		writeJSON(w, http.StatusOK, result)
 		return
 	}
+	s.recordOrcaHandoffSession(ctx, p, req, result)
 	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) recordOrcaHandoffSession(ctx context.Context, p auth.Principal, req orca.HandoffRequest, res orca.HandoffResult) {
+	if s.Store == nil {
+		return
+	}
+	var sess store.AutomationSession
+	if req.PRNumber > 0 {
+		if ex, err := s.Store.FindAutomationSessionByPR(ctx, req.RepoName, req.PRNumber); err == nil {
+			sess = ex
+		}
+	} else if req.IssueNumber > 0 {
+		if ex, err := s.Store.FindAutomationSessionByIssue(ctx, req.RepoName, req.IssueNumber); err == nil {
+			sess = ex
+		}
+	}
+	now := store.NowUTC()
+	if sess.ID == "" {
+		sess = store.AutomationSession{
+			Kind:              "orca_handoff",
+			RepoName:          req.RepoName,
+			AppName:           req.AppName,
+			Title:             nonEmptyString(req.Title, res.WorkspaceName, "Orca Workspace Session"),
+			TriggerSource:     "orca",
+			Runner:            res.AgentID,
+			PRNumber:          req.PRNumber,
+			IssueNumber:       req.IssueNumber,
+			Branch:            req.Branch,
+			ContextPrompt:     orca.BuildContextPrompt(req, false),
+			ObjectiveSnapshot: req.ObjectiveContext,
+			DeliveryStatus:    "in_progress",
+			DeliverySummary:   res.Message,
+			ReviewState:       "pending",
+			StartedAt:         now,
+		}
+	}
+	if res.WorkspaceID != "" {
+		sess.OrcaWorkspaceID = res.WorkspaceID
+		sess.DeliveryArtifacts = store.AppendSessionArtifact(sess.DeliveryArtifacts, store.DeliveryArtifact{
+			Kind:  "orca_workspace",
+			Label: nonEmptyString(res.WorkspaceName, res.WorkspaceID),
+			Ref:   res.WorkspaceID,
+		})
+	}
+	if res.SessionID != "" {
+		sess.OrcaSessionID = res.SessionID
+	}
+	if req.GitHubURL != "" {
+		artKind := "issue"
+		if req.Kind == "pr" {
+			artKind = "pr"
+			sess.PRURL = req.GitHubURL
+		} else {
+			sess.IssueURL = req.GitHubURL
+		}
+		sess.DeliveryArtifacts = store.AppendSessionArtifact(sess.DeliveryArtifacts, store.DeliveryArtifact{
+			Kind:  artKind,
+			Label: nonEmptyString(req.Title, req.GitHubURL),
+			URL:   req.GitHubURL,
+		})
+	}
+	actor := nonEmptyString(p.TailscaleLogin, p.Username, "operator")
+	sess.Transcript = append(sess.Transcript, store.AutomationSessionEntry{
+		TS:      now,
+		Stage:   "orca_handoff",
+		Actor:   actor,
+		Summary: res.Message,
+		Detail:  fmt.Sprintf("action=%s · workspace=%s · agent=%s", res.Action, nonEmptyString(res.WorkspaceName, res.WorkspaceID), res.AgentID),
+	})
+	_, _ = s.Store.UpsertAutomationSession(ctx, sess)
 }
 
 func inferAppFromPaths(paths []string) string {

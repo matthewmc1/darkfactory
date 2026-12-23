@@ -1,6 +1,7 @@
 import type {
   ActionableInsight,
   Approval,
+  AutomationSession,
   BlueprintSpec,
   ChangeUnit,
   CheckpointResp,
@@ -629,6 +630,38 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({}),
     }),
+
+  // Unified Automation Context Sessions & Delivery Review Trail (Desktop + Mobile)
+  listAutomationSessions: (filters?: {
+    repo?: string;
+    app?: string;
+    delivery_status?: string;
+    review_state?: string;
+    limit?: number;
+  }) => {
+    const q = new URLSearchParams();
+    if (filters?.repo) q.set('repo', filters.repo);
+    if (filters?.app) q.set('app', filters.app);
+    if (filters?.delivery_status) q.set('delivery_status', filters.delivery_status);
+    if (filters?.review_state) q.set('review_state', filters.review_state);
+    if (filters?.limit) q.set('limit', String(filters.limit));
+    const qs = q.toString();
+    return request<{ sessions: AutomationSession[] }>(`/api/v1/factory/sessions${qs ? `?${qs}` : ''}`).then(
+      (r) => r.sessions,
+    );
+  },
+  getAutomationSession: (id: string) =>
+    request<{ session: AutomationSession }>(`/api/v1/factory/sessions/${encodeURIComponent(id)}`).then(
+      (r) => r.session,
+    ),
+  reviewAutomationSession: (
+    id: string,
+    payload: { decision: 'approved' | 'delivered' | 'changes_requested'; note?: string; merge_pr?: boolean },
+  ) =>
+    request<{ ok: boolean; session: AutomationSession; status: FactoryStatusResponse }>(
+      `/api/v1/factory/sessions/${encodeURIComponent(id)}/review`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
 
   // Native Orca Runtime Bridge (per-app workspaces, repo sync & thread-continuing handoffs)
   getOrcaStatus: (fresh = false) =>

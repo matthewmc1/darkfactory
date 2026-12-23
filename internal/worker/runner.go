@@ -321,6 +321,8 @@ func (r *Runner) executeLeasedJob(ctx context.Context, job store.WorkerJob) {
 	// Build scoped execution prompt.
 	prompt := buildWorkerPrompt(job, branch)
 	var lastSummary string
+	var lastExecOut string
+	var lastVerifyOut string
 
 	for attempt := 0; attempt <= r.Cfg.MaxVerifyRetries; attempt++ {
 		if attempt > 0 {
@@ -332,9 +334,11 @@ func (r *Runner) executeLeasedJob(ctx context.Context, job store.WorkerJob) {
 			return
 		}
 		lastSummary = res.Summary
+		lastExecOut = res.Output
 
 		// Run repo-specific verification checks inside the isolated worktree.
 		verifyOut, verifyErr := runRepoVerification(ctx, wtPath, job.AppName)
+		lastVerifyOut = verifyOut
 		if verifyErr == nil {
 			break
 		}
@@ -354,13 +358,13 @@ func (r *Runner) executeLeasedJob(ctx context.Context, job store.WorkerJob) {
 	}
 	if !changed {
 		r.logf("job %s completed with no file changes", job.ID)
-		_ = r.reportJob(ctx, job.ID, "completed", "", 0, "", "Completed cleanly (no repository changes needed). "+lastSummary)
+		_ = r.reportJobRich(ctx, job.ID, "completed", "", chosenRunner, branch, 0, "", "Completed cleanly (no repository changes needed). "+lastSummary, lastExecOut, lastVerifyOut)
 		return
 	}
 
 	if r.Cfg.DryRun {
 		r.logf("job %s dry-run succeeded on branch %s", job.ID, branch)
-		_ = r.reportJob(ctx, job.ID, "completed", "", 0, "", fmt.Sprintf("Dry-run verified & committed on %s (%s). %s", branch, chosenRunner, lastSummary))
+		_ = r.reportJobRich(ctx, job.ID, "completed", "", chosenRunner, branch, 0, "", fmt.Sprintf("Dry-run verified & committed on %s (%s). %s", branch, chosenRunner, lastSummary), lastExecOut, lastVerifyOut)
 		return
 	}
 
@@ -375,7 +379,7 @@ func (r *Runner) executeLeasedJob(ctx context.Context, job store.WorkerJob) {
 		return
 	}
 	r.logf("job %s opened PR #%d (%s) — triggering Hub adversarial review", job.ID, prNum, prURL)
-	_ = r.reportJob(ctx, job.ID, "completed", "", prNum, prURL, fmt.Sprintf("Opened PR #%d via %s", prNum, chosenRunner))
+	_ = r.reportJobRich(ctx, job.ID, "completed", "", chosenRunner, branch, prNum, prURL, fmt.Sprintf("Opened PR #%d via %s", prNum, chosenRunner), lastExecOut, lastVerifyOut)
 	_ = r.postJSON(ctx, "/api/v1/factory/prs/review", map[string]any{
 		"repo":      job.RepoName,
 		"pr_number": prNum,
@@ -391,12 +395,20 @@ func (r *Runner) failJob(ctx context.Context, job store.WorkerJob, reason string
 }
 
 func (r *Runner) reportJob(ctx context.Context, jobID, status, runID string, prNum int, prURL, summary string) error {
+	return r.reportJobRich(ctx, jobID, status, runID, "", "", prNum, prURL, summary, "", "")
+}
+
+func (r *Runner) reportJobRich(ctx context.Context, jobID, status, runID, runner, branch string, prNum int, prURL, summary, execOut, verifyOut string) error {
 	return r.postJSON(ctx, "/api/v1/workers/jobs/"+jobID+"/complete", map[string]any{
-		"status":         status,
-		"run_id":         runID,
-		"pr_number":      prNum,
-		"pr_url":         prURL,
-		"result_summary": summary,
+		"status":           status,
+		"run_id":           runID,
+		"runner":           runner,
+		"branch":           branch,
+		"pr_number":        prNum,
+		"pr_url":           prURL,
+		"result_summary":   summary,
+		"execution_output": tailText(execOut, 2500),
+		"verify_output":    tailText(verifyOut, 2500),
 	}, nil)
 }
 

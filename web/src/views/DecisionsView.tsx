@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../api';
+import { AutomationSessionList } from '../components/AutomationSessionList';
 import type {
   Approval,
   FactoryProject,
@@ -188,9 +189,12 @@ export function DecisionsView({ factory, orca, approvals, runs, projects, readOn
   const escalatedPRs = allEscalatedPRs.filter((pr) => matchesScope(pr.repo_name, inferPRApp(pr)));
   const needsHumanIssues = allNeedsHuman.filter((iss) => matchesScope(iss.repo_name, inferIssueApp(iss)));
   const openIncidents = allOpenIncidents.filter((inc) => matchesScope(inc.repo_name, inc.app_name));
+  const sessionsAwaitingReview = (factory?.automation_sessions ?? []).filter(
+    (s) => s.delivery_status === 'awaiting_review' && matchesScope(s.repo_name, s.app_name ?? ''),
+  );
   const pendingGuardApprovals = approvals.filter((a) => a.status === 'pending' && a.kind !== 'pr_merge');
   const activeAgents = runs.filter((r) => r.state === 'working' || r.state === 'starting').length + (factory?.funnel.active_jobs ?? 0);
-  const totalDecisions = escalatedPRs.length + needsHumanIssues.length + openIncidents.length + pendingGuardApprovals.length;
+  const totalDecisions = escalatedPRs.length + needsHumanIssues.length + openIncidents.length + pendingGuardApprovals.length + sessionsAwaitingReview.length;
 
   const orcaWorkspaces = orca?.workspaces ?? [];
   const hasOrcaPRWorkspace = (prNumber: number) =>
@@ -543,6 +547,19 @@ export function DecisionsView({ factory, orca, approvals, runs, projects, readOn
             })}
           </div>
         </section>
+      )}
+
+      {/* 1b. Completed Automation Context Sessions Awaiting Review */}
+      {sessionsAwaitingReview.length > 0 && (
+        <AutomationSessionList
+          sessions={sessionsAwaitingReview}
+          title="Automation Deliveries Awaiting Review"
+          subtitle="Inspect the exact context prompt, execution/verification log, and adversarial findings, then approve delivery or continue in Orca."
+          showFilters={false}
+          readOnly={readOnly}
+          onRefresh={onRefresh}
+          onNotice={setNotice}
+        />
       )}
 
       {/* 2. Open SRE Incidents */}

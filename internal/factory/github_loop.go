@@ -687,6 +687,7 @@ func (e *Engine) reconcileClosedPRs(ctx context.Context, repo store.RegisteredRe
 			if pr.ApprovalID != "" {
 				_, _ = e.Store.ResolveApproval(ctx, pr.ApprovalID, e.OwnerUID, approvalDecision, "Reconciled from GitHub PR state ("+nextState+")")
 			}
+			e.RecordPRDeliveredSession(ctx, pr, "github", "Reconciled from GitHub ("+nextState+")")
 			rep.PRsReconciled = append(rep.PRsReconciled, fmt.Sprintf("%s#%d->%s", repo.Name, pr.PRNumber, nextState))
 		}
 	}
@@ -973,7 +974,10 @@ func (e *Engine) processOpenPR(ctx context.Context, cfg store.FactoryLoopConfig,
 		record.State = "pending_review"
 	}
 
-	_, _ = e.Store.UpsertPRReview(ctx, record)
+	savedPR, _ := e.Store.UpsertPRReview(ctx, record)
+	if needReview || savedPR.State == "auto_merged" {
+		e.RecordPRReviewSession(ctx, savedPR, disp, objectiveContext)
+	}
 }
 
 // ReviewSinglePR runs an immediate static floor + cross-harness adversarial review for one PR.
@@ -1119,6 +1123,7 @@ func (e *Engine) ApproveAndMergePR(ctx context.Context, prReviewID, actorLogin s
 	}
 	updated, err := e.Store.UpsertPRReview(ctx, pr)
 	if err == nil {
+		e.RecordPRDeliveredSession(ctx, updated, actorLogin, "Approved & squash-merged via darkfactory")
 		_, _ = e.Store.RecordWatchdogEvent(ctx, store.WatchdogEvent{
 			Kind:     "factory_human_merge",
 			Severity: "info",
@@ -1179,6 +1184,9 @@ func (e *Engine) RunPlanner(ctx context.Context, repoFilter string, createOnGitH
 				}
 			}
 			all = append(all, *p)
+		}
+		if createOnGitHub && len(proposals) > 0 {
+			e.RecordPlannerSession(ctx, obj.RepoName, obj.AppName, FormatObjectiveContext(obj), proposals)
 		}
 	}
 	return all, nil
