@@ -854,6 +854,12 @@ export interface PlannedTicketProposal {
   repo_name: string;
   app_name: string;
   workstream: string;
+  phase?: string;
+  pattern_kind?: string;
+  trend_label?: string;
+  value_hypothesis?: string;
+  funnel_events?: string[];
+  action_steps?: string[];
   title: string;
   body_markdown: string;
   expected_impact: string;
@@ -863,6 +869,78 @@ export interface PlannedTicketProposal {
   github_number?: number;
   github_url?: string;
   created: boolean;
+}
+
+export interface UsageMetricSnapshot {
+  id: number;
+  repo_name: string;
+  app_name: string;
+  metric_id: string;
+  metric_label: string;
+  value: number;
+  target: number;
+  unit?: string;
+  direction?: string;
+  source: string;
+  note?: string;
+  captured_at: string;
+}
+
+export interface UsageMetricTrend {
+  metric_id: string;
+  label: string;
+  workstream?: string;
+  current: number;
+  previous?: number;
+  target: number;
+  unit?: string;
+  direction: string;
+  delta: number;
+  delta_text: string;
+  trend: 'improving' | 'regressing' | 'stagnant' | 'uninstrumented' | 'on_target' | string;
+  history: number[];
+  sample_count: number;
+  funnel_events?: string[];
+  meaning?: string;
+  latest_source?: string;
+  latest_note?: string;
+  updated_at?: string;
+}
+
+export interface UsagePatternInsight {
+  id: string;
+  kind:
+    | 'regression'
+    | 'emerging_traction'
+    | 'instrumentation_gap'
+    | 'activation_dropoff'
+    | 'retention_decay'
+    | 'conversion_friction'
+    | 'operator_observation'
+    | string;
+  severity: 'high' | 'medium' | 'opportunity' | string;
+  metric_id?: string;
+  title: string;
+  summary: string;
+  trend_label: string;
+  funnel_events?: string[];
+  recommended_action: string;
+}
+
+export interface ProductUsageEvolution {
+  repo_name: string;
+  app_name: string;
+  display_name: string;
+  analyzed_at: string;
+  summary: string;
+  value_delivered_count: number;
+  improving_metrics_count: number;
+  regressing_count: number;
+  uninstrumented_count: number;
+  metric_trends: UsageMetricTrend[];
+  patterns: UsagePatternInsight[];
+  recent_observations: UsageMetricSnapshot[];
+  proposals: PlannedTicketProposal[];
 }
 
 export interface OrcaRepoInfo {

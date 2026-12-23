@@ -68,18 +68,24 @@ type AppObjectiveManifest struct {
 
 // PlannedTicketProposal is a structured ticket pitched by the Objective Planner (always starts as `needs-human`).
 type PlannedTicketProposal struct {
-	RepoName       string   `json:"repo_name"`
-	AppName        string   `json:"app_name"`
-	Workstream     string   `json:"workstream"`
-	Title          string   `json:"title"`
-	BodyMarkdown   string   `json:"body_markdown"`
-	ExpectedImpact string   `json:"expected_impact"`
-	ScopePaths     []string `json:"scope_paths"`
-	PredictedRisk  string   `json:"predicted_risk"`
-	Labels         []string `json:"labels"`
-	GitHubNumber   int      `json:"github_number,omitempty"`
-	GitHubURL      string   `json:"github_url,omitempty"`
-	Created        bool     `json:"created"`
+	RepoName        string   `json:"repo_name"`
+	AppName         string   `json:"app_name"`
+	Workstream      string   `json:"workstream"`
+	Phase           string   `json:"phase,omitempty"`            // 1 · Protect Value | 1 · Measure & Activate | 2 · Build Value | 3 · Compound Value
+	PatternKind     string   `json:"pattern_kind,omitempty"`     // regression | emerging_traction | instrumentation_gap | activation_dropoff | retention_decay | conversion_friction | operator_observation
+	TrendLabel      string   `json:"trend_label,omitempty"`      // e.g. "↑ +8% vs prior" | "↓ -3% regression" | "○ awaiting funnel events"
+	ValueHypothesis string   `json:"value_hypothesis,omitempty"` // explicit product-value hypothesis
+	FunnelEvents    []string `json:"funnel_events,omitempty"`    // real event funnel from analytics/kpis.yaml
+	ActionSteps     []string `json:"action_steps,omitempty"`     // concrete implementation steps
+	Title           string   `json:"title"`
+	BodyMarkdown    string   `json:"body_markdown"`
+	ExpectedImpact  string   `json:"expected_impact"`
+	ScopePaths      []string `json:"scope_paths"`
+	PredictedRisk   string   `json:"predicted_risk"`
+	Labels          []string `json:"labels"`
+	GitHubNumber    int      `json:"github_number,omitempty"`
+	GitHubURL       string   `json:"github_url,omitempty"`
+	Created         bool     `json:"created"`
 }
 
 // LoadPortfolioManifest reads `.darkfactory/portfolio.yaml` if present.

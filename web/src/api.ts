@@ -26,6 +26,7 @@ import type {
   PlannedTicketProposal,
   PolicyCheckResp,
   PRReview,
+  ProductUsageEvolution,
   ProjectADR,
   ProjectIssue,
   RegisteredRepo,
@@ -41,6 +42,7 @@ import type {
   TaskActivityEntry,
   TaskItem,
   TeardownResp,
+  UsageMetricSnapshot,
   WorkerJob,
   WorkerJobLiveResp,
 } from './types';
@@ -621,6 +623,31 @@ export const api = {
     }>('/api/v1/factory/planner/dispatch', {
       method: 'POST',
       body: JSON.stringify({ proposal, ai_ready: aiReady }),
+    }),
+  getProductUsageEvolution: (repo: string, app: string) =>
+    request<{ ok: boolean; evolution: ProductUsageEvolution }>(
+      `/api/v1/factory/usage/evolution?repo=${encodeURIComponent(repo)}&app=${encodeURIComponent(app)}`,
+    ),
+  recordUsageSignal: (payload: {
+    repo_name: string;
+    app_name: string;
+    metric_id: string;
+    metric_label?: string;
+    value: number;
+    target?: number;
+    unit?: string;
+    direction?: string;
+    source?: string;
+    note?: string;
+  }) =>
+    request<{
+      ok: boolean;
+      snapshot: UsageMetricSnapshot;
+      evolution: ProductUsageEvolution;
+      status: FactoryStatusResponse;
+    }>('/api/v1/factory/usage/signals', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   requeueWorkerJob: (jobId: string) =>
     request<{ ok: boolean; job: WorkerJob; status: FactoryStatusResponse }>(

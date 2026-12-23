@@ -1,4 +1,5 @@
 import {
+  Activity,
   AlertCircle,
   ArrowLeft,
   ArrowRight,
@@ -8,13 +9,16 @@ import {
   ExternalLink,
   GitPullRequest,
   ListChecks,
+  Plus,
   ShieldCheck,
   Sparkles,
   Target,
   Ticket,
+  TrendingDown,
+  TrendingUp,
   Zap,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api';
 import { ActiveBuildCard } from '../components/ActiveBuildInspector';
 import { AutomationSessionList } from '../components/AutomationSessionList';
@@ -31,7 +35,74 @@ import {
   scoreTextTone,
   tldrSummary,
 } from '../lib/format';
-import type { AppObjective, AuditFinding, FactoryStatusResponse, PlannedTicketProposal } from '../types';
+import type {
+  AppObjective,
+  AuditFinding,
+  FactoryStatusResponse,
+  PlannedTicketProposal,
+  ProductUsageEvolution,
+  UsageMetricTrend,
+} from '../types';
+
+function MiniSparkline({ values, trend }: { values: number[]; trend: string }) {
+  if (values.length < 2) return null;
+  const w = 52;
+  const h = 16;
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const span = max - min || 1;
+  const pts = values
+    .map((v, i) => {
+      const x = (i / (values.length - 1)) * (w - 4) + 2;
+      const y = h - 2 - ((v - min) / span) * (h - 4);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(' ');
+  const stroke =
+    trend === 'improving' || trend === 'on_target'
+      ? '#0e6b44'
+      : trend === 'regressing'
+        ? '#b42318'
+        : '#8a877f';
+  return (
+    <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} className="shrink-0" aria-hidden="true">
+      <polyline fill="none" stroke={stroke} strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" points={pts} />
+    </svg>
+  );
+}
+
+function trendPillTone(trend: string): string {
+  switch (trend) {
+    case 'improving':
+    case 'on_target':
+      return 'bg-[#e7f4ee] text-[#0e6b44]';
+    case 'regressing':
+      return 'bg-[#fdeceb] text-[#b42318]';
+    case 'uninstrumented':
+      return 'bg-[#f4f3ee] text-[#57554e]';
+    default:
+      return 'bg-[#fef4e5] text-[#9a5504]';
+  }
+}
+
+function patternBadgeMeta(kind?: string): { label: string; cls: string } {
+  switch (kind) {
+    case 'regression':
+      return { label: 'Regression Alert', cls: 'bg-[#fdeceb] text-[#b42318]' };
+    case 'operator_observation':
+      return { label: 'Observed Shift', cls: 'bg-[#fef4e5] text-[#9a5504]' };
+    case 'emerging_traction':
+      return { label: 'Emerging Traction ↑', cls: 'bg-[#e7f4ee] text-[#0e6b44]' };
+    case 'instrumentation_gap':
+      return { label: 'Telemetry Blind Spot', cls: 'bg-[#eef4ff] text-[#1d4ed8]' };
+    case 'retention_decay':
+      return { label: 'Retention Loop', cls: 'bg-[#fef4e5] text-[#9a5504]' };
+    case 'conversion_friction':
+      return { label: 'Conversion Friction', cls: 'bg-[#fef4e5] text-[#9a5504]' };
+    default:
+      return { label: 'Activation / Value', cls: 'bg-[#f4f3ee] text-[#57554e]' };
+  }
+}
 
 interface Props {
   objective: AppObjective;
@@ -49,10 +120,36 @@ export function ProductDetailView({ objective, factory, initialPillar = '', read
   const [proposals, setProposals] = useState<PlannedTicketProposal[]>([]);
   const [pillarFilter, setPillarFilter] = useState<string>(initialPillar);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
+  const [evolution, setEvolution] = useState<ProductUsageEvolution | null>(null);
+  const [showSignalForm, setShowSignalForm] = useState(false);
+  const [sigMetricId, setSigMetricId] = useState(objective.north_star_metric || objective.kpis[0]?.id || 'custom_signal');
+  const [sigValue, setSigValue] = useState('');
+  const [sigSource, setSigSource] = useState('operator');
+  const [sigNote, setSigNote] = useState('');
+  const [propAIReady, setPropAIReady] = useState<Record<number, boolean>>({});
 
   useEffect(() => {
     setPillarFilter(initialPillar);
   }, [initialPillar, objective.id]);
+
+  const loadEvolution = useCallback(async () => {
+    try {
+      const r = await api.getProductUsageEvolution(objective.repo_name, objective.app_name);
+      setEvolution(r.evolution);
+    } catch {
+      // Non-fatal if endpoint unavailable in offline/mocked tests.
+    }
+  }, [objective.repo_name, objective.app_name]);
+
+  useEffect(() => {
+    void loadEvolution();
+  }, [loadEvolution, objective.updated_at]);
+
+  const trendByMetric = new Map<string, UsageMetricTrend>();
+  for (const tr of evolution?.metric_trends ?? []) {
+    trendByMetric.set(tr.metric_id, tr);
+  }
+  const activeProposals = proposals.length > 0 ? proposals : evolution?.proposals ?? [];
 
   const audit = (factory?.audits ?? []).find(
     (a) => a.repo_name === objective.repo_name && (a.app_name || '') === objective.app_name,
@@ -189,139 +286,192 @@ export function ProductDetailView({ objective, factory, initialPillar = '', read
         </div>
       )}
 
-      {/* Architectural Goal Breakdown Panel */}
-      {proposals.length > 0 && (
-        <section className="rounded-2xl border border-[#d4d1c7] bg-white p-5 shadow-[0_4px_16px_rgba(17,17,16,0.04)]">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="flex items-center gap-2 text-sm font-semibold text-[#111110]">
-                <Sparkles className="h-4 w-4 text-[#d9481e]" />
-                Architectural Goal Breakdown ({proposals.length})
-              </h2>
-              <p className="mt-0.5 text-xs text-[#57554e]">
-                Well-defined tasks aligned to {objective.display_name}&apos;s KPIs and studio gates. Add to backlog or dispatch directly into autonomous build.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setProposals([])}
-              className="rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-2.5 py-1 text-xs text-[#57554e]"
-            >
-              Close
-            </button>
-          </div>
-          <div className="mt-3 divide-y divide-[#efede7]">
-            {proposals.map((p, idx) => (
-              <div key={idx} className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-1 last:pb-0">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="rounded bg-[#f4f3ee] px-1.5 py-0.5 text-[10px] font-semibold uppercase text-[#57554e]">
-                      {p.workstream}
-                    </span>
-                    <span className="rounded bg-[#fef4e5] px-1.5 py-0.5 text-[10px] font-semibold text-[#9a5504]">
-                      {p.predicted_risk} risk
-                    </span>
-                    <span className="text-xs font-semibold text-[#111110]">{p.title}</span>
-                  </div>
-                  <p className="mt-0.5 text-[11px] text-[#57554e]">{p.expected_impact}</p>
-                </div>
-                {p.created ? (
-                  <a
-                    href={p.github_url || '#'}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 rounded-lg bg-[#e7f4ee] px-2.5 py-1 text-xs font-semibold text-[#0e6b44]"
-                  >
-                    #{p.github_number}
-                    <ExternalLink className="h-3 w-3" />
-                  </a>
-                ) : !readOnly ? (
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={busy !== null}
-                      onClick={() =>
-                        void runAction(`prop-nh-${idx}`, async () => {
-                          const r = await api.dispatchPlannerProposal(p, false);
-                          setProposals((prev) => prev.map((x, i) => (i === idx ? r.proposal : x)));
-                          return `Created backlog issue #${r.proposal.github_number}.`;
-                        })
-                      }
-                      className="rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-2.5 py-1.5 text-[11px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110]"
-                    >
-                      Add to Backlog
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy !== null}
-                      onClick={() =>
-                        void runAction(`prop-air-${idx}`, async () => {
-                          const r = await api.dispatchPlannerProposal(p, true);
-                          setProposals((prev) => prev.map((x, i) => (i === idx ? r.proposal : x)));
-                          return `Dispatched #${r.proposal.github_number} -> ai-ready${r.job ? ` (${r.job.id})` : ''}.`;
-                        })
-                      }
-                      className="inline-flex items-center gap-1 rounded-lg bg-[#0e6b44] px-2.5 py-1.5 text-[11px] font-medium text-white hover:opacity-90"
-                    >
-                      Build Now
-                      <ArrowRight className="h-3 w-3" />
-                    </button>
-                  </div>
-                ) : null}
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
-
       {/* Goals & 4-Pillar Health Grid */}
       <div className="grid gap-4 lg:grid-cols-12">
         <section className="rounded-2xl border border-[#e5e3dc] bg-white p-5 lg:col-span-7">
-          <h2 className="flex items-center gap-2 text-sm font-semibold text-[#111110]">
-            <Target className="h-4 w-4 text-[#d9481e]" />
-            North Star &amp; Product Goals
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="flex items-center gap-2 text-sm font-semibold text-[#111110]">
+              <Target className="h-4 w-4 text-[#d9481e]" />
+              North Star &amp; Product Goals
+            </h2>
+            {!readOnly && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowSignalForm((v) => !v);
+                  if (!sigMetricId) setSigMetricId(objective.north_star_metric || objective.kpis[0]?.id || 'usage_signal');
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-2.5 py-1 text-[11px] font-medium text-[#111110] hover:border-[#111110]"
+              >
+                <Plus className="h-3 w-3 text-[#d9481e]" />
+                Log Usage Signal
+              </button>
+            )}
+          </div>
 
-          {objective.north_star_metric && (
-            <div className="mt-3.5 rounded-xl bg-[#faf9f6] p-4 ring-1 ring-[#efede7]">
-              <div className="flex items-baseline justify-between gap-2">
-                <span className="text-xs font-semibold text-[#111110]">
-                  {humanizeMetric(objective.north_star_metric)}
-                </span>
-                <span className="text-sm font-semibold tabular-nums text-[#111110]">
-                  {formatMetricValue(objective.north_star_current, objective.north_star_unit)}
-                  <span className="font-normal text-[#8a877f]">
-                    {' '}
-                    / {formatMetricValue(objective.north_star_target, objective.north_star_unit)}
-                  </span>
-                </span>
+          {showSignalForm && !readOnly && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const parsed = Number.parseFloat(sigValue);
+                if (Number.isNaN(parsed)) {
+                  setNotice('Error: enter a numeric metric value (e.g. 12.5).');
+                  return;
+                }
+                void runAction('record-signal', async () => {
+                  const r = await api.recordUsageSignal({
+                    repo_name: objective.repo_name,
+                    app_name: objective.app_name,
+                    metric_id: sigMetricId,
+                    value: parsed,
+                    source: sigSource,
+                    note: sigNote.trim() || undefined,
+                  });
+                  setEvolution(r.evolution);
+                  setProposals(r.evolution.proposals);
+                  setSigValue('');
+                  setSigNote('');
+                  setShowSignalForm(false);
+                  return `Logged ${sigMetricId} = ${parsed} and updated usage evolution & phased task breakdown.`;
+                });
+              }}
+              className="mt-3 space-y-2.5 rounded-xl border border-[#d4d1c7] bg-[#faf9f6] p-3.5"
+            >
+              <div className="text-[11px] font-semibold text-[#111110]">
+                Record Live Usage Reading or Observed Behavior Shift
               </div>
-              <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[#e5e3dc]">
-                <div className="h-full rounded-full bg-[#111110]" style={{ width: `${Math.max(pct, pct > 0 ? 4 : 0)}%` }} />
+              <div className="grid gap-2 sm:grid-cols-3">
+                <select
+                  value={sigMetricId}
+                  onChange={(e) => setSigMetricId(e.target.value)}
+                  className="rounded-lg border border-[#e5e3dc] bg-white px-2.5 py-1.5 text-xs text-[#111110]"
+                >
+                  {objective.north_star_metric && (
+                    <option value={objective.north_star_metric}>
+                      North Star: {humanizeMetric(objective.north_star_metric)}
+                    </option>
+                  )}
+                  {objective.kpis.map((k) => (
+                    <option key={k.id} value={k.id}>
+                      KPI: {k.label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="number"
+                  step="any"
+                  required
+                  value={sigValue}
+                  onChange={(e) => setSigValue(e.target.value)}
+                  placeholder="Observed value (e.g. 14.5)"
+                  className="rounded-lg border border-[#e5e3dc] bg-white px-2.5 py-1.5 text-xs text-[#111110]"
+                />
+                <select
+                  value={sigSource}
+                  onChange={(e) => setSigSource(e.target.value)}
+                  className="rounded-lg border border-[#e5e3dc] bg-white px-2.5 py-1.5 text-xs text-[#111110]"
+                >
+                  <option value="operator">Operator Observation</option>
+                  <option value="posthog">PostHog Funnel</option>
+                  <option value="bigquery">BigQuery Cohort</option>
+                </select>
               </div>
-            </div>
+              <input
+                type="text"
+                value={sigNote}
+                onChange={(e) => setSigNote(e.target.value)}
+                placeholder="Optional usage pattern note (e.g. Mobile users drop off on step 2 / returning users share cards 3x)"
+                className="w-full rounded-lg border border-[#e5e3dc] bg-white px-2.5 py-1.5 text-xs text-[#111110]"
+              />
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowSignalForm(false)}
+                  className="rounded-lg border border-[#e5e3dc] bg-white px-2.5 py-1 text-[11px] text-[#57554e]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy !== null}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[#111110] px-3 py-1 text-[11px] font-medium text-white hover:bg-[#2a2a28] disabled:opacity-50"
+                >
+                  {busy === 'record-signal' ? 'Saving…' : 'Save & Re-Plan'}
+                </button>
+              </div>
+            </form>
           )}
+
+          {objective.north_star_metric && (() => {
+            const nsTrend = trendByMetric.get(objective.north_star_metric);
+            return (
+              <div className="mt-3.5 rounded-xl bg-[#faf9f6] p-4 ring-1 ring-[#efede7]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-semibold text-[#111110]">
+                      {humanizeMetric(objective.north_star_metric)}
+                    </span>
+                    {nsTrend && (
+                      <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${trendPillTone(nsTrend.trend)}`}>
+                        {nsTrend.delta_text}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {nsTrend && <MiniSparkline values={nsTrend.history} trend={nsTrend.trend} />}
+                    <span className="text-sm font-semibold tabular-nums text-[#111110]">
+                      {formatMetricValue(objective.north_star_current, objective.north_star_unit)}
+                      <span className="font-normal text-[#8a877f]">
+                        {' '}
+                        / {formatMetricValue(objective.north_star_target, objective.north_star_unit)}
+                      </span>
+                    </span>
+                  </div>
+                </div>
+                <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[#e5e3dc]">
+                  <div className="h-full rounded-full bg-[#111110]" style={{ width: `${Math.max(pct, pct > 0 ? 4 : 0)}%` }} />
+                </div>
+                {nsTrend?.funnel_events && nsTrend.funnel_events.length > 0 && (
+                  <div className="mt-2 font-mono-code text-[10px] text-[#8a877f]">
+                    Funnel: {nsTrend.funnel_events.join(' → ')}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {objective.kpis.length > 0 && (
             <div className="mt-4 space-y-3">
               {objective.kpis.map((k) => {
                 const kPct = progressPercent(k.current, k.target);
+                const tr = trendByMetric.get(k.id);
                 return (
                   <div key={k.id} className="space-y-1">
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="min-w-0 truncate text-[#111110]">
-                        {k.label}
-                        <span className="ml-1.5 rounded bg-[#f4f3ee] px-1.5 py-0.5 text-[10px] font-medium text-[#8a877f]">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="flex min-w-0 flex-wrap items-center gap-1.5 text-[#111110]">
+                        <span className="truncate">{k.label}</span>
+                        <span className="rounded bg-[#f4f3ee] px-1.5 py-0.5 text-[10px] font-medium text-[#8a877f]">
                           {k.workstream || 'product'}
                         </span>
+                        {tr && (
+                          <span className={`rounded-full px-1.5 py-0.5 text-[9px] font-semibold ${trendPillTone(tr.trend)}`}>
+                            {tr.delta_text}
+                          </span>
+                        )}
                       </span>
-                      <span className="shrink-0 whitespace-nowrap font-medium tabular-nums text-[#111110]">
+                      <span className="flex shrink-0 items-center gap-2 whitespace-nowrap font-medium tabular-nums text-[#111110]">
+                        {tr && <MiniSparkline values={tr.history} trend={tr.trend} />}
                         {formatMetricValue(k.current, k.unit)} → {formatMetricValue(k.target, k.unit)}
                       </span>
                     </div>
                     <div className="h-1 w-full overflow-hidden rounded-full bg-[#efede7]">
                       <div className="h-full rounded-full bg-[#57554e]" style={{ width: `${Math.max(kPct, kPct > 0 ? 4 : 0)}%` }} />
                     </div>
+                    {tr?.funnel_events && tr.funnel_events.length > 0 && (
+                      <div className="font-mono-code text-[10px] text-[#8a877f]">
+                        Events: {tr.funnel_events.join(' → ')}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -382,6 +532,230 @@ export function ProductDetailView({ objective, factory, initialPillar = '', read
           )}
         </section>
       </div>
+
+      {/* Evolving Usage Patterns & Phased Objective Task Breakdown */}
+      {(evolution || activeProposals.length > 0) && (
+        <section className="rounded-2xl border border-[#d4d1c7] bg-white p-5 shadow-[0_4px_16px_rgba(17,17,16,0.03)]">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-[#111110]">
+                <Activity className="h-4 w-4 text-[#d9481e]" />
+                Usage Evolution &amp; Objective Task Breakdown ({activeProposals.length})
+              </h2>
+              <p className="mt-0.5 text-xs text-[#57554e]">
+                {evolution?.summary || `Phased tasks aligned to ${objective.display_name}'s North Star, KPIs, and evolving usage patterns.`}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {evolution && evolution.improving_metrics_count > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-[#e7f4ee] px-2.5 py-0.5 text-[10px] font-semibold text-[#0e6b44]">
+                  <TrendingUp className="h-3 w-3" />
+                  {evolution.improving_metrics_count} traction
+                </span>
+              )}
+              {evolution && evolution.regressing_count > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-[#fdeceb] px-2.5 py-0.5 text-[10px] font-semibold text-[#b42318]">
+                  <TrendingDown className="h-3 w-3" />
+                  {evolution.regressing_count} regressing
+                </span>
+              )}
+              {!readOnly && (
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() =>
+                    void runAction('plan-refresh', async () => {
+                      const r = await api.runObjectivePlanner(objective.repo_name, false, objective.app_name);
+                      setProposals(r.proposals);
+                      await loadEvolution();
+                      return `Generated ${r.proposals.length} usage-aware task(s) for ${objective.display_name}.`;
+                    })
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-2.5 py-1 text-[11px] font-medium text-[#111110] hover:border-[#111110] disabled:opacity-50"
+                >
+                  <Sparkles className="h-3 w-3 text-[#d9481e]" />
+                  {busy === 'plan-refresh' ? 'Analyzing…' : 'Re-Break Down'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Detected Evolving Usage Patterns Strip */}
+          {evolution && evolution.patterns.length > 0 && (
+            <div className="mt-3.5 grid gap-2 sm:grid-cols-2">
+              {evolution.patterns.slice(0, 4).map((pat) => {
+                const badge = patternBadgeMeta(pat.kind);
+                return (
+                  <div key={pat.id} className="rounded-xl border border-[#efede7] bg-[#faf9f6] p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${badge.cls}`}>
+                        {badge.label}
+                      </span>
+                      <span className="font-mono-code text-[10px] text-[#8a877f]">{pat.trend_label}</span>
+                    </div>
+                    <div className="mt-1.5 text-xs font-semibold text-[#111110]">{pat.title}</div>
+                    <p className="mt-0.5 text-[11px] leading-relaxed text-[#57554e]">{pat.summary}</p>
+                    {pat.funnel_events && pat.funnel_events.length > 0 && (
+                      <div className="mt-1.5 font-mono-code text-[10px] text-[#8a877f]">
+                        {pat.funnel_events.join(' → ')}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Phased Objective Task Breakdown List */}
+          {activeProposals.length > 0 && (
+            <div className="mt-4 space-y-2.5">
+              {activeProposals.map((p, idx) => {
+                const badge = patternBadgeMeta(p.pattern_kind);
+                const stepKey = `prop-steps-${idx}`;
+                const stepsOpen = Boolean(expandedSteps[stepKey]);
+                const hasSteps = (p.action_steps?.length ?? 0) > 0;
+                const isAIReady = Boolean(propAIReady[idx]) || (p.labels ?? []).includes('ai-ready');
+                return (
+                  <article key={`${p.title}-${idx}`} className="rounded-xl border border-[#e5e3dc] bg-[#faf9f6]/60 p-3.5">
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {p.phase && (
+                            <span className="rounded-md bg-[#111110] px-2 py-0.5 text-[10px] font-semibold text-white">
+                              {p.phase}
+                            </span>
+                          )}
+                          <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${badge.cls}`}>
+                            {badge.label}
+                          </span>
+                          <span className="rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold uppercase text-[#57554e] ring-1 ring-[#e5e3dc]">
+                            {p.workstream}
+                          </span>
+                          {p.trend_label && (
+                            <span className="font-mono-code text-[10px] text-[#8a877f]">{p.trend_label}</span>
+                          )}
+                          {p.created && p.github_number ? (
+                            <a
+                              href={p.github_url || `https://github.com/${p.repo_name}/issues/${p.github_number}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 font-mono-code text-[11px] font-semibold text-[#111110] underline decoration-[#d4d1c7] underline-offset-2 hover:text-[#d9481e]"
+                            >
+                              GH #{p.github_number}
+                              <ExternalLink className="h-2.5 w-2.5" />
+                            </a>
+                          ) : null}
+                        </div>
+
+                        <div className="text-xs font-semibold text-[#111110]">{p.title}</div>
+
+                        {p.value_hypothesis ? (
+                          <div className="rounded-lg border border-[#efede7] bg-white px-3 py-2 text-[11px] leading-relaxed text-[#111110]">
+                            <span className="font-semibold text-[#0e6b44]">Value Hypothesis: </span>
+                            {p.value_hypothesis}
+                          </div>
+                        ) : (
+                          <p className="text-[11px] text-[#57554e]">{p.expected_impact}</p>
+                        )}
+
+                        {p.funnel_events && p.funnel_events.length > 0 && (
+                          <div className="font-mono-code text-[10px] text-[#8a877f]">
+                            Funnel: {p.funnel_events.join(' → ')}
+                          </div>
+                        )}
+
+                        {hasSteps && (
+                          <div>
+                            <button
+                              type="button"
+                              onClick={() => setExpandedSteps((prev) => ({ ...prev, [stepKey]: !prev[stepKey] }))}
+                              className="inline-flex items-center gap-1 text-[11px] font-medium text-[#57554e] hover:text-[#111110]"
+                            >
+                              <ListChecks className="h-3 w-3" />
+                              {stepsOpen ? 'Hide breakdown steps' : `View ${p.action_steps!.length} execution steps`}
+                              {stepsOpen ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                            </button>
+                            {stepsOpen && (
+                              <ol className="mt-1.5 list-decimal space-y-1 pl-4 text-[11px] text-[#57554e]">
+                                {p.action_steps!.map((st, sIdx) => (
+                                  <li key={sIdx}>{st}</li>
+                                ))}
+                              </ol>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {!readOnly && (
+                        <div className="flex shrink-0 flex-row flex-wrap items-center gap-1.5 sm:flex-col sm:items-stretch">
+                          {p.created && isAIReady ? (
+                            <span className="inline-flex items-center justify-center gap-1 rounded-lg bg-[#e7f4ee] px-3 py-1.5 text-[11px] font-semibold text-[#0e6b44]">
+                              <CheckCircle2 className="h-3 w-3" />
+                              Queued · ai-ready
+                            </span>
+                          ) : p.created && p.github_number ? (
+                            <button
+                              type="button"
+                              disabled={busy !== null}
+                              onClick={() =>
+                                void runAction(`prop-promote-${idx}`, async () => {
+                                  const r = await api.approveIssueAIReady(p.repo_name, p.github_number!);
+                                  setPropAIReady((prev) => ({ ...prev, [idx]: true }));
+                                  return `Marked #${p.github_number} ai-ready & queued worker job (${r.job.id}).`;
+                                })
+                              }
+                              className="inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-lg bg-[#0e6b44] px-3 py-1.5 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+                            >
+                              <Zap className="h-3 w-3" />
+                              Mark ai-ready &amp; Pick Up
+                            </button>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                disabled={busy !== null}
+                                onClick={() =>
+                                  void runAction(`prop-nh-${idx}`, async () => {
+                                    const r = await api.dispatchPlannerProposal(p, false);
+                                    const baseList = proposals.length > 0 ? proposals : activeProposals;
+                                    setProposals(baseList.map((x, i) => (i === idx ? r.proposal : x)));
+                                    return `Created GitHub issue #${r.proposal.github_number} (needs-human).`;
+                                  })
+                                }
+                                className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-[#e5e3dc] bg-white px-3 py-1.5 text-[11px] font-medium text-[#111110] hover:border-[#111110] disabled:opacity-50"
+                              >
+                                <Ticket className="h-3 w-3 text-[#57554e]" />
+                                Create GH Issue
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy !== null}
+                                onClick={() =>
+                                  void runAction(`prop-air-${idx}`, async () => {
+                                    const r = await api.dispatchPlannerProposal(p, true);
+                                    const baseList = proposals.length > 0 ? proposals : activeProposals;
+                                    setProposals(baseList.map((x, i) => (i === idx ? r.proposal : x)));
+                                    setPropAIReady((prev) => ({ ...prev, [idx]: true }));
+                                    return `Created GH #${r.proposal.github_number || ''} as ai-ready & queued build${r.job ? ` (${r.job.id})` : ''}.`;
+                                  })
+                                }
+                                className="inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-lg bg-[#0e6b44] px-3 py-1.5 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+                              >
+                                <Zap className="h-3 w-3" />
+                                Pick Up Now (ai-ready)
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Actionable Product Audit Reviews (Performance, Security, Cost & Goals -> GH Ticket -> ai-ready Pickup) */}
       {audit && (

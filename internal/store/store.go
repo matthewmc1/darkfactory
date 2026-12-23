@@ -207,6 +207,7 @@ func (s *Store) migrate() error {
 		{7, "migrations/007_factory_loop_objectives_sre.sql"},
 		{8, "migrations/008_automation_sessions.sql"},
 		{9, "migrations/009_audit_scores_and_jira.sql"},
+		{10, "migrations/010_usage_evolution.sql"},
 	}
 	for _, m := range migrations {
 		if m.version > 1 {

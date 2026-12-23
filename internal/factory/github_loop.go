@@ -556,7 +556,28 @@ func (e *Engine) ScanAllObjectives(ctx context.Context, repoFilter string) ([]st
 			continue
 		}
 		for _, o := range objs {
+			// Preserve live telemetry/operator-recorded metric readings that are fresher than static YAML defaults.
+			if snaps, sErr := e.Store.ListUsageSnapshots(ctx, o.RepoName, o.AppName, 200); sErr == nil && len(snaps) > 0 {
+				latestLive := map[string]store.UsageMetricSnapshot{}
+				for _, sn := range snaps {
+					if sn.Source != "" && sn.Source != "objective_scan" {
+						latestLive[sn.MetricID] = sn
+					}
+				}
+				if len(latestLive) > 0 {
+					if sn, ok := latestLive[o.NorthStarMetric]; ok {
+						o.NorthStarCurrent = sn.Value
+					}
+					for i := range o.KPIs {
+						if sn, ok := latestLive[o.KPIs[i].ID]; ok {
+							o.KPIs[i].Current = sn.Value
+						}
+					}
+					o.GapScore = ComputeObjectiveGapScore(o)
+				}
+			}
 			_, _ = e.Store.UpsertAppObjective(ctx, o)
+			e.Store.RecordObjectiveBaselineSnapshots(ctx, o)
 		}
 	}
 	return e.Store.ListAppObjectives(ctx, repoFilter)
@@ -1148,8 +1169,10 @@ func (e *Engine) RunPlannerForApp(ctx context.Context, repoFilter, appFilter str
 	}
 	cfg, _ := e.Store.GetFactoryLoopConfig(ctx)
 	portfolioGoals := map[string]string{}
+	repoPaths := map[string]string{}
 	if repos, rErr := e.Store.ListRepos(ctx); rErr == nil {
 		for _, r := range repos {
+			repoPaths[r.Name] = r.LocalPath
 			if pm, ok := LoadPortfolioManifest(r.LocalPath); ok && pm.PortfolioGoal != "" {
 				portfolioGoals[r.Name] = pm.PortfolioGoal
 			}
@@ -1166,7 +1189,10 @@ func (e *Engine) RunPlannerForApp(ctx context.Context, repoFilter, appFilter str
 		for _, iss := range existingIssues {
 			titles = append(titles, iss.Title)
 		}
-		proposals := GenerateObjectiveProposals(obj, titles, portfolioGoals[obj.RepoName])
+		snaps, _ := e.Store.ListUsageSnapshots(ctx, obj.RepoName, obj.AppName, 200)
+		prs, _ := e.Store.ListPRReviews(ctx, obj.RepoName, "", 80)
+		ev := AnalyzeProductUsageEvolution(obj, repoPaths[obj.RepoName], snaps, prs)
+		proposals := GenerateObjectiveProposalsWithEvolution(obj, ev, titles, portfolioGoals[obj.RepoName])
 		for i := range proposals {
 			p := &proposals[i]
 			if createOnGitHub && strings.Contains(obj.RepoName, "/") && !strings.HasPrefix(obj.RepoName, "org/") {

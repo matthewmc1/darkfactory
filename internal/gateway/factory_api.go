@@ -103,6 +103,9 @@ func (s *Server) registerFactoryRoutes(mux *http.ServeMux) {
 
 	// Periodic Pillar Audits (Perf / Security & Auth / Cost & Billing / Goals) & Jira Ticket Workflow.
 	s.registerAuditAndJiraRoutes(mux)
+
+	// Longitudinal Product Usage Evolution & Pattern-Driven Objective Breakdown.
+	s.registerUsageEvolutionRoutes(mux)
 }
 
 // withSREAuth allows SRE, engineer, and admin principals (blocking read-only share links).
