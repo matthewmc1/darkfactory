@@ -1,26 +1,48 @@
-import { Bot, ExternalLink, FolderGit2, RefreshCw, Rocket, Sparkles, Target } from 'lucide-react';
+import { Bot, CheckCircle2, ExternalLink, FolderGit2, Layers, RefreshCw, Rocket, Sparkles, Target } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../api';
-import { buildOrcaOrchestrationURL } from '../orca';
-import type { FactoryProject, FactoryStatusResponse, PlannedTicketProposal } from '../types';
+import type {
+  AppObjective,
+  FactoryProject,
+  FactoryStatusResponse,
+  OrcaRuntimeStatus,
+  PlannedTicketProposal,
+  ProjectIssue,
+} from '../types';
 
 interface Props {
   projects: FactoryProject[];
   factory: FactoryStatusResponse | null;
+  orca?: OrcaRuntimeStatus | null;
   readOnly: boolean;
   onRefresh: () => void;
   onNewProject: () => void;
 }
 
-export function AppsGoalsView({ projects, factory, readOnly, onRefresh, onNewProject }: Props) {
+function issueMatchesApp(iss: ProjectIssue, appName: string): boolean {
+  const lowApp = appName.toLowerCase();
+  for (const l of iss.labels ?? []) {
+    if (l.toLowerCase().trim() === `app:${lowApp}`) return true;
+  }
+  return iss.title.toLowerCase().startsWith(`[${lowApp}]`);
+}
+
+export function AppsGoalsView({ projects, factory, orca, readOnly, onRefresh, onNewProject }: Props) {
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [repoFilter, setRepoFilter] = useState<string>('');
   const [proposals, setProposals] = useState<PlannedTicketProposal[]>([]);
 
   const realProjects = projects.filter((p) => !p.name.startsWith('org/'));
-  const repoPathMap = new Map(realProjects.map((p) => [p.name, p.local_path || p.name]));
-  const objectives = (factory?.objectives ?? []).filter((o) => !repoFilter || o.repo_name === repoFilter);
+  const filteredProjects = realProjects.filter((p) => !repoFilter || p.name === repoFilter);
+  const allObjectives = factory?.objectives ?? [];
+  const allPRs = (factory?.pr_reviews ?? []).filter(
+    (p) => p.state === 'escalated_human' || p.state === 'pending_review',
+  );
+  const allNeedsHuman = factory?.needs_human_issues ?? [];
+  const allAIReady = factory?.ai_ready_issues ?? [];
+  const orcaWorkspaces = orca?.workspaces ?? [];
+  const orcaRepos = orca?.repos ?? [];
   const targetRepo = repoFilter || realProjects[0]?.name || '';
 
   const runAction = async (key: string, fn: () => Promise<string>) => {
@@ -37,17 +59,206 @@ export function AppsGoalsView({ projects, factory, readOnly, onRefresh, onNewPro
     }
   };
 
+  const hasAppWorkspaceInOrca = (repoLocalPath: string | undefined, appName: string) => {
+    const repo = orcaRepos.find((r) => repoLocalPath && r.path === repoLocalPath);
+    const lowApp = appName.toLowerCase();
+    return orcaWorkspaces.some((w) => {
+      if (w.is_main_worktree || w.is_archived) return false;
+      if (repo && w.repo_id !== repo.id) return false;
+      return (
+        w.display_name.toLowerCase().includes(`apps/${lowApp}`) ||
+        w.path.toLowerCase().endsWith(`/app-${lowApp}`) ||
+        (w.branch ?? '').toLowerCase().endsWith(`app-${lowApp}`)
+      );
+    });
+  };
+
+  const openInOrca = (
+    key: string,
+    payload: { kind: 'app' | 'issue' | 'pr'; id?: string; repo_name: string; app_name?: string; issue_number?: number },
+  ) =>
+    runAction(key, async () => {
+      const res = await api.orcaHandoff(payload);
+      if (!res.ok && res.fallback_deeplink) {
+        window.location.href = res.fallback_deeplink;
+      }
+      return res.message || `Opened workspace in Orca (${res.action}).`;
+    });
+
+  const renderAppWorkspaceCard = (repo: FactoryProject, obj: AppObjective) => {
+    const pct =
+      obj.north_star_target > 0
+        ? Math.min(100, Math.round((obj.north_star_current / obj.north_star_target) * 100))
+        : 0;
+    const appPRs = allPRs.filter(
+      (pr) =>
+        pr.repo_name === obj.repo_name &&
+        (pr.app_name === obj.app_name ||
+          (pr.touched_paths ?? []).some((tp) => tp.replace(/^\.\//, '').startsWith(`apps/${obj.app_name}/`))),
+    );
+    const appNeedsHuman = allNeedsHuman.filter(
+      (iss) => iss.repo_name === obj.repo_name && issueMatchesApp(iss, obj.app_name),
+    );
+    const appAIReady = allAIReady.filter(
+      (iss) => iss.repo_name === obj.repo_name && issueMatchesApp(iss, obj.app_name),
+    );
+    const activeInOrca = hasAppWorkspaceInOrca(repo.local_path, obj.app_name);
+
+    return (
+      <div key={obj.id} className="flex flex-col justify-between rounded-xl border border-[#e5e3dc] bg-white p-5">
+        <div>
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Target className="h-4 w-4 text-[#d9481e]" />
+                <h3 className="text-base font-semibold text-[#111110]">{obj.display_name}</h3>
+                <span className="rounded bg-[#f4f3ee] px-1.5 py-0.5 font-mono-code text-[10px] text-[#57554e]">
+                  apps/{obj.app_name}
+                </span>
+                {activeInOrca && (
+                  <span className="inline-flex items-center gap-1 rounded bg-[#e7f4ee] px-1.5 py-0.5 text-[10px] font-medium text-[#0e6b44]">
+                    <CheckCircle2 className="h-2.5 w-2.5" />
+                    Orca Workspace
+                  </span>
+                )}
+              </div>
+              <div className="mt-0.5 font-mono-code text-[11px] text-[#8a877f]">
+                {obj.manifest_path} · {obj.portfolio_weight}% weight
+              </div>
+            </div>
+            <div className="text-right">
+              <div className="text-[10px] font-semibold uppercase text-[#8a877f]">KPI Gap</div>
+              <div className="text-lg font-semibold tabular-nums text-[#d9481e]">{obj.gap_score}</div>
+            </div>
+          </div>
+
+          <p className="mt-2.5 text-xs leading-relaxed text-[#57554e]">{obj.mission}</p>
+
+          {/* Per-App Workspace Live Task/PR Counts */}
+          <div className="mt-3 flex flex-wrap gap-1.5 text-[11px]">
+            <span className="rounded-md bg-[#f4f3ee] px-2 py-0.5 font-medium text-[#111110]">
+              {appPRs.length} open PR{appPRs.length === 1 ? '' : 's'}
+            </span>
+            <span className="rounded-md bg-[#fef4e5] px-2 py-0.5 font-medium text-[#9a5504]">
+              {appNeedsHuman.length} needs-human
+            </span>
+            <span className="rounded-md bg-[#e7f4ee] px-2 py-0.5 font-medium text-[#0e6b44]">
+              {appAIReady.length} ai-ready
+            </span>
+          </div>
+
+          {obj.north_star_metric && (
+            <div className="mt-3.5 rounded-lg bg-[#faf9f6] p-3 ring-1 ring-[#efede7]">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-[#111110]">North Star · {obj.north_star_metric}</span>
+                <span className="tabular-nums font-semibold text-[#111110]">
+                  {obj.north_star_current}{obj.north_star_unit} / {obj.north_star_target}{obj.north_star_unit}
+                </span>
+              </div>
+              <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[#e5e3dc]">
+                <div className="h-full rounded-full bg-[#111110]" style={{ width: `${pct}%` }} />
+              </div>
+            </div>
+          )}
+
+          {obj.kpis.length > 0 && (
+            <div className="mt-3 space-y-1.5">
+              {obj.kpis.map((k) => (
+                <div key={k.id} className="flex items-center justify-between gap-2 text-xs">
+                  <span className="truncate text-[#57554e]">
+                    <span className="mr-1.5 rounded bg-[#f4f3ee] px-1.5 py-0.5 text-[10px] font-medium text-[#8a877f]">
+                      {k.workstream || 'product'}
+                    </span>
+                    {k.label}
+                  </span>
+                  <span className="shrink-0 tabular-nums font-medium text-[#111110]">
+                    {k.current}{k.unit} → {k.target}{k.unit}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Top Open Tickets Scoped to This App Workspace */}
+          {appNeedsHuman.length > 0 && (
+            <div className="mt-3.5 border-t border-[#efede7] pt-3">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8a877f]">
+                Workspace Tickets ({appNeedsHuman.length})
+              </div>
+              <div className="mt-1.5 space-y-1.5">
+                {appNeedsHuman.slice(0, 3).map((iss) => (
+                  <div key={iss.id} className="flex items-center justify-between gap-2 text-xs">
+                    <span className="truncate text-[#111110]">
+                      <span className="mr-1 font-mono-code text-[10px] text-[#8a877f]">#{iss.github_number}</span>
+                      {iss.title}
+                    </span>
+                    {!readOnly && (
+                      <button
+                        type="button"
+                        disabled={busy !== null}
+                        onClick={() =>
+                          void openInOrca(`orca-app-iss-${iss.id}`, {
+                            kind: 'issue',
+                            id: iss.id,
+                            repo_name: iss.repo_name,
+                            app_name: obj.app_name,
+                            issue_number: iss.github_number,
+                          })
+                        }
+                        className="shrink-0 rounded border border-[#e5e3dc] bg-[#faf9f6] px-1.5 py-0.5 text-[10px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110]"
+                      >
+                        Orca
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#efede7] pt-3 text-[11px] text-[#8a877f]">
+          <span>SLO p95 ≤ {obj.slo_guardrails.p95_latency_ms}ms · err ≤ {obj.slo_guardrails.error_rate_max_pct}%</span>
+          <div className="flex items-center gap-2">
+            <span className="font-mono-code">svc: {obj.observability.gcp_service || obj.app_name}</span>
+            {!readOnly && (
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() =>
+                  void openInOrca(`orca-app-${obj.id}`, {
+                    kind: 'app',
+                    repo_name: obj.repo_name,
+                    app_name: obj.app_name,
+                  })
+                }
+                className="inline-flex items-center gap-1 rounded-md border border-[#111110] bg-[#111110] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#2a2a28] disabled:opacity-50"
+              >
+                {busy === `orca-app-${obj.id}`
+                  ? 'Opening…'
+                  : activeInOrca
+                    ? 'Continue in Orca'
+                    : 'Open in Orca'}
+                <ExternalLink className="h-2.5 w-2.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="mx-auto max-w-5xl space-y-6 pb-16">
       {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#e5e3dc] pb-5">
         <div>
           <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#8a877f]">
-            Monorepo Apps & Objective Functions
+            Repositories → Per-App Workspaces & Objective Functions
           </p>
-          <h1 className="mt-1 text-2xl font-semibold tracking-tight text-[#111110]">Apps & Goals</h1>
+          <h1 className="mt-1 text-2xl font-semibold tracking-tight text-[#111110]">Apps & Workspaces</h1>
           <p className="mt-1 text-sm text-[#57554e]">
-            Standardized <code className="rounded bg-[#f4f3ee] px-1 py-0.5 text-xs">apps/*/objective.yaml</code> KPIs, SLO guardrails, and continuous Objective Planner proposals.
+            Every <code className="rounded bg-[#f4f3ee] px-1 py-0.5 text-xs">apps/*/objective.yaml</code> runs as its own isolated workspace in Orca with KPI targets, SLO guardrails, and scoped tickets.
           </p>
         </div>
 
@@ -68,6 +279,20 @@ export function AppsGoalsView({ projects, factory, readOnly, onRefresh, onNewPro
 
           {!readOnly && (
             <>
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() =>
+                  runAction('orca-sync', async () => {
+                    const r = await api.syncOrcaWorkspaces();
+                    return `Synced ${r.sync.repos_ensured.length} repo(s) and ${r.sync.workspaces_ensured.length} app workspace(s) into Orca.`;
+                  })
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#111110] bg-white px-3 py-2 text-xs font-medium text-[#111110] hover:bg-[#f4f3ee] disabled:opacity-50"
+              >
+                <Layers className="h-3.5 w-3.5 text-[#d9481e]" />
+                {busy === 'orca-sync' ? 'Syncing Orca…' : 'Sync Orca Workspaces'}
+              </button>
               <button
                 type="button"
                 disabled={busy !== null}
@@ -119,98 +344,97 @@ export function AppsGoalsView({ projects, factory, readOnly, onRefresh, onNewPro
         </div>
       )}
 
-      {/* App Objective Cards */}
-      {objectives.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-[#e5e3dc] bg-white p-8 text-center text-xs text-[#57554e]">
-          No <code className="rounded bg-[#f4f3ee] px-1">apps/*/objective.yaml</code> manifests found for this filter yet. Add an objective manifest and click <strong>Scan</strong>.
-        </div>
-      ) : (
-        <div className="grid gap-4 md:grid-cols-2">
-          {objectives.map((obj) => {
-            const pct =
-              obj.north_star_target > 0
-                ? Math.min(100, Math.round((obj.north_star_current / obj.north_star_target) * 100))
-                : 0;
-            return (
-              <div key={obj.id} className="flex flex-col justify-between rounded-xl border border-[#e5e3dc] bg-white p-5">
+      {/* Repository -> Per-App Workspaces Hierarchy */}
+      <div className="space-y-6">
+        {filteredProjects.map((repo) => {
+          const repoObjectives = allObjectives.filter((o) => o.repo_name === repo.name);
+          const repoPRs = allPRs.filter((p) => p.repo_name === repo.name);
+          const repoIssues = allNeedsHuman.filter((i) => i.repo_name === repo.name);
+          const repoInOrca = orcaRepos.some((r) => repo.local_path && r.path === repo.local_path);
+
+          return (
+            <section key={repo.id} className="space-y-3 rounded-2xl border border-[#e5e3dc] bg-[#f7f6f1] p-4 sm:p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Target className="h-4 w-4 text-[#d9481e]" />
-                        <h2 className="text-base font-semibold text-[#111110]">{obj.display_name}</h2>
-                        <span className="rounded bg-[#f4f3ee] px-1.5 py-0.5 font-mono-code text-[10px] text-[#57554e]">
-                          {obj.portfolio_weight}% weight
-                        </span>
-                      </div>
-                      <div className="mt-0.5 font-mono-code text-[11px] text-[#8a877f]">
-                        {obj.repo_name} · {obj.manifest_path}
-                      </div>
-                    </div>
-                    <div className="text-right">
-                      <div className="text-[10px] font-semibold uppercase text-[#8a877f]">KPI Gap</div>
-                      <div className="text-lg font-semibold tabular-nums text-[#d9481e]">{obj.gap_score}</div>
-                    </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <FolderGit2 className="h-4 w-4 text-[#111110]" />
+                    <h2 className="text-base font-semibold text-[#111110]">{repo.name}</h2>
+                    {repoInOrca && (
+                      <span className="rounded bg-[#e7f4ee] px-1.5 py-0.5 text-[10px] font-medium text-[#0e6b44]">
+                        Synced in Orca
+                      </span>
+                    )}
+                    <span className="rounded bg-white px-1.5 py-0.5 text-[10px] text-[#57554e] ring-1 ring-[#e5e3dc]">
+                      {repoObjectives.length > 0 ? `${repoObjectives.length} app workspaces` : 'Single-repo workspace'}
+                    </span>
                   </div>
-
-                  <p className="mt-2.5 text-xs leading-relaxed text-[#57554e]">{obj.mission}</p>
-
-                  {obj.north_star_metric && (
-                    <div className="mt-4 rounded-lg bg-[#faf9f6] p-3 ring-1 ring-[#efede7]">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-medium text-[#111110]">North Star · {obj.north_star_metric}</span>
-                        <span className="tabular-nums font-semibold text-[#111110]">
-                          {obj.north_star_current}{obj.north_star_unit} / {obj.north_star_target}{obj.north_star_unit}
-                        </span>
-                      </div>
-                      <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[#e5e3dc]">
-                        <div className="h-full rounded-full bg-[#111110]" style={{ width: `${pct}%` }} />
-                      </div>
-                    </div>
-                  )}
-
-                  {obj.kpis.length > 0 && (
-                    <div className="mt-3.5 space-y-1.5">
-                      {obj.kpis.map((k) => (
-                        <div key={k.id} className="flex items-center justify-between gap-2 text-xs">
-                          <span className="truncate text-[#57554e]">
-                            <span className="mr-1.5 rounded bg-[#f4f3ee] px-1.5 py-0.5 text-[10px] font-medium text-[#8a877f]">
-                              {k.workstream || 'product'}
-                            </span>
-                            {k.label}
-                          </span>
-                          <span className="shrink-0 tabular-nums font-medium text-[#111110]">
-                            {k.current}{k.unit} → {k.target}{k.unit}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
+                  <div className="mt-0.5 font-mono-code text-[11px] text-[#8a877f]">
+                    {repo.local_path || 'No local path configured'} · {repoPRs.length} open PRs · {repoIssues.length} needs-human
+                  </div>
                 </div>
 
-                <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#efede7] pt-3 text-[11px] text-[#8a877f]">
-                  <span>SLO p95 ≤ {obj.slo_guardrails.p95_latency_ms}ms · err ≤ {obj.slo_guardrails.error_rate_max_pct}%</span>
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono-code">svc: {obj.observability.gcp_service || obj.app_name}</span>
-                    <a
-                      href={buildOrcaOrchestrationURL({
-                        title: `${obj.display_name} (${obj.north_star_metric})`,
-                        repoPathOrName: repoPathMap.get(obj.repo_name) || obj.repo_name,
-                        objective: obj.mission,
-                        prompt: `Work on ${obj.display_name} (${obj.manifest_path}). North Star: ${obj.north_star_metric} (${obj.north_star_current}${obj.north_star_unit} -> ${obj.north_star_target}${obj.north_star_unit}).`,
-                      })}
-                      className="inline-flex items-center gap-1 rounded border border-[#e5e3dc] bg-[#faf9f6] px-2 py-0.5 font-medium text-[#111110] hover:border-[#111110]"
+                {!readOnly && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() =>
+                        runAction(`sync-${repo.id}`, async () => {
+                          const r = await api.triggerFactoryTick(repo.name);
+                          return `Synced ${repo.name}: ${(r.report.prs_reconciled?.length ?? 0)} PRs reconciled, ${r.report.ai_ready_queued.length} queued.`;
+                        })
+                      }
+                      className="rounded-lg border border-[#e5e3dc] bg-white px-2.5 py-1.5 text-[11px] font-medium text-[#111110] hover:border-[#111110]"
                     >
-                      Open in Orca
-                      <ExternalLink className="h-2.5 w-2.5" />
-                    </a>
+                      Sync GitHub
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() =>
+                        runAction(`labels-${repo.id}`, async () => {
+                          const r = await api.initFactoryLabels(repo.github_repo || repo.name);
+                          return `Initialized ${r.labels} factory labels on ${r.repo}.`;
+                        })
+                      }
+                      className="rounded-lg border border-[#e5e3dc] bg-white px-2.5 py-1.5 text-[11px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110]"
+                    >
+                      Init Labels
+                    </button>
+                    {repoObjectives.length === 0 && (
+                      <button
+                        type="button"
+                        disabled={busy !== null}
+                        onClick={() =>
+                          void openInOrca(`orca-repo-${repo.id}`, {
+                            kind: 'app',
+                            repo_name: repo.name,
+                            app_name: repo.display_name || repo.name.split('/')[1] || 'main',
+                          })
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#111110] px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-[#2a2a28]"
+                      >
+                        Open in Orca
+                        <ExternalLink className="h-2.5 w-2.5" />
+                      </button>
+                    )}
                   </div>
-                </div>
+                )}
               </div>
-            );
-          })}
-        </div>
-      )}
+
+              {repoObjectives.length > 0 ? (
+                <div className="grid gap-4 md:grid-cols-2">
+                  {repoObjectives.map((obj) => renderAppWorkspaceCard(repo, obj))}
+                </div>
+              ) : (
+                <div className="rounded-xl border border-dashed border-[#d9d6cc] bg-white p-4 text-xs text-[#57554e]">
+                  No <code className="rounded bg-[#f4f3ee] px-1">apps/*/objective.yaml</code> manifests in {repo.name} — managed as a single repository workspace ({repo.adr_accepted} ADRs · {repo.guardrail_profile} guardrails).
+                </div>
+              )}
+            </section>
+          );
+        })}
+      </div>
 
       {/* Planner Preview Drawer */}
       {proposals.length > 0 && (
@@ -252,56 +476,6 @@ export function AppsGoalsView({ projects, factory, readOnly, onRefresh, onNewPro
           </div>
         </section>
       )}
-
-      {/* Compact Managed Repositories Strip */}
-      <section className="rounded-xl border border-[#e5e3dc] bg-white p-5">
-        <div className="flex items-center gap-2">
-          <FolderGit2 className="h-4 w-4 text-[#111110]" />
-          <h2 className="text-sm font-semibold text-[#111110]">Connected Repositories ({realProjects.length})</h2>
-        </div>
-        <div className="mt-3 divide-y divide-[#efede7]">
-          {realProjects.map((p) => (
-            <div key={p.id} className="flex flex-wrap items-center justify-between gap-3 py-3 text-xs">
-              <div>
-                <div className="font-semibold text-[#111110]">{p.display_name || p.name}</div>
-                <div className="font-mono-code text-[11px] text-[#8a877f]">
-                  {p.name} · {p.adr_accepted} ADRs · {p.open_issues} open issues · {p.guardrail_profile} guardrails
-                </div>
-              </div>
-              {!readOnly && (
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={busy !== null}
-                    onClick={() =>
-                      runAction(`sync-${p.id}`, async () => {
-                        const r = await api.syncGitHubIssues(p.id);
-                        return `Synced ${r.synced} GitHub issues from ${r.repo}.`;
-                      })
-                    }
-                    className="rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-2.5 py-1 text-[11px] font-medium text-[#111110] hover:border-[#111110]"
-                  >
-                    Sync GitHub
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy !== null}
-                    onClick={() =>
-                      runAction(`labels-${p.id}`, async () => {
-                        const r = await api.initFactoryLabels(p.github_repo || p.name);
-                        return `Initialized ${r.labels} factory labels on ${r.repo}.`;
-                      })
-                    }
-                    className="rounded-lg border border-[#e5e3dc] bg-white px-2.5 py-1 text-[11px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110]"
-                  >
-                    Init Labels
-                  </button>
-                </div>
-              )}
-            </div>
-          ))}
-        </div>
-      </section>
     </div>
   );
 }

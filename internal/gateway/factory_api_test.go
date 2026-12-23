@@ -9,12 +9,15 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/matthewmc1/darkfactory/internal/auth"
 	"github.com/matthewmc1/darkfactory/internal/config"
 	"github.com/matthewmc1/darkfactory/internal/factory"
+	"github.com/matthewmc1/darkfactory/internal/orca"
 	"github.com/matthewmc1/darkfactory/internal/store"
 	"github.com/matthewmc1/darkfactory/internal/tasks"
 )
@@ -282,5 +285,110 @@ func TestPRDiffEndpointAndOrcaDeepLink(t *testing.T) {
 	rr = doGet("/api/v1/factory/prs/prr_nonexistent/diff")
 	if rr.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown pr review, got %d", rr.Code)
+	}
+}
+
+func TestReadGitHeadInfoSupportsLinkedWorktreeAndBlocksTraversal(t *testing.T) {
+	// 1. Linked worktree with commondir resolves branch & SHA from main .git/refs/heads!
+	root := t.TempDir()
+	mainGit := filepath.Join(root, "main", ".git")
+	wtGit := filepath.Join(mainGit, "worktrees", "wt1")
+	wtDir := filepath.Join(root, "wt1")
+	_ = os.MkdirAll(filepath.Join(mainGit, "refs", "heads"), 0o755)
+	_ = os.MkdirAll(wtGit, 0o755)
+	_ = os.MkdirAll(wtDir, 0o755)
+	_ = os.WriteFile(filepath.Join(mainGit, "refs", "heads", "feat-x"), []byte("abcdef1234567890abcdef1234567890abcdef12\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wtGit, "commondir"), []byte("../..\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wtGit, "HEAD"), []byte("ref: refs/heads/feat-x\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wtDir, ".git"), []byte("gitdir: "+wtGit+"\n"), 0o644)
+
+	br, sha := readGitHeadInfo(wtDir)
+	if br != "feat-x" || sha != "abcdef1" {
+		t.Fatalf("expected linked worktree (feat-x, abcdef1), got (%q, %q)", br, sha)
+	}
+
+	// 2. Crafted path traversal ref is rejected cleanly.
+	badDir := filepath.Join(root, "bad")
+	_ = os.MkdirAll(filepath.Join(badDir, ".git"), 0o755)
+	_ = os.WriteFile(filepath.Join(root, "secret.txt"), []byte("deadbeef1234567890\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(badDir, ".git", "HEAD"), []byte("ref: refs/heads/../../../secret.txt\n"), 0o644)
+	_, badSHA := readGitHeadInfo(badDir)
+	if badSHA != "" {
+		t.Fatalf("expected empty SHA for traversal ref, got %q", badSHA)
+	}
+}
+
+func TestOrcaStatusSyncAndHandoffAPI(t *testing.T) {
+	st, err := store.Open(":memory:", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := tasks.NewEngine(st, 0)
+	fEng := factory.NewEngine(st, eng, nil, 1001)
+	repoDir := t.TempDir()
+	if err := st.UpsertRepo(t.Context(), &store.RegisteredRepo{
+		Name:      "acme/monorepo",
+		LocalPath: repoDir,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertAppObjective(t.Context(), store.AppObjective{
+		RepoName:     "acme/monorepo",
+		AppName:      "constellation",
+		DisplayName:  "AstraSign",
+		Mission:      "Nightly puzzle",
+		ManifestPath: "apps/constellation/objective.yaml",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mockOrca := &orca.Bridge{
+		RunExec: func(_ context.Context, args ...string) ([]byte, error) {
+			cmd := strings.Join(args[:min(len(args), 2)], " ")
+			switch cmd {
+			case "status":
+				return []byte("appRunning: true\nruntimeState: ready\ngraphState: ready\nruntimeId: rt-test\n"), nil
+			case "repo list":
+				return []byte(`{"ok":true,"result":{"repos":[{"id":"r1","path":"` + repoDir + `","displayName":"monorepo","kind":"git"}]}}`), nil
+			case "agent installed":
+				return []byte(`{"ok":true,"result":{"agents":[{"id":"claude","name":"Claude","default":true}]}}`), nil
+			case "worktree list":
+				return []byte(`{"ok":true,"result":{"worktrees":[{"id":"r1::/wt/app-constellation","repoId":"r1","path":"/wt/app-constellation","branch":"app-constellation","displayName":"AstraSign · apps/constellation","isMainWorktree":false,"isArchived":false}]}}`), nil
+			case "agent list":
+				return []byte(`{"ok":true,"result":{"agents":[{"orcaSessionId":"orca_session_id:s1","surface":"chat"}]}}`), nil
+			default:
+				return []byte(`{"ok":true,"result":{}}`), nil
+			}
+		},
+	}
+
+	srv := &Server{
+		Config:  config.DefaultHostConfig(),
+		Store:   st,
+		Tasks:   eng,
+		Factory: fEng,
+		Orca:    mockOrca,
+		Auth: &auth.DevLoopbackAuth{
+			Principal: auth.Principal{UID: 1001, Username: "eng1", TailscaleLogin: "eng1@example.invalid", Role: "admin"},
+			Store:     st,
+		},
+	}
+	h := srv.Handler()
+	doReq := func(method, path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		r.RemoteAddr = "127.0.0.1:44123"
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, r)
+		return rr
+	}
+
+	rr := doReq(http.MethodPost, "/api/v1/orca/sync", `{}`)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"acme/monorepo"`) {
+		t.Fatalf("POST /api/v1/orca/sync => %d: %s", rr.Code, rr.Body.String())
+	}
+	rr = doReq(http.MethodPost, "/api/v1/orca/handoff", `{"kind":"app","repo_name":"acme/monorepo","app_name":"constellation"}`)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"continued_thread"`) {
+		t.Fatalf("POST /api/v1/orca/handoff => %d: %s", rr.Code, rr.Body.String())
 	}
 }

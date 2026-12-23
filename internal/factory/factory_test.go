@@ -365,3 +365,104 @@ observability:
 		t.Fatalf("TriageIncident failed: %+v err=%v", triaged, err)
 	}
 }
+
+type fakePRStateGitHub struct {
+	*fakeGitHub
+	prStates map[int]string
+}
+
+func (f *fakePRStateGitHub) GetPRState(_ context.Context, _ string, number int) (string, bool, error) {
+	st := f.prStates[number]
+	return st, st == "MERGED", nil
+}
+
+func TestTickReconcilesMergedPRsAndClosedGitHubIssues(t *testing.T) {
+	st, err := store.Open(":memory:", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	taskEng := tasks.NewEngine(st, 0)
+	if err := st.UpsertRepo(ctx, &store.RegisteredRepo{Name: "acme/demo", LocalPath: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	repo, err := st.GetRepoByName(ctx, "acme/demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed an escalated PR #8 with a backing run + pending approval AND an open needs-human GitHub issue #19.
+	if err := st.CreateRun(ctx, &store.Run{
+		ID:           "run_pr_8",
+		OwnerUID:     1001,
+		OwnerLogin:   "eng1@example.invalid",
+		Repo:         "acme/demo",
+		Branch:       "feat/perf",
+		Title:        "PR #8",
+		Backend:      "github",
+		ActiveRunner: "gemini-ultra",
+		State:        "blocked_approval",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ap := &store.Approval{
+		RunID:    "run_pr_8",
+		OwnerUID: 1001,
+		Kind:     "pr_merge",
+		Summary:  "Review PR #8",
+		Status:   "pending",
+	}
+	if err := st.CreateApproval(ctx, ap); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertPRReview(ctx, store.PRReview{
+		RepoName:   "acme/demo",
+		PRNumber:   8,
+		Title:      "Perf fixes",
+		State:      "escalated_human",
+		ApprovalID: ap.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertProjectIssue(ctx, &store.ProjectIssue{
+		RepoID:       repo.ID,
+		RepoName:     "acme/demo",
+		Source:       "github",
+		GitHubNumber: 19,
+		Title:        "Stale ticket",
+		State:        "open",
+		Labels:       []string{LabelNeedsHuman},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// GitHub now reports 0 open PRs (#8 was merged externally) and 0 open issues (#19 was closed).
+	fgh := &fakePRStateGitHub{
+		fakeGitHub: newFakeGitHub(),
+		prStates:   map[int]string{8: "MERGED"},
+	}
+	eng := NewEngine(st, taskEng, nil, 1001)
+	eng.GitHub = fgh
+
+	rep := eng.Tick(ctx, "acme/demo")
+	if len(rep.PRsReconciled) != 1 || rep.PRsReconciled[0] != "acme/demo#8->approved_merged" {
+		t.Fatalf("expected PR #8 reconciled to approved_merged, got %+v", rep.PRsReconciled)
+	}
+	if rep.IssuesReconciled != 1 {
+		t.Fatalf("expected 1 closed GitHub issue reconciled, got %d", rep.IssuesReconciled)
+	}
+
+	pr8, err := st.GetPRReviewByNumber(ctx, "acme/demo", 8)
+	if err != nil || pr8.State != "approved_merged" {
+		t.Fatalf("PR #8 state should be approved_merged, got %+v err=%v", pr8, err)
+	}
+	issues, err := st.ListProjectIssues(ctx, "acme/demo")
+	if err != nil || len(issues) != 1 || issues[0].State != "closed" {
+		t.Fatalf("issue #19 should be reconciled to closed, got %+v err=%v", issues, err)
+	}
+	pendingAps, _ := st.ListApprovalsByOwner(ctx, 1001, true)
+	if len(pendingAps) != 0 {
+		t.Fatalf("expected linked pending approval resolved on PR merge reconcile, got %+v", pendingAps)
+	}
+}

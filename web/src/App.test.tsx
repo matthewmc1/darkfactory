@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 
-describe('darkfactory v0.11.0 consolidated 4-screen editorial PWA + Orca hybrid', () => {
+describe('darkfactory v0.12.0 consolidated 4-screen editorial PWA + Orca Workspaces', () => {
   beforeEach(() => {
     vi.stubGlobal(
       'WebSocket',
@@ -30,6 +30,37 @@ describe('darkfactory v0.11.0 consolidated 4-screen editorial PWA + Orca hybrid'
             disk_free_gb: 82,
             disk_warn_gb: 15,
             vapid_enabled: true,
+          });
+        }
+        if (url.includes('/api/v1/orca/status')) {
+          return ok({
+            installed: true,
+            app_running: true,
+            runtime_ready: true,
+            graph_ready: true,
+            repos: [{ id: 'r1', path: '/repo', display_name: 'darkfactory', kind: 'git' }],
+            workspaces: [
+              {
+                id: 'r1::/wt/app-constellation',
+                repo_id: 'r1',
+                path: '/wt/app-constellation',
+                branch: 'app-constellation',
+                display_name: 'AstraSign · apps/constellation',
+                is_main_worktree: false,
+                is_archived: false,
+              },
+            ],
+            installed_agents: [{ id: 'claude', name: 'Claude', default: true }],
+            checked_at: '2026-12-23T20:00:00Z',
+          });
+        }
+        if (url.includes('/api/v1/orca/handoff')) {
+          return ok({
+            ok: true,
+            action: 'continued_thread',
+            workspace_name: 'PR #42',
+            fallback_deeplink: 'orca://worktree/create?repo=%2Frepo&name=pr-42',
+            message: 'Continued existing Orca thread in workspace "PR #42" (claude).',
           });
         }
         if (url.includes('/api/v1/factory/prs/prr_1/diff')) {
@@ -293,26 +324,23 @@ describe('darkfactory v0.11.0 consolidated 4-screen editorial PWA + Orca hybrid'
       expect(screen.getByText('Cloud Run 5xx Spike')).toBeInTheDocument();
     });
 
-    // 1b. Inline PR diff preview & Orca ADE deep links on Decisions.
-    const prOrcaLink = screen.getByRole('link', { name: /Open in Orca/i });
-    expect(prOrcaLink.getAttribute('href')).toContain('orca://worktree/create?');
-    expect(prOrcaLink.getAttribute('href')).toContain('branch=agent%2Ftf-fw');
-
-    const issueOrcaLink = screen.getByRole('link', { name: /^Orca$/i });
-    expect(issueOrcaLink.getAttribute('href')).toContain('orca://orchestration/new?');
+    // 1b. Inline PR diff preview & live thread-continuing Orca handoff buttons on Decisions.
+    fireEvent.click(screen.getByRole('button', { name: /Open in Orca/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Continued existing Orca thread/i)).toBeInTheDocument();
+    });
 
     fireEvent.click(screen.getByRole('button', { name: /Inspect Diff/i }));
     await waitFor(() => {
       expect(screen.getByText(/\+resource "google_compute_firewall" "iap" \{\}/)).toBeInTheDocument();
     });
 
-    // 2. Apps & Goals screen shows AstraSign objective.yaml KPIs, connected repos & Open in Orca link.
+    // 2. Apps & Goals screen groups per-app workspaces under repos with Orca workspace status.
     fireEvent.click(screen.getAllByRole('button', { name: /Apps & Goals/i })[0]!);
     await waitFor(() => {
       expect(screen.getByText('AstraSign')).toBeInTheDocument();
       expect(screen.getByText('24h Activation')).toBeInTheDocument();
-      const appOrcaLinks = screen.getAllByRole('link', { name: /Open in Orca/i });
-      expect(appOrcaLinks[0]?.getAttribute('href')).toContain('orca://orchestration/new?');
+      expect(screen.getByRole('button', { name: /Sync Orca Workspaces/i })).toBeInTheDocument();
     });
 
     // 3. Live Fleet & SRE screen shows connected worker & PR ledger.

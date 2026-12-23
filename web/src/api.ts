@@ -14,6 +14,9 @@ import type {
   MeResponse,
   MergeBatch,
   OpsStatusResponse,
+  OrcaHandoffResult,
+  OrcaRuntimeStatus,
+  OrcaSyncResult,
   PlannedTicketProposal,
   PolicyCheckResp,
   PRReview,
@@ -558,6 +561,8 @@ export const api = {
         prs_reviewed: string[];
         prs_auto_merged: string[];
         prs_escalated: string[];
+        prs_reconciled?: string[];
+        issues_reconciled?: number;
         errors: string[];
       };
       status: FactoryStatusResponse;
@@ -623,6 +628,28 @@ export const api = {
     request<{ ok: boolean; incident: SREIncident }>(`/api/v1/sre/incidents/${encodeURIComponent(id)}/resolve`, {
       method: 'POST',
       body: JSON.stringify({}),
+    }),
+
+  // Native Orca Runtime Bridge (per-app workspaces, repo sync & thread-continuing handoffs)
+  getOrcaStatus: (fresh = false) =>
+    request<OrcaRuntimeStatus>(`/api/v1/orca/status${fresh ? '?fresh=1' : ''}`),
+  syncOrcaWorkspaces: () =>
+    request<{ ok: boolean; sync: OrcaSyncResult; status: OrcaRuntimeStatus }>('/api/v1/orca/sync', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  orcaHandoff: (payload: {
+    kind: 'pr' | 'issue' | 'app' | 'task';
+    id?: string;
+    repo_name?: string;
+    app_name?: string;
+    pr_number?: number;
+    issue_number?: number;
+    agent?: string;
+  }) =>
+    request<OrcaHandoffResult>('/api/v1/orca/handoff', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   // Push

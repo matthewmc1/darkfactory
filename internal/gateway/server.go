@@ -18,6 +18,7 @@ import (
 	"github.com/matthewmc1/darkfactory/internal/factory"
 	"github.com/matthewmc1/darkfactory/internal/gitauth"
 	"github.com/matthewmc1/darkfactory/internal/notify"
+	"github.com/matthewmc1/darkfactory/internal/orca"
 	"github.com/matthewmc1/darkfactory/internal/sandbox"
 	"github.com/matthewmc1/darkfactory/internal/services"
 	"github.com/matthewmc1/darkfactory/internal/store"
@@ -39,6 +40,7 @@ type Server struct {
 	LocalBroker   *broker.LocalBroker
 	KeepAwake     *watchdog.KeepAwakeManager
 	Factory       *factory.Engine
+	Orca          *orca.Bridge
 	Services      *services.Collector
 	Notify        *notify.Dispatcher
 	GitMinter     *gitauth.TokenMinter
@@ -126,6 +128,9 @@ func (s *Server) Handler() http.Handler {
 
 	// Continuous GitHub Factory Loop, Risk-Gated PR Reviews, Per-App Objectives, SRE Plane & Worker Queue.
 	s.registerFactoryRoutes(mux)
+
+	// Native Orca Runtime Bridge (per-app workspaces, repo sync & thread-continuing ticket/PR handoffs).
+	s.registerOrcaRoutes(mux)
 
 	// Redacted Native PWA Web Push (VAPID).
 	mux.HandleFunc("GET /api/v1/push/vapid-key", s.withAuth(s.handleVAPIDKey))
@@ -1213,7 +1218,8 @@ func (s *Server) enrichRepo(r store.RegisteredRepo, runs []store.Run) repoStatus
 	return dto
 }
 
-// readGitHeadInfo parses .git/HEAD directly in pure Go (zero subprocess forks per poll).
+// readGitHeadInfo parses .git/HEAD directly in pure Go (zero subprocess forks per poll),
+// handling regular checkouts, linked worktrees (via commondir), packed-refs, and detached HEADs.
 func readGitHeadInfo(repoPath string) (branch string, shortSHA string) {
 	gitDir := filepath.Join(repoPath, ".git")
 	if info, err := os.Stat(gitDir); err == nil && !info.IsDir() {
@@ -1225,10 +1231,21 @@ func readGitHeadInfo(repoPath string) (branch string, shortSHA string) {
 				if !filepath.IsAbs(target) {
 					target = filepath.Join(repoPath, target)
 				}
-				gitDir = target
+				gitDir = filepath.Clean(target)
 			}
 		}
 	}
+	commonDir := gitDir
+	if rawCommon, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+		cd := strings.TrimSpace(string(rawCommon))
+		if cd != "" {
+			if !filepath.IsAbs(cd) {
+				cd = filepath.Join(gitDir, cd)
+			}
+			commonDir = filepath.Clean(cd)
+		}
+	}
+
 	headRaw, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
 	if err != nil {
 		return "", ""
@@ -1237,35 +1254,57 @@ func readGitHeadInfo(repoPath string) (branch string, shortSHA string) {
 	if strings.HasPrefix(head, "ref:") {
 		refName := strings.TrimSpace(strings.TrimPrefix(head, "ref:"))
 		branch = strings.TrimPrefix(refName, "refs/heads/")
-		if shaRaw, err := os.ReadFile(filepath.Join(gitDir, filepath.FromSlash(refName))); err == nil {
-			sha := strings.TrimSpace(string(shaRaw))
-			if len(sha) > 7 {
-				sha = sha[:7]
-			}
-			return branch, sha
-		}
-		// Fallback to packed-refs when branch ref is packed.
-		if packed, err := os.ReadFile(filepath.Join(gitDir, "packed-refs")); err == nil {
-			for _, line := range strings.Split(string(packed), "\n") {
-				if strings.HasPrefix(line, "#") || strings.HasPrefix(line, "^") {
+		if strings.HasPrefix(refName, "refs/") {
+			// Check both gitDir and commonDir while strictly preventing path traversal outside them.
+			for _, baseDir := range []string{gitDir, commonDir} {
+				refPath := filepath.Clean(filepath.Join(baseDir, filepath.FromSlash(refName)))
+				rel, relErr := filepath.Rel(baseDir, refPath)
+				if relErr != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
 					continue
 				}
-				fields := strings.Fields(line)
-				if len(fields) >= 2 && fields[1] == refName {
-					sha := fields[0]
-					if len(sha) > 7 {
-						sha = sha[:7]
+				if shaRaw, err := os.ReadFile(refPath); err == nil {
+					if sha := validShortHexSHA(string(shaRaw)); sha != "" {
+						return branch, sha
 					}
-					return branch, sha
+				}
+			}
+			// Fallback to packed-refs in commonDir (or gitDir).
+			for _, baseDir := range []string{commonDir, gitDir} {
+				if packed, err := os.ReadFile(filepath.Join(baseDir, "packed-refs")); err == nil {
+					for _, line := range strings.Split(string(packed), "\n") {
+						if strings.HasPrefix(line, "#") || strings.HasPrefix(line, "^") {
+							continue
+						}
+						fields := strings.Fields(line)
+						if len(fields) >= 2 && fields[1] == refName {
+							if sha := validShortHexSHA(fields[0]); sha != "" {
+								return branch, sha
+							}
+						}
+					}
 				}
 			}
 		}
 		return branch, ""
 	}
-	if len(head) >= 7 {
-		return "HEAD", head[:7]
+	if sha := validShortHexSHA(head); sha != "" {
+		return "HEAD", sha
 	}
-	return "HEAD", head
+	return "HEAD", ""
+}
+
+func validShortHexSHA(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) < 7 || len(s) > 64 {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return ""
+		}
+	}
+	return s[:7]
 }
 
 func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
