@@ -387,8 +387,12 @@ func (r *Runner) executeLeasedJob(ctx context.Context, job store.WorkerJob) {
 		lastExecOut = res.Output
 
 		// Run repo-specific verification checks inside the isolated worktree.
-		_ = r.reportJobRich(ctx, job.ID, "running", "", chosenRunner, branch, 0, "", fmt.Sprintf("Verifying build & tests in %s", branch), "", "")
-		verifyOut, verifyErr := runRepoVerification(ctx, wtPath, job.AppName, job.ID)
+		verifySummary := fmt.Sprintf("Verifying build & tests in %s", branch)
+		if attempt > 0 {
+			verifySummary = fmt.Sprintf("Verifying build & tests (attempt %d/%d) in %s", attempt+1, r.Cfg.MaxVerifyRetries+1, branch)
+		}
+		_ = r.reportJobRich(ctx, job.ID, "running", "", chosenRunner, branch, 0, "", verifySummary, "", "")
+		verifyOut, verifyErr := runRepoVerification(ctx, wtPath, job.AppName, job.ID, attempt+1, r.Cfg.MaxVerifyRetries+1)
 		lastVerifyOut = verifyOut
 		if verifyErr == nil {
 			break
@@ -579,7 +583,7 @@ func cleanupWorktree(repoPath, wtPath string) {
 
 func enrichedWorkerEnv() []string {
 	home, _ := os.UserHomeDir()
-	extra := []string{"/opt/homebrew/bin", "/usr/local/bin"}
+	extra := []string{"/opt/homebrew/bin", "/usr/local/bin", "/usr/sbin", "/sbin"}
 	if home != "" {
 		extra = append(extra,
 			filepath.Join(home, ".local", "bin"),
@@ -616,19 +620,59 @@ func enrichedWorkerEnv() []string {
 	return out
 }
 
-func runRepoVerification(ctx context.Context, wtPath, appName, jobID string) (string, error) {
+func prepareWorkerVerifyDir(jobID string) string {
+	if strings.TrimSpace(jobID) == "" || strings.ContainsAny(jobID, "/\\") {
+		return ""
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	dir := filepath.Join(home, ".darkfactory", "worker-workspaces", "logs", jobID+".verify")
+	_ = os.RemoveAll(dir)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return ""
+	}
+	return dir
+}
+
+func writeVerifyMeta(verifyDir, cmdLine, wtPath string, pid, attempt, maxAttempts int) {
+	if verifyDir == "" {
+		return
+	}
+	meta := map[string]any{
+		"command":      cmdLine,
+		"worktree":     wtPath,
+		"pid":          pid,
+		"attempt":      attempt,
+		"max_attempts": maxAttempts,
+		"started_at":   time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	if raw, err := json.Marshal(meta); err == nil {
+		_ = os.WriteFile(filepath.Join(verifyDir, "meta.json"), raw, 0o640)
+	}
+}
+
+func runRepoVerification(ctx context.Context, wtPath, appName, jobID string, attempt, maxAttempts int) (string, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
+
+	verifyDir := prepareWorkerVerifyDir(jobID)
 
 	runCmd := func(dir, name string, args ...string) (string, error) {
 		cmd := exec.CommandContext(cmdCtx, name, args...)
 		cmd.Dir = dir
-		cmd.Env = enrichedWorkerEnv()
+		env := enrichedWorkerEnv()
+		if verifyDir != "" {
+			env = append(env, "LOGDIR="+verifyDir)
+		}
+		cmd.Env = env
 		var buf bytes.Buffer
+		cmdLine := strings.TrimSpace(name + " " + strings.Join(args, " "))
 		logFile := openWorkerJobLog(jobID)
 		if logFile != nil {
 			defer logFile.Close()
-			fmt.Fprintf(logFile, "\n=== [%s] Verifying (%s %s) ===\n", time.Now().UTC().Format("15:04:05"), name, strings.Join(args, " "))
+			fmt.Fprintf(logFile, "\n=== [%s] Verifying attempt %d/%d (%s) ===\n", time.Now().UTC().Format("15:04:05"), attempt, maxAttempts, cmdLine)
 			mw := io.MultiWriter(&buf, logFile)
 			cmd.Stdout = mw
 			cmd.Stderr = mw
@@ -636,7 +680,11 @@ func runRepoVerification(ctx context.Context, wtPath, appName, jobID string) (st
 			cmd.Stdout = &buf
 			cmd.Stderr = &buf
 		}
-		err := cmd.Run()
+		if err := cmd.Start(); err != nil {
+			return buf.String(), err
+		}
+		writeVerifyMeta(verifyDir, cmdLine, wtPath, cmd.Process.Pid, attempt, maxAttempts)
+		err := cmd.Wait()
 		return buf.String(), err
 	}
 
@@ -648,9 +696,9 @@ func runRepoVerification(ctx context.Context, wtPath, appName, jobID string) (st
 		}
 		return runCmd(wtPath, "bash", args...)
 	}
-	// 2. Go repo verification.
+	// 2. Go repo verification (verbose mode streams per-test progress live).
 	if _, err := os.Stat(filepath.Join(wtPath, "go.mod")); err == nil {
-		return runCmd(wtPath, "go", "test", "./...")
+		return runCmd(wtPath, "go", "test", "-v", "./...")
 	}
 	// 3. App-scoped package.json verification.
 	if appName != "" {

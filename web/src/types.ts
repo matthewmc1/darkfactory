@@ -807,6 +807,33 @@ export interface WorkerChangedFile {
   path: string;
 }
 
+export interface VerifyCheckItem {
+  name: string;
+  status: 'running' | 'pass' | 'fail' | string;
+  duration_sec?: number;
+  log_file?: string;
+  size_bytes?: number;
+  updated_at?: string;
+}
+
+export interface WorkerVerificationLive {
+  command?: string;
+  attempt?: number;
+  max_attempts?: number;
+  started_at?: string;
+  elapsed_sec: number;
+  passed_count: number;
+  failed_count: number;
+  running_count: number;
+  total_seen: number;
+  active_check?: string;
+  active_sub_cmd?: string;
+  active_progress?: string;
+  active_log_tail?: string;
+  checks: VerifyCheckItem[];
+  log_dir?: string;
+}
+
 export interface WorkerJobLiveResp {
   job: WorkerJob;
   session?: AutomationSession;
@@ -819,6 +846,7 @@ export interface WorkerJobLiveResp {
   diff_stat?: string;
   live_diff?: string;
   live_log_tail?: string;
+  verification?: WorkerVerificationLive;
   captured_at: string;
 }
 

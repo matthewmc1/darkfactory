@@ -1,4 +1,5 @@
 import {
+  Activity,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -6,6 +7,7 @@ import {
   Code2,
   ExternalLink,
   FileCode2,
+  FlaskConical,
   GitBranch,
   RefreshCw,
   Terminal,
@@ -82,6 +84,7 @@ function elapsedFromJob(job: WorkerJob): number {
 export function ActiveBuildCard({ job, objectives, readOnly, onRefresh, onNotice }: Props) {
   const [expanded, setExpanded] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
+  const [showAllChecks, setShowAllChecks] = useState(false);
   const [live, setLive] = useState<WorkerJobLiveResp | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -91,6 +94,7 @@ export function ActiveBuildCard({ job, objectives, readOnly, onRefresh, onNotice
   const curIdx = stageIndex(stage);
   const elapsedSec = live?.elapsed_sec ?? elapsedFromJob(job);
   const productName = productDisplayName(job.app_name, objectives, job.repo_name);
+  const ver = live?.verification;
 
   const fetchLive = useCallback(
     async (withDiff = showDiff) => {
@@ -107,7 +111,7 @@ export function ActiveBuildCard({ job, objectives, readOnly, onRefresh, onNotice
     [job.id, showDiff],
   );
 
-  // Auto-refresh live worktree files & streaming logs every 4s ONLY while expanded and active.
+  // Auto-refresh live worktree files, verification checks & streaming logs every 3s while expanded and active.
   useEffect(() => {
     if (!expanded) return;
     void fetchLive(showDiff);
@@ -116,7 +120,7 @@ export function ActiveBuildCard({ job, objectives, readOnly, onRefresh, onNotice
       if (document.visibilityState === 'visible') {
         void fetchLive(showDiff);
       }
-    }, 4000);
+    }, 3000);
     return () => window.clearInterval(id);
   }, [expanded, showDiff, job.status, fetchLive]);
 
@@ -171,6 +175,20 @@ export function ActiveBuildCard({ job, objectives, readOnly, onRefresh, onNotice
                 {live.changed_files.length} file{live.changed_files.length === 1 ? '' : 's'}
               </span>
             )}
+            {ver && ver.total_seen > 0 && (
+              <span
+                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                  ver.failed_count > 0
+                    ? 'bg-[#fdeceb] text-[#b42318]'
+                    : 'bg-[#e7f4ee] text-[#0e6b44]'
+                }`}
+              >
+                <FlaskConical className="h-2.5 w-2.5" />
+                {ver.passed_count} pass
+                {ver.failed_count > 0 ? ` · ${ver.failed_count} fail` : ''}
+                {ver.active_progress ? ` · ${ver.active_progress}` : ''}
+              </span>
+            )}
           </div>
 
           <div className="mt-1 text-xs font-semibold text-[#111110]">{job.title}</div>
@@ -180,7 +198,7 @@ export function ActiveBuildCard({ job, objectives, readOnly, onRefresh, onNotice
         </div>
 
         <span className="mt-0.5 inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#e5e3dc] bg-white px-2 py-1 text-[10px] font-medium text-[#57554e]">
-          {expanded ? 'Hide' : 'Live X-Ray'}
+          {expanded ? 'Hide' : stage === 'verifying' ? 'Inspect Checks' : 'Live X-Ray'}
           {expanded ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
         </span>
       </button>
@@ -301,6 +319,160 @@ export function ActiveBuildCard({ job, objectives, readOnly, onRefresh, onNotice
             </div>
           </div>
 
+          {/* Live Verification Phase Monitor (per-check progress, active sub-command & live sub-check output) */}
+          {ver && (
+            <div className="rounded-xl border border-[#e5e3dc] bg-[#faf9f6] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#111110]">
+                    <FlaskConical className="h-3.5 w-3.5 text-[#d9481e]" />
+                    Verification Checks
+                  </span>
+                  {ver.attempt && ver.max_attempts ? (
+                    <span className="rounded bg-white px-1.5 py-0.5 font-mono-code text-[10px] text-[#57554e] ring-1 ring-[#e5e3dc]">
+                      Attempt {ver.attempt}/{ver.max_attempts}
+                    </span>
+                  ) : null}
+                  {ver.elapsed_sec > 0 && (
+                    <span className="inline-flex items-center gap-1 text-[10px] tabular-nums text-[#8a877f]">
+                      <Clock className="h-2.5 w-2.5" />
+                      {formatDuration(ver.elapsed_sec)}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-semibold">
+                  {ver.passed_count > 0 && (
+                    <span className="rounded-full bg-[#e7f4ee] px-2 py-0.5 text-[#0e6b44]">
+                      ✓ {ver.passed_count} passed
+                    </span>
+                  )}
+                  {ver.failed_count > 0 && (
+                    <span className="rounded-full bg-[#fdeceb] px-2 py-0.5 text-[#b42318]">
+                      ✕ {ver.failed_count} failed
+                    </span>
+                  )}
+                  {ver.running_count > 0 && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[#fef4e5] px-2 py-0.5 text-[#9a5504]">
+                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#d9481e]" />
+                      {ver.running_count} running
+                    </span>
+                  )}
+                  {ver.active_progress && (
+                    <span className="rounded-full bg-[#eef4ff] px-2 py-0.5 font-mono-code text-[#1d4ed8]">
+                      {ver.active_progress}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {ver.command && (
+                <div className="mt-1.5 truncate font-mono-code text-[10px] text-[#8a877f]">
+                  $ {ver.command}
+                </div>
+              )}
+
+              {/* Currently Executing Check Spotlight */}
+              {(ver.active_check || ver.active_sub_cmd) && (
+                <div className="mt-2.5 rounded-lg border border-[#f5d0a9] bg-white p-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-semibold text-[#111110]">
+                      <Activity className="h-3.5 w-3.5 shrink-0 animate-pulse text-[#d9481e]" />
+                      <span className="truncate">{ver.active_check || 'Running verification check'}</span>
+                    </div>
+                    {ver.active_progress && (
+                      <span className="shrink-0 font-mono-code text-[10px] font-semibold text-[#1d4ed8]">
+                        {ver.active_progress}
+                      </span>
+                    )}
+                  </div>
+                  {ver.active_sub_cmd && (
+                    <div className="mt-1 truncate font-mono-code text-[10px] text-[#57554e]">
+                      ↳ {ver.active_sub_cmd}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Live Streaming Tail of Active (or Latest Failed) Sub-Check */}
+              {ver.active_log_tail && (
+                <div className="mt-2.5 rounded-lg border border-[#e5e3dc] bg-[#161614] p-2.5">
+                  <div className="mb-1 flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wider text-[#a8a69e]">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Terminal className="h-3 w-3 text-[#fbbf24]" />
+                      {ver.active_check ? `Live Tail: ${ver.active_check}` : 'Live Verification Output'}
+                    </span>
+                    <span className="font-mono-code text-[9px] font-normal text-[#8a877f]">auto-refreshes 3s</span>
+                  </div>
+                  <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono-code text-[10px] leading-relaxed text-[#f4f3ee]">
+                    {ver.active_log_tail}
+                  </pre>
+                </div>
+              )}
+
+              {/* Structured Check Matrix */}
+              {ver.checks.length > 0 && (
+                <div className="mt-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-[#8a877f]">
+                      Suite Progress ({ver.total_seen} check{ver.total_seen === 1 ? '' : 's'} seen)
+                    </span>
+                    {ver.checks.length > 8 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllChecks((v) => !v)}
+                        className="text-[10px] font-medium text-[#111110] underline decoration-[#d4d1c7] underline-offset-2"
+                      >
+                        {showAllChecks ? 'Show recent 8' : `Show all ${ver.checks.length}`}
+                      </button>
+                    )}
+                  </div>
+                  <div className="mt-1.5 grid gap-1 sm:grid-cols-2">
+                    {(showAllChecks ? ver.checks : ver.checks.slice(0, 8)).map((chk, idx) => (
+                      <div
+                        key={`${chk.name}-${idx}`}
+                        className="flex items-center justify-between gap-2 rounded-md border border-[#efede7] bg-white px-2 py-1 text-[10px]"
+                      >
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span
+                            className={`shrink-0 rounded px-1 py-0.5 text-[9px] font-bold uppercase ${
+                              chk.status === 'running'
+                                ? 'bg-[#fef4e5] text-[#9a5504]'
+                                : chk.status === 'fail'
+                                  ? 'bg-[#fdeceb] text-[#b42318]'
+                                  : 'bg-[#e7f4ee] text-[#0e6b44]'
+                            }`}
+                          >
+                            {chk.status === 'running' ? 'RUN' : chk.status === 'fail' ? 'FAIL' : 'PASS'}
+                          </span>
+                          <span className="truncate font-medium text-[#111110]" title={chk.name}>
+                            {chk.name}
+                          </span>
+                        </div>
+                        {chk.duration_sec ? (
+                          <span className="shrink-0 font-mono-code text-[9px] tabular-nums text-[#8a877f]">
+                            {chk.duration_sec}s
+                          </span>
+                        ) : chk.size_bytes ? (
+                          <span className="shrink-0 font-mono-code text-[9px] tabular-nums text-[#8a877f]">
+                            {chk.size_bytes >= 1024 ? `${Math.round(chk.size_bytes / 1024)}KB` : `${chk.size_bytes}B`}
+                          </span>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {ver.checks.length === 0 && !ver.active_log_tail && stage === 'verifying' && (
+                <div className="mt-2 flex items-center gap-2 text-[11px] text-[#57554e]">
+                  <Activity className="h-3.5 w-3.5 animate-pulse text-[#d9481e]" />
+                  Starting test suite — waiting for the first check log to flush (refreshes every 3s).
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Live Worktree Changed Files & Optional Unified Diff */}
           {live && live.changed_files.length > 0 && (
             <div className="rounded-xl border border-[#efede7] bg-[#faf9f6] p-3">
@@ -386,10 +558,12 @@ export function ActiveBuildCard({ job, objectives, readOnly, onRefresh, onNotice
             </div>
           )}
 
-          {live && live.changed_files.length === 0 && !live.live_log_tail && isActive && (
+          {live && live.changed_files.length === 0 && !live.live_log_tail && !ver && isActive && (
             <div className="flex items-center gap-2 text-[11px] text-[#57554e]">
               <CheckCircle2 className="h-3.5 w-3.5 text-[#0e6b44]" />
-              Agent is reading the repository and planning edits inside its isolated worktree. Updates refresh automatically every 4 seconds.
+              {stage === 'verifying'
+                ? 'Running verification suite inside the isolated worktree. Updates refresh automatically every 3 seconds.'
+                : 'Agent is reading the repository and planning edits inside its isolated worktree. Updates refresh automatically every 3 seconds.'}
             </div>
           )}
         </div>
