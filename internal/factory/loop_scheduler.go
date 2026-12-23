@@ -56,6 +56,15 @@ func (e *Engine) recordTickReport(rep LoopTickReport) {
 // StartLoop launches the continuous background GitHub sync, PR review, and stale worker lease recovery loop.
 // Respects `FactoryLoopConfig.Enabled` and `PollIntervalSec` dynamically without restarting the daemon.
 func (e *Engine) StartLoop(ctx context.Context) {
+	// Seed lastTickAt on boot so starting the server doesn't immediately stampede GitHub/LLM CLIs;
+	// the first automatic pass runs after PollIntervalSec (users can still click Run Loop Tick anytime).
+	rt := e.runtimeState()
+	rt.mu.Lock()
+	if rt.lastTickAt.IsZero() {
+		rt.lastTickAt = time.Now().UTC()
+	}
+	rt.mu.Unlock()
+
 	go func() {
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()

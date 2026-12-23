@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/matthewmc1/darkfactory/internal/config"
@@ -47,11 +48,18 @@ type ServiceStatus struct {
 	CheckedAt      string              `json:"checked_at"`
 }
 
+const servicesCacheTTL = 45 * time.Second
+
 // Collector aggregates live health, containers, and sparkline telemetry of Compose stacks & custom probes.
 type Collector struct {
 	Store           *store.Store
 	StagingServices []config.StagingServiceConfig
 	HTTPClient      *http.Client
+
+	cacheMu    sync.Mutex
+	cacheKey   string
+	cachedAt   time.Time
+	cachedList []ServiceStatus
 }
 
 // NewCollector creates a Compose service health & log collector.
@@ -65,11 +73,27 @@ func NewCollector(st *store.Store, staging []config.StagingServiceConfig) *Colle
 
 // ListServices returns live status, container breakdown, and rolling probe history for all visible services.
 func (c *Collector) ListServices(ctx context.Context, callerUID int, isAdmin bool, recordSamples bool) ([]ServiceStatus, error) {
+	cacheKey := fmt.Sprintf("%d:%v", callerUID, isAdmin)
+	if !recordSamples {
+		c.cacheMu.Lock()
+		if c.cacheKey == cacheKey && !c.cachedAt.IsZero() && time.Since(c.cachedAt) < servicesCacheTTL {
+			cp := make([]ServiceStatus, len(c.cachedList))
+			copy(cp, c.cachedList)
+			c.cacheMu.Unlock()
+			return cp, nil
+		}
+		c.cacheMu.Unlock()
+	}
+
 	now := store.NowUTC()
 	var out []ServiceStatus
 
 	evalEndpoint := func(st *ServiceStatus, healthURL, composeProject, dockerHost string, startingFallback bool) {
-		containers := inspectComposeContainers(ctx, composeProject, dockerHost)
+		var containers []ContainerInfo
+		// Remote HTTPS endpoints (e.g. Cloud Run / production URLs) are not local Docker Compose projects.
+		if composeProject != "" && !strings.HasPrefix(healthURL, "https://") {
+			containers = inspectComposeContainers(ctx, composeProject, dockerHost)
+		}
 		st.ContainerList = containers
 		st.Containers = len(containers)
 		if len(containers) > 0 {
@@ -177,6 +201,15 @@ func (c *Collector) ListServices(ctx context.Context, callerUID int, isAdmin boo
 		}
 	}
 
+	if !recordSamples {
+		c.cacheMu.Lock()
+		c.cacheKey = cacheKey
+		c.cachedAt = time.Now()
+		c.cachedList = make([]ServiceStatus, len(out))
+		copy(c.cachedList, out)
+		c.cacheMu.Unlock()
+	}
+
 	return out, nil
 }
 
@@ -271,19 +304,41 @@ func (c *Collector) probeHealth(ctx context.Context, healthURL string) (bool, in
 	return resp.StatusCode >= 200 && resp.StatusCode < 300, resp.StatusCode, ms
 }
 
+var (
+	dockerDownMu    sync.Mutex
+	dockerDownUntil time.Time
+)
+
 func inspectComposeContainers(ctx context.Context, project, dockerHost string) []ContainerInfo {
 	if project == "" {
 		return nil
+	}
+	// If local Docker/Podman daemon recently failed, short-circuit for 60s instead of spawning N failing CLIs.
+	if dockerHost == "" {
+		dockerDownMu.Lock()
+		down := time.Now().Before(dockerDownUntil)
+		dockerDownMu.Unlock()
+		if down {
+			return nil
+		}
 	}
 	bin, baseArgs := detectComposeBinary()
 	if bin == "" {
 		return nil
 	}
+	tCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
 	args := append(baseArgs, "-p", project, "ps", "--format", "json")
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd := exec.CommandContext(tCtx, bin, args...)
+	cmd.WaitDelay = 500 * time.Millisecond
 	cmd.Env = composeEnv(dockerHost)
 	out, err := cmd.Output()
 	if err != nil {
+		if dockerHost == "" {
+			dockerDownMu.Lock()
+			dockerDownUntil = time.Now().Add(60 * time.Second)
+			dockerDownMu.Unlock()
+		}
 		return nil
 	}
 	trimmed := strings.TrimSpace(string(out))

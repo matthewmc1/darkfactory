@@ -286,18 +286,21 @@ func (b *LocalBroker) SupervisorTick(ctx context.Context) SupervisorReport {
 		})
 	}
 
-	// Build a quick lookup of live sessions per multiplexer backend for crash reconciliation.
+	// Build a quick lookup of live sessions per multiplexer backend only when active runs exist
+	// (avoids spawning `tmux list-sessions` every 20-30s while the host is completely idle).
 	liveByBackend := make(map[string]map[string]struct{})
-	for name, be := range b.Backends {
-		if be == nil {
-			continue
-		}
-		if sessions, err := be.ListSessions(ctx); err == nil {
-			set := make(map[string]struct{}, len(sessions))
-			for _, s := range sessions {
-				set[s.SessionID] = struct{}{}
+	if activeCount > 0 {
+		for name, be := range b.Backends {
+			if be == nil {
+				continue
 			}
-			liveByBackend[name] = set
+			if sessions, err := be.ListSessions(ctx); err == nil {
+				set := make(map[string]struct{}, len(sessions))
+				for _, s := range sessions {
+					set[s.SessionID] = struct{}{}
+				}
+				liveByBackend[name] = set
+			}
 		}
 	}
 

@@ -21,8 +21,11 @@ func TestTmuxAdapterRealSessionLifecycleAndPTY(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
 	ad := &Adapter{SocketPath: filepath.Join(sockDir, "tmux.sock")}
+	t.Cleanup(func() {
+		_ = exec.Command("tmux", "-S", ad.SocketPath, "kill-server").Run()
+		_ = os.RemoveAll(sockDir)
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 

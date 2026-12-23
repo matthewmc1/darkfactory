@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -1194,12 +1193,7 @@ func (s *Server) enrichRepo(r store.RegisteredRepo, runs []store.Run) repoStatus
 	}
 	if st, err := os.Stat(filepath.Join(r.LocalPath, ".git")); err == nil && (st.IsDir() || st.Mode().IsRegular()) {
 		dto.GitValid = true
-		if out, err := exec.Command("git", "-C", r.LocalPath, "rev-parse", "--short", "HEAD").Output(); err == nil {
-			dto.HeadSHA = strings.TrimSpace(string(out))
-		}
-		if out, err := exec.Command("git", "-C", r.LocalPath, "rev-parse", "--abbrev-ref", "HEAD").Output(); err == nil {
-			dto.CurrentBranch = strings.TrimSpace(string(out))
-		}
+		dto.CurrentBranch, dto.HeadSHA = readGitHeadInfo(r.LocalPath)
 	}
 	if _, err := os.Stat(filepath.Join(r.LocalPath, ".darkfactory", "pipeline.yaml")); err == nil {
 		dto.HasPipeline = true
@@ -1217,6 +1211,61 @@ func (s *Server) enrichRepo(r store.RegisteredRepo, runs []store.Run) repoStatus
 		}
 	}
 	return dto
+}
+
+// readGitHeadInfo parses .git/HEAD directly in pure Go (zero subprocess forks per poll).
+func readGitHeadInfo(repoPath string) (branch string, shortSHA string) {
+	gitDir := filepath.Join(repoPath, ".git")
+	if info, err := os.Stat(gitDir); err == nil && !info.IsDir() {
+		// Linked git worktree: `.git` is a file containing `gitdir: <path>`.
+		if raw, err := os.ReadFile(gitDir); err == nil {
+			line := strings.TrimSpace(string(raw))
+			if strings.HasPrefix(line, "gitdir:") {
+				target := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(repoPath, target)
+				}
+				gitDir = target
+			}
+		}
+	}
+	headRaw, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return "", ""
+	}
+	head := strings.TrimSpace(string(headRaw))
+	if strings.HasPrefix(head, "ref:") {
+		refName := strings.TrimSpace(strings.TrimPrefix(head, "ref:"))
+		branch = strings.TrimPrefix(refName, "refs/heads/")
+		if shaRaw, err := os.ReadFile(filepath.Join(gitDir, filepath.FromSlash(refName))); err == nil {
+			sha := strings.TrimSpace(string(shaRaw))
+			if len(sha) > 7 {
+				sha = sha[:7]
+			}
+			return branch, sha
+		}
+		// Fallback to packed-refs when branch ref is packed.
+		if packed, err := os.ReadFile(filepath.Join(gitDir, "packed-refs")); err == nil {
+			for _, line := range strings.Split(string(packed), "\n") {
+				if strings.HasPrefix(line, "#") || strings.HasPrefix(line, "^") {
+					continue
+				}
+				fields := strings.Fields(line)
+				if len(fields) >= 2 && fields[1] == refName {
+					sha := fields[0]
+					if len(sha) > 7 {
+						sha = sha[:7]
+					}
+					return branch, sha
+				}
+			}
+		}
+		return branch, ""
+	}
+	if len(head) >= 7 {
+		return "HEAD", head[:7]
+	}
+	return "HEAD", head
 }
 
 func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request, _ auth.Principal) {

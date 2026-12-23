@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -204,10 +205,22 @@ func ProbeHarnessAuth(ctx context.Context, runnerID, customBinary string) Harnes
 			probe.StatusDetail = "Claude Code CLI not found. Install via official script, then sign in with your Claude Pro/Max subscription."
 			return probe
 		}
-		if v := runQuickCmd(ctx, binPath, "--version"); v != "" {
-			probe.Version = firstLine(v)
+		var verOut, authOut string
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			verOut = runQuickCmd(ctx, binPath, "--version")
+		}()
+		go func() {
+			defer wg.Done()
+			authOut = runQuickCmd(ctx, binPath, "auth", "status")
+		}()
+		wg.Wait()
+		if verOut != "" {
+			probe.Version = firstLine(verOut)
 		}
-		out := runQuickCmd(ctx, binPath, "auth", "status")
+		out := authOut
 		var statusJSON struct {
 			LoggedIn         bool   `json:"loggedIn"`
 			AuthMethod       string `json:"authMethod"`
