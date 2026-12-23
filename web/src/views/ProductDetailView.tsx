@@ -87,6 +87,19 @@ function trendPillTone(trend: string): string {
 
 function patternBadgeMeta(kind?: string): { label: string; cls: string } {
   switch (kind) {
+    case 'growth_outreach':
+      return { label: 'Outreach & Marketing', cls: 'bg-[#f3e8ff] text-[#6b21a8]' };
+    case 'launch_video':
+      return { label: 'YouTube & Demo', cls: 'bg-[#ffe8e6] text-[#b42318]' };
+    case 'seo_distribution':
+      return { label: 'SEO & Social', cls: 'bg-[#f3e8ff] text-[#6b21a8]' };
+    case 'tool_known_gap':
+      return { label: 'Tool Gap', cls: 'bg-[#fef4e5] text-[#9a5504]' };
+    case 'dead_code_bloat':
+      return { label: 'Prune Dead Code', cls: 'bg-[#fef2f2] text-[#991b1b]' };
+    case 'surface_complexity':
+    case 'pre_pmf_focus':
+      return { label: 'Simplify UX', cls: 'bg-[#fff7ed] text-[#9a3412]' };
     case 'regression':
       return { label: 'Regression Alert', cls: 'bg-[#fdeceb] text-[#b42318]' };
     case 'operator_observation':
@@ -104,6 +117,23 @@ function patternBadgeMeta(kind?: string): { label: string; cls: string } {
   }
 }
 
+function evolutionActionBadge(action?: string): { label: string; cls: string } | null {
+  switch (action) {
+    case 'distribute':
+      return { label: 'Distribute', cls: 'bg-[#f3e8ff] text-[#6b21a8]' };
+    case 'add':
+      return { label: 'Add', cls: 'bg-[#e7f4ee] text-[#0e6b44]' };
+    case 'improve':
+      return { label: 'Improve', cls: 'bg-[#eef4ff] text-[#1d4ed8]' };
+    case 'simplify':
+      return { label: 'Simplify', cls: 'bg-[#fff7ed] text-[#9a3412]' };
+    case 'remove':
+      return { label: 'Remove', cls: 'bg-[#fdeceb] text-[#b42318]' };
+    default:
+      return null;
+  }
+}
+
 interface Props {
   objective: AppObjective;
   factory: FactoryStatusResponse | null;
@@ -118,6 +148,7 @@ export function ProductDetailView({ objective, factory, initialPillar = '', read
   const [notice, setNotice] = useState<string | null>(null);
   const [showTech, setShowTech] = useState(false);
   const [proposals, setProposals] = useState<PlannedTicketProposal[]>([]);
+  const [trackFilter, setTrackFilter] = useState<string>('');
   const [pillarFilter, setPillarFilter] = useState<string>(initialPillar);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [evolution, setEvolution] = useState<ProductUsageEvolution | null>(null);
@@ -126,7 +157,7 @@ export function ProductDetailView({ objective, factory, initialPillar = '', read
   const [sigValue, setSigValue] = useState('');
   const [sigSource, setSigSource] = useState('operator');
   const [sigNote, setSigNote] = useState('');
-  const [propAIReady, setPropAIReady] = useState<Record<number, boolean>>({});
+  const [propAIReady, setPropAIReady] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     setPillarFilter(initialPillar);
@@ -279,9 +310,20 @@ export function ProductDetailView({ objective, factory, initialPillar = '', read
       </div>
 
       {notice && (
-        <div className="flex items-center justify-between gap-3 rounded-xl border border-[#e5e3dc] bg-white px-4 py-2.5 text-xs text-[#111110]">
-          <span>{notice}</span>
-          <button type="button" onClick={() => setNotice(null)} className="text-[#8a877f] hover:text-[#111110]">
+        <div
+          role={notice.startsWith('Error:') ? 'alert' : 'status'}
+          className={`sticky top-3 z-30 flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs shadow-[0_6px_20px_rgba(17,17,16,0.08)] ${
+            notice.startsWith('Error:')
+              ? 'border-[#f4b4ae] bg-[#fdeceb] text-[#b42318]'
+              : 'border-[#b7e2cd] bg-[#e7f4ee] text-[#0e6b44]'
+          }`}
+        >
+          <span className="font-medium">{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="shrink-0 font-semibold opacity-75 hover:opacity-100"
+          >
             Dismiss
           </button>
         </div>
@@ -534,17 +576,17 @@ export function ProductDetailView({ objective, factory, initialPillar = '', read
         </section>
       </div>
 
-      {/* Evolving Usage Patterns & Phased Objective Task Breakdown */}
+      {/* Evolving Usage Patterns, Tool Evaluation & Multi-Track Product Breakdown */}
       {(evolution || activeProposals.length > 0) && (
         <section className="rounded-2xl border border-[#d4d1c7] bg-white p-5 shadow-[0_4px_16px_rgba(17,17,16,0.03)]">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h2 className="flex items-center gap-2 text-sm font-semibold text-[#111110]">
                 <Activity className="h-4 w-4 text-[#d9481e]" />
-                Usage Evolution &amp; Objective Task Breakdown ({activeProposals.length})
+                Product Evolution, Growth &amp; Task Breakdown ({activeProposals.length})
               </h2>
               <p className="mt-0.5 text-xs text-[#57554e]">
-                {evolution?.summary || `Phased tasks aligned to ${objective.display_name}'s North Star, KPIs, and evolving usage patterns.`}
+                {evolution?.summary || `Multi-track breakdown covering outreach/marketing, YouTube/demo launch, tool capability gaps, and pruning bloat.`}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
@@ -569,17 +611,79 @@ export function ProductDetailView({ objective, factory, initialPillar = '', read
                       const r = await api.runObjectivePlanner(objective.repo_name, false, objective.app_name);
                       setProposals(r.proposals);
                       await loadEvolution();
-                      return `Generated ${r.proposals.length} usage-aware task(s) for ${objective.display_name}.`;
+                      return `Evaluated ${objective.display_name} into ${r.proposals.length} growth, product & pruning task(s).`;
                     })
                   }
                   className="inline-flex items-center gap-1 rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-2.5 py-1 text-[11px] font-medium text-[#111110] hover:border-[#111110] disabled:opacity-50"
                 >
                   <Sparkles className="h-3 w-3 text-[#d9481e]" />
-                  {busy === 'plan-refresh' ? 'Analyzing…' : 'Re-Break Down'}
+                  {busy === 'plan-refresh' ? 'Analyzing…' : 'Re-Evaluate Product'}
                 </button>
               )}
             </div>
           </div>
+
+          {/* Codebase & Distribution Readiness Snapshot */}
+          {evolution?.tool_audit && (
+            <div className="mt-3 flex flex-wrap items-center gap-1.5 rounded-xl border border-[#efede7] bg-[#faf9f6] px-3 py-2 text-[11px] text-[#57554e]">
+              <span className="font-semibold text-[#111110]">Tool Surface:</span>
+              <span className="rounded bg-white px-1.5 py-0.5 font-mono-code text-[10px] ring-1 ring-[#e5e3dc]">
+                {evolution.tool_audit.framework}
+              </span>
+              <span>
+                {evolution.tool_audit.route_count} routes · {evolution.tool_audit.component_count} components · {evolution.tool_audit.test_file_count} tests
+              </span>
+              <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${evolution.tool_audit.has_growth_playbook ? 'bg-[#e7f4ee] text-[#0e6b44]' : 'bg-[#f3e8ff] text-[#6b21a8]'}`}>
+                Outreach Kit: {evolution.tool_audit.has_growth_playbook ? 'Ready' : 'Needed'}
+              </span>
+              <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${evolution.tool_audit.has_demo_or_video ? 'bg-[#e7f4ee] text-[#0e6b44]' : 'bg-[#ffe8e6] text-[#b42318]'}`}>
+                YouTube / Demo: {evolution.tool_audit.has_demo_or_video ? 'Present' : 'Missing'}
+              </span>
+              {((evolution.tool_audit.unused_modules?.length ?? 0) + (evolution.tool_audit.unused_dependencies?.length ?? 0)) > 0 && (
+                <span className="rounded-full bg-[#fef2f2] px-2 py-0.5 text-[10px] font-semibold text-[#991b1b]">
+                  {(evolution.tool_audit.unused_modules?.length ?? 0) + (evolution.tool_audit.unused_dependencies?.length ?? 0)} prune candidate(s)
+                </span>
+              )}
+              {(evolution.tool_audit.oversized_files?.length ?? 0) > 0 && (
+                <span className="rounded-full bg-[#fff7ed] px-2 py-0.5 text-[10px] font-semibold text-[#9a3412]">
+                  {evolution.tool_audit.oversized_files!.length} oversized file(s)
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* Track Filter Pills (Growth/Outreach, Product/UX, Simplify/Prune, Ops) */}
+          {activeProposals.length > 0 && (
+            <div className="mt-3 flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  ['', 'All Tracks', activeProposals.length],
+                  ['growth_marketing', 'Growth & Outreach', activeProposals.filter((x) => x.category === 'growth_marketing').length],
+                  ['product_improve', 'Product & UX', activeProposals.filter((x) => x.category === 'product_improve' || !x.category).length],
+                  ['product_prune', 'Simplify & Prune', activeProposals.filter((x) => x.category === 'product_prune').length],
+                  ['engineering_ops', 'Reliability & Ops', activeProposals.filter((x) => x.category === 'engineering_ops').length],
+                ] as const
+              )
+                .filter(([key, , count]) => key === '' || count > 0)
+                .map(([key, label, count]) => (
+                  <button
+                    key={key || 'all'}
+                    type="button"
+                    onClick={() => setTrackFilter(key)}
+                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                      trackFilter === key
+                        ? 'bg-[#111110] text-white'
+                        : 'border border-[#e5e3dc] bg-[#faf9f6] text-[#57554e] hover:border-[#111110] hover:text-[#111110]'
+                    }`}
+                  >
+                    {label}
+                    <span className={`tabular-nums text-[10px] ${trackFilter === key ? 'text-[#d4d1c7]' : 'text-[#8a877f]'}`}>
+                      {count}
+                    </span>
+                  </button>
+                ))}
+            </div>
+          )}
 
           {/* Detected Evolving Usage Patterns Strip */}
           {evolution && evolution.patterns.length > 0 && (
@@ -607,17 +711,21 @@ export function ProductDetailView({ objective, factory, initialPillar = '', read
             </div>
           )}
 
-          {/* Phased Objective Task Breakdown List */}
+          {/* Multi-Track Objective Task Breakdown List */}
           {activeProposals.length > 0 && (
             <div className="mt-4 space-y-2.5">
-              {activeProposals.map((p, idx) => {
+              {activeProposals
+                .filter((p) => !trackFilter || (p.category || 'product_improve') === trackFilter)
+                .map((p) => {
                 const badge = patternBadgeMeta(p.pattern_kind);
-                const stepKey = `prop-steps-${idx}`;
+                const actionBadge = evolutionActionBadge(p.evolution_action);
+                const propKey = p.title;
+                const stepKey = `prop-steps-${propKey}`;
                 const stepsOpen = Boolean(expandedSteps[stepKey]);
                 const hasSteps = (p.action_steps?.length ?? 0) > 0;
-                const isAIReady = Boolean(propAIReady[idx]) || (p.labels ?? []).includes('ai-ready');
+                const isAIReady = Boolean(propAIReady[propKey]) || (p.labels ?? []).includes('ai-ready');
                 return (
-                  <article key={`${p.title}-${idx}`} className="rounded-xl border border-[#e5e3dc] bg-[#faf9f6]/60 p-3.5">
+                  <article key={propKey} className="rounded-xl border border-[#e5e3dc] bg-[#faf9f6]/60 p-3.5">
                     <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                       <div className="min-w-0 flex-1 space-y-1.5">
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -629,6 +737,16 @@ export function ProductDetailView({ objective, factory, initialPillar = '', read
                           <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${badge.cls}`}>
                             {badge.label}
                           </span>
+                          {actionBadge && (
+                            <span className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold uppercase ${actionBadge.cls}`}>
+                              {actionBadge.label}
+                            </span>
+                          )}
+                          {p.execution_mode === 'co_pilot' && (
+                            <span className="rounded-md bg-white px-1.5 py-0.5 text-[10px] font-semibold text-[#6b21a8] ring-1 ring-[#e9d5ff]">
+                              Co-Pilot Kit
+                            </span>
+                          )}
                           <span className="rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold uppercase text-[#57554e] ring-1 ring-[#e5e3dc]">
                             {p.workstream}
                           </span>
@@ -657,6 +775,12 @@ export function ProductDetailView({ objective, factory, initialPillar = '', read
                           </div>
                         ) : (
                           <p className="text-[11px] text-[#57554e]">{p.expected_impact}</p>
+                        )}
+
+                        {p.evidence && (
+                          <div className="font-mono-code text-[10px] text-[#57554e]">
+                            Evidence: {p.evidence}
+                          </div>
                         )}
 
                         {p.funnel_events && p.funnel_events.length > 0 && (
@@ -699,16 +823,16 @@ export function ProductDetailView({ objective, factory, initialPillar = '', read
                               type="button"
                               disabled={busy !== null}
                               onClick={() =>
-                                void runAction(`prop-promote-${idx}`, async () => {
+                                void runAction(`prop-promote-${propKey}`, async () => {
                                   const r = await api.approveIssueAIReady(p.repo_name, p.github_number!);
-                                  setPropAIReady((prev) => ({ ...prev, [idx]: true }));
+                                  setPropAIReady((prev) => ({ ...prev, [propKey]: true }));
                                   return `Marked #${p.github_number} ai-ready & queued worker job (${r.job.id}).`;
                                 })
                               }
                               className="inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-lg bg-[#0e6b44] px-3 py-1.5 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50"
                             >
                               <Zap className="h-3 w-3" />
-                              Mark ai-ready &amp; Pick Up
+                              {busy === `prop-promote-${propKey}` ? 'Dispatching…' : 'Mark ai-ready & Pick Up'}
                             </button>
                           ) : (
                             <>
@@ -716,34 +840,34 @@ export function ProductDetailView({ objective, factory, initialPillar = '', read
                                 type="button"
                                 disabled={busy !== null}
                                 onClick={() =>
-                                  void runAction(`prop-nh-${idx}`, async () => {
+                                  void runAction(`prop-nh-${propKey}`, async () => {
                                     const r = await api.dispatchPlannerProposal(p, false);
                                     const baseList = proposals.length > 0 ? proposals : activeProposals;
-                                    setProposals(baseList.map((x, i) => (i === idx ? r.proposal : x)));
+                                    setProposals(baseList.map((x) => (x.title === propKey ? r.proposal : x)));
                                     return `Created GitHub issue #${r.proposal.github_number} (needs-human).`;
                                   })
                                 }
                                 className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-[#e5e3dc] bg-white px-3 py-1.5 text-[11px] font-medium text-[#111110] hover:border-[#111110] disabled:opacity-50"
                               >
                                 <Ticket className="h-3 w-3 text-[#57554e]" />
-                                Create GH Issue
+                                {busy === `prop-nh-${propKey}` ? 'Creating…' : 'Create GH Issue'}
                               </button>
                               <button
                                 type="button"
                                 disabled={busy !== null}
                                 onClick={() =>
-                                  void runAction(`prop-air-${idx}`, async () => {
+                                  void runAction(`prop-air-${propKey}`, async () => {
                                     const r = await api.dispatchPlannerProposal(p, true);
                                     const baseList = proposals.length > 0 ? proposals : activeProposals;
-                                    setProposals(baseList.map((x, i) => (i === idx ? r.proposal : x)));
-                                    setPropAIReady((prev) => ({ ...prev, [idx]: true }));
+                                    setProposals(baseList.map((x) => (x.title === propKey ? r.proposal : x)));
+                                    setPropAIReady((prev) => ({ ...prev, [propKey]: true }));
                                     return `Created GH #${r.proposal.github_number || ''} as ai-ready & queued build${r.job ? ` (${r.job.id})` : ''}.`;
                                   })
                                 }
                                 className="inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-lg bg-[#0e6b44] px-3 py-1.5 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50"
                               >
                                 <Zap className="h-3 w-3" />
-                                Pick Up Now (ai-ready)
+                                {busy === `prop-air-${propKey}` ? 'Dispatching…' : 'Pick Up Now (ai-ready)'}
                               </button>
                             </>
                           )}
@@ -751,7 +875,7 @@ export function ProductDetailView({ objective, factory, initialPillar = '', read
                             type="button"
                             disabled={busy !== null}
                             onClick={() =>
-                              void runAction(`prop-orca-${idx}`, async () => {
+                              void runAction(`prop-orca-${propKey}`, async () => {
                                 const res = await api.orcaHandoff({
                                   kind: p.created && p.github_number ? 'issue' : 'proposal',
                                   repo_name: objective.repo_name,
@@ -974,6 +1098,7 @@ export function ProductDetailView({ objective, factory, initialPillar = '', read
                                         repo_name: objective.repo_name,
                                         app_name: objective.app_name,
                                         finding_id: f.id,
+                                        finding_title: f.title,
                                         ai_ready: false,
                                       });
                                       return r.finding.github_issue_number
@@ -995,6 +1120,7 @@ export function ProductDetailView({ objective, factory, initialPillar = '', read
                                         repo_name: objective.repo_name,
                                         app_name: objective.app_name,
                                         finding_id: f.id,
+                                        finding_title: f.title,
                                         ai_ready: true,
                                       });
                                       return `Created GH #${r.finding.github_issue_number || ''} as ai-ready and queued autonomous build${r.job ? ` (${r.job.id})` : ''}.`;
@@ -1017,6 +1143,7 @@ export function ProductDetailView({ objective, factory, initialPillar = '', read
                                       repo_name: objective.repo_name,
                                       app_name: objective.app_name,
                                       finding_id: f.id,
+                                      finding_title: f.title,
                                       ai_ready: true,
                                     });
                                     return `Marked #${r.finding.github_issue_number} ai-ready & queued worker job${r.job ? ` (${r.job.id})` : ''}.`;

@@ -64,12 +64,13 @@ func (s *Server) handleRunPillarAudits(w http.ResponseWriter, r *http.Request, p
 
 func (s *Server) handlePromoteAuditGap(w http.ResponseWriter, r *http.Request, p auth.Principal) {
 	var body struct {
-		RepoName  string `json:"repo_name"`
-		AppName   string `json:"app_name"`
-		FindingID string `json:"finding_id"`
-		AIReady   bool   `json:"ai_ready"`
+		RepoName     string `json:"repo_name"`
+		AppName      string `json:"app_name"`
+		FindingID    string `json:"finding_id"`
+		FindingTitle string `json:"finding_title"`
+		AIReady      bool   `json:"ai_ready"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.RepoName) == "" || strings.TrimSpace(body.FindingID) == "" {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.RepoName) == "" || (strings.TrimSpace(body.FindingID) == "" && strings.TrimSpace(body.FindingTitle) == "") {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "repo_name and finding_id are required"})
 		return
 	}
@@ -81,6 +82,7 @@ func (s *Server) handlePromoteAuditGap(w http.ResponseWriter, r *http.Request, p
 		strings.TrimSpace(body.FindingID),
 		body.AIReady,
 		actor,
+		strings.TrimSpace(body.FindingTitle),
 	)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})

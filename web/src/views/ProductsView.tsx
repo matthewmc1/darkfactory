@@ -478,9 +478,20 @@ export function ProductsView({
       </div>
 
       {notice && (
-        <div className="flex items-center justify-between gap-3 rounded-xl border border-[#e5e3dc] bg-white px-4 py-2.5 text-xs text-[#111110]">
-          <span className="min-w-0 truncate">{notice}</span>
-          <button type="button" onClick={() => setNotice(null)} className="shrink-0 text-[#8a877f] hover:text-[#111110]">
+        <div
+          role={notice.startsWith('Error:') ? 'alert' : 'status'}
+          className={`sticky top-3 z-30 flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs shadow-[0_6px_20px_rgba(17,17,16,0.08)] ${
+            notice.startsWith('Error:')
+              ? 'border-[#f4b4ae] bg-[#fdeceb] text-[#b42318]'
+              : 'border-[#b7e2cd] bg-[#e7f4ee] text-[#0e6b44]'
+          }`}
+        >
+          <span className="min-w-0 font-medium">{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="shrink-0 font-semibold opacity-75 hover:opacity-100"
+          >
             Dismiss
           </button>
         </div>
@@ -534,6 +545,24 @@ export function ProductsView({
                     <span className="rounded bg-[#f4f3ee] px-1.5 py-0.5 text-[10px] font-semibold text-[#111110]">
                       {productDisplayName(p.app_name, objectives, p.repo_name)}
                     </span>
+                    {p.evolution_action && (
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                          p.evolution_action === 'distribute'
+                            ? 'bg-[#f3e8ff] text-[#6b21a8]'
+                            : p.evolution_action === 'remove' || p.evolution_action === 'simplify'
+                              ? 'bg-[#fff7ed] text-[#9a3412]'
+                              : 'bg-[#e7f4ee] text-[#0e6b44]'
+                        }`}
+                      >
+                        {p.evolution_action}
+                      </span>
+                    )}
+                    {p.execution_mode === 'co_pilot' && (
+                      <span className="rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-[#6b21a8] ring-1 ring-[#e9d5ff]">
+                        Co-Pilot
+                      </span>
+                    )}
                     <span className="font-medium text-[#111110]">{p.title}</span>
                   </div>
                   <p className="mt-0.5 text-[11px] text-[#57554e]">{p.expected_impact}</p>
@@ -747,6 +776,7 @@ export function ProductsView({
                                   repo_name: item.repoName,
                                   app_name: item.appName,
                                   finding_id: f.id,
+                                  finding_title: f.title,
                                   ai_ready: false,
                                 });
                                 return r.finding.github_issue_number
@@ -756,7 +786,7 @@ export function ProductsView({
                             }
                             className="whitespace-nowrap rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-2.5 py-1.5 text-[11px] font-medium text-[#111110] hover:border-[#111110] disabled:opacity-50"
                           >
-                            Create GH Issue
+                            {busy === `ch-nh-${item.repoName}-${item.appName}-${f.id}` ? 'Creating…' : 'Create GH Issue'}
                           </button>
                         )}
                         <button
@@ -768,6 +798,7 @@ export function ProductsView({
                                 repo_name: item.repoName,
                                 app_name: item.appName,
                                 finding_id: f.id,
+                                finding_title: f.title,
                                 ai_ready: true,
                               });
                               return hasIssue
@@ -777,7 +808,11 @@ export function ProductsView({
                           }
                           className="inline-flex whitespace-nowrap items-center gap-1 rounded-lg bg-[#0e6b44] px-2.5 py-1.5 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50"
                         >
-                          {hasIssue ? 'Mark ai-ready & Pick Up' : 'Pick Up Now'}
+                          {busy === `ch-air-${item.repoName}-${item.appName}-${f.id}`
+                            ? 'Dispatching…'
+                            : hasIssue
+                              ? 'Mark ai-ready & Pick Up'
+                              : 'Pick Up Now'}
                           <ArrowRight className="h-3 w-3" />
                         </button>
                       </div>

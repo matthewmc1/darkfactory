@@ -71,8 +71,12 @@ type PlannedTicketProposal struct {
 	RepoName        string   `json:"repo_name"`
 	AppName         string   `json:"app_name"`
 	Workstream      string   `json:"workstream"`
-	Phase           string   `json:"phase,omitempty"`            // 1 · Protect Value | 1 · Measure & Activate | 2 · Build Value | 3 · Compound Value
-	PatternKind     string   `json:"pattern_kind,omitempty"`     // regression | emerging_traction | instrumentation_gap | activation_dropoff | retention_decay | conversion_friction | operator_observation
+	Category        string   `json:"category,omitempty"`         // growth_marketing | product_improve | product_prune | engineering_ops
+	EvolutionAction string   `json:"evolution_action,omitempty"` // distribute | add | improve | simplify | remove
+	ExecutionMode   string   `json:"execution_mode,omitempty"`   // autonomous | co_pilot
+	Evidence        string   `json:"evidence,omitempty"`         // concrete codebase / README / telemetry evidence
+	Phase           string   `json:"phase,omitempty"`            // 1 · Grow & Distribute | 1 · Protect Value | 2 · Build Product | 2 · Simplify & Prune | 3 · Compound Value
+	PatternKind     string   `json:"pattern_kind,omitempty"`     // growth_outreach | launch_video | seo_distribution | tool_known_gap | dead_code_bloat | surface_complexity | pre_pmf_focus | regression | emerging_traction | instrumentation_gap | activation_dropoff | retention_decay | conversion_friction | operator_observation
 	TrendLabel      string   `json:"trend_label,omitempty"`      // e.g. "↑ +8% vs prior" | "↓ -3% regression" | "○ awaiting funnel events"
 	ValueHypothesis string   `json:"value_hypothesis,omitempty"` // explicit product-value hypothesis
 	FunnelEvents    []string `json:"funnel_events,omitempty"`    // real event funnel from analytics/kpis.yaml

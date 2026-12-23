@@ -727,7 +727,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ repo: repo || '', create_backlog_tickets: createBacklogTickets }),
     }),
-  promoteAuditGap: (payload: { repo_name: string; app_name?: string; finding_id: string; ai_ready: boolean }) =>
+  promoteAuditGap: (payload: { repo_name: string; app_name?: string; finding_id: string; finding_title?: string; ai_ready: boolean }) =>
     request<{
       ok: boolean;
       finding: AuditFinding;

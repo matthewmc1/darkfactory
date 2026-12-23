@@ -58,21 +58,23 @@ type UsagePatternInsight struct {
 	RecommendedAct string   `json:"recommended_action"`
 }
 
-// ProductUsageEvolution aggregates longitudinal usage trends, detected patterns, and phased value proposals.
+// ProductUsageEvolution aggregates longitudinal usage trends, detected patterns, tool surface evaluation,
+// and multi-track value proposals (growth/outreach, product capability, simplify/prune, reliability).
 type ProductUsageEvolution struct {
-	RepoName              string                  `json:"repo_name"`
-	AppName               string                  `json:"app_name"`
-	DisplayName           string                  `json:"display_name"`
-	AnalyzedAt            string                  `json:"analyzed_at"`
-	Summary               string                  `json:"summary"`
-	ValueDeliveredCount   int                     `json:"value_delivered_count"`
-	ImprovingMetricsCount int                     `json:"improving_metrics_count"`
-	RegressingCount       int                     `json:"regressing_count"`
-	UninstrumentedCount   int                     `json:"uninstrumented_count"`
-	MetricTrends          []UsageMetricTrend      `json:"metric_trends"`
-	Patterns              []UsagePatternInsight   `json:"patterns"`
+	RepoName              string                      `json:"repo_name"`
+	AppName               string                      `json:"app_name"`
+	DisplayName           string                      `json:"display_name"`
+	AnalyzedAt            string                      `json:"analyzed_at"`
+	Summary               string                      `json:"summary"`
+	ValueDeliveredCount   int                         `json:"value_delivered_count"`
+	ImprovingMetricsCount int                         `json:"improving_metrics_count"`
+	RegressingCount       int                         `json:"regressing_count"`
+	UninstrumentedCount   int                         `json:"uninstrumented_count"`
+	ToolAudit             *ProductToolAudit           `json:"tool_audit,omitempty"`
+	MetricTrends          []UsageMetricTrend          `json:"metric_trends"`
+	Patterns              []UsagePatternInsight       `json:"patterns"`
 	RecentObservations    []store.UsageMetricSnapshot `json:"recent_observations"`
-	Proposals             []PlannedTicketProposal `json:"proposals"`
+	Proposals             []PlannedTicketProposal     `json:"proposals"`
 }
 
 // LoadAnalyticsKPIContracts reads `analytics/kpis.yaml` when present (e.g. Exotherm substrate monorepo)
@@ -546,6 +548,8 @@ func AnalyzeProductUsageEvolution(obj store.AppObjective, repoPath string, snaps
 		summary = "Tracking product objectives and longitudinal usage baselines."
 	}
 
+	toolAudit := InspectProductToolSurface(repoPath, obj, contracts)
+
 	return ProductUsageEvolution{
 		RepoName:              obj.RepoName,
 		AppName:               obj.AppName,
@@ -556,6 +560,7 @@ func AnalyzeProductUsageEvolution(obj store.AppObjective, repoPath string, snaps
 		ImprovingMetricsCount: improvingCount,
 		RegressingCount:       regressingCount,
 		UninstrumentedCount:   uninstrumentedCount,
+		ToolAudit:             &toolAudit,
 		MetricTrends:          trends,
 		Patterns:              patterns,
 		RecentObservations:    observations,
@@ -563,217 +568,22 @@ func AnalyzeProductUsageEvolution(obj store.AppObjective, repoPath string, snaps
 	}
 }
 
-// GenerateObjectiveProposalsWithEvolution breaks down a product's objectives using real longitudinal
-// usage trends, funnel contracts (`analytics/kpis.yaml`), and observed usage patterns into phased solutions
-// (`1 · Protect / Measure` -> `2 · Build Value` -> `3 · Compound`).
+// GenerateObjectiveProposalsWithEvolution breaks down a product's objectives across ALL 4 product-builder tracks
+// (Marketing/Outreach & Launch Video, Tool-Grounded Product Improvements, Simplify/Prune Bloat, and Reliability/Telemetry)
+// using longitudinal usage trends, funnel contracts (`analytics/kpis.yaml`), and real codebase inspection.
 func GenerateObjectiveProposalsWithEvolution(obj store.AppObjective, ev ProductUsageEvolution, existingTitles []string, portfolioGoal ...string) []PlannedTicketProposal {
-	seen := map[string]bool{}
-	for _, t := range existingTitles {
-		seen[strings.ToLower(strings.TrimSpace(t))] = true
-	}
 	studioGoal := ""
 	if len(portfolioGoal) > 0 {
 		studioGoal = strings.TrimSpace(portfolioGoal[0])
 	}
-
-	appScope := fmt.Sprintf("apps/%s/**", obj.AppName)
-	if !strings.HasPrefix(obj.ManifestPath, "apps/") {
-		appScope = "**"
+	audit := ProductToolAudit{
+		Framework:    "generic",
+		AudienceKind: InferProductAudience(obj),
 	}
-	nsName := humanizeAuditMetric(nonEmpty(obj.NorthStarMetric, "North Star"))
-	nsCur := formatAuditMetricVal(obj.NorthStarCurrent, obj.NorthStarUnit)
-	nsTgt := formatAuditMetricVal(obj.NorthStarTarget, obj.NorthStarUnit)
-
-	trendByMetric := map[string]UsageMetricTrend{}
-	for _, tr := range ev.MetricTrends {
-		trendByMetric[tr.MetricID] = tr
+	if ev.ToolAudit != nil {
+		audit = *ev.ToolAudit
 	}
-
-	var proposals []PlannedTicketProposal
-	emitProposal := func(phase, patternKind, trendLabel, ws, title, valueHypothesis, expectedImpact, predictedRisk string, funnelEvents, steps []string) {
-		if seen[strings.ToLower(strings.TrimSpace(title))] {
-			return
-		}
-		seen[strings.ToLower(strings.TrimSpace(title))] = true
-		portfolioSection := ""
-		if studioGoal != "" {
-			portfolioSection = fmt.Sprintf("- **Studio Portfolio Goal:** %s\n", studioGoal)
-		}
-		funnelSection := ""
-		if len(funnelEvents) > 0 {
-			funnelSection = fmt.Sprintf("- **Usage Funnel Events:** `%s`\n", strings.Join(funnelEvents, "` -> `"))
-		}
-		var stepLines strings.Builder
-		for i, s := range steps {
-			fmt.Fprintf(&stepLines, "%d. %s\n", i+1, s)
-		}
-
-		body := fmt.Sprintf(`### Objective & Usage-Evolution Task Breakdown — %s
-
-%s- **Product:** %s (`+"`%s`"+`)
-- **Phase:** **%s** · **Detected Pattern:** `+"`%s`"+` (%s)
-- **Workstream:** `+"`%s`"+` · **Predicted Risk:** `+"`%s`"+` · **Scope Lock:** `+"`%s`"+`
-%s- **North Star:** **%s** (%s / %s)
-- **Value Hypothesis:** %s
-
-#### Concrete Engineering Breakdown
-%s
-#### Acceptance & Value Verification Criteria
-- [ ] Implementation stays strictly within `+"`%s`"+` and passes all repository verification checks.
-- [ ] Telemetry / usage events verify measurable movement on **%s** (%s / %s).
-- [ ] Respects SLO & spend guardrails (error ≤ %.2f%%, p95 ≤ %dms, budget ≤ $%.0f/mo).
-- [ ] Cross-harness adversarial review confirms zero security, auth, consent, or billing regressions.
-
-> **Autonomous Lifecycle:** Review hypothesis & breakdown, then label `+"`ai-ready`"+` (or click **Pick Up Now** in darkfactory) to dispatch an autonomous worker PR.`,
-			obj.DisplayName, portfolioSection, obj.DisplayName, obj.ManifestPath,
-			phase, patternKind, trendLabel, ws, predictedRisk, appScope,
-			funnelSection, nsName, nsCur, nsTgt, valueHypothesis,
-			stepLines.String(), appScope, expectedImpact,
-			nonEmpty(obj.Observability.PostHogProjectTag, obj.AppName), nonEmpty(obj.Observability.OTelServiceName, obj.AppName),
-			obj.SLO.ErrorRateMaxPct, obj.SLO.P95LatencyMs, obj.SLO.MonthlySpendCapUSD)
-
-		labels := []string{
-			LabelNeedsHuman,
-			"workstream:" + ws,
-			"risk:" + predictedRisk,
-			"pattern:" + patternKind,
-		}
-		if strings.HasPrefix(obj.ManifestPath, "apps/") {
-			labels = append(labels, "app:"+obj.AppName)
-		}
-		proposals = append(proposals, PlannedTicketProposal{
-			RepoName:        obj.RepoName,
-			AppName:         obj.AppName,
-			Workstream:      ws,
-			Phase:           phase,
-			PatternKind:     patternKind,
-			TrendLabel:      trendLabel,
-			ValueHypothesis: valueHypothesis,
-			FunnelEvents:    funnelEvents,
-			ActionSteps:     steps,
-			Title:           title,
-			BodyMarkdown:    body,
-			ExpectedImpact:  expectedImpact,
-			ScopePaths:      []string{fmt.Sprintf("%s:%s", obj.RepoName, appScope)},
-			PredictedRisk:   predictedRisk,
-			Labels:          labels,
-		})
-	}
-
-	// 1. First surface any high-priority regressions, operator usage observations, or emerging traction patterns!
-	for _, pat := range ev.Patterns {
-		tr := trendByMetric[pat.MetricID]
-		switch pat.Kind {
-		case "regression":
-			emitProposal(
-				"1 · Protect Value",
-				"regression",
-				pat.TrendLabel,
-				nonEmpty(tr.Workstream, "sre"),
-				fmt.Sprintf("[%s][%s] Recover %s regression (%s)", obj.AppName, nonEmpty(tr.Workstream, "sre"), tr.Label, tr.DeltaText),
-				fmt.Sprintf("If we isolate and fix the root cause behind the %s drop (%s), user value recovers back toward %s.", tr.Label, tr.DeltaText, formatAuditMetricVal(tr.Target, tr.Unit)),
-				fmt.Sprintf("Reverses %s regression (%s) and protects %s.", tr.Label, tr.DeltaText, nsName),
-				RiskMedium,
-				tr.FunnelEvents,
-				[]string{
-					fmt.Sprintf("Diff recent changes in `%s` and inspect failure/drop-off signals affecting %s.", appScope, tr.Label),
-					"Ship a targeted fix restoring the broken user flow or latency/error path.",
-					"Add a regression test & verify funnel/telemetry output before merge.",
-				},
-			)
-		case "operator_observation":
-			emitProposal(
-				"1 · Catch Usage Shift",
-				"operator_observation",
-				"Usage signal logged",
-				nonEmpty(tr.Workstream, "product"),
-				fmt.Sprintf("[%s][%s] Act on observed usage pattern: %s", obj.AppName, nonEmpty(tr.Workstream, "product"), truncateTitle(pat.Summary, 68)),
-				fmt.Sprintf("Addressing the observed usage shift (%q) directly removes user friction and compounds %s.", pat.Summary, nsName),
-				fmt.Sprintf("Turns real observed user behavior on %s into a shipped product improvement.", tr.Label),
-				RiskMedium,
-				tr.FunnelEvents,
-				[]string{
-					fmt.Sprintf("Reproduce and trace the observed behavior inside `%s`: %s", appScope, pat.Summary),
-					"Implement the highest-leverage UX/flow improvement solving the observed drop-off or user demand.",
-					"Verify telemetry events and add mobile + desktop regression tests.",
-				},
-			)
-		case "emerging_traction":
-			emitProposal(
-				"3 · Compound Value",
-				"emerging_traction",
-				pat.TrendLabel,
-				nonEmpty(tr.Workstream, "growth"),
-				fmt.Sprintf("[%s][%s] Double down on %s traction (%s)", obj.AppName, nonEmpty(tr.Workstream, "growth"), tr.Label, tr.DeltaText),
-				fmt.Sprintf("%s is already climbing (%s); removing remaining friction and adding repeat-value hooks compounds momentum toward %s.", tr.Label, tr.DeltaText, formatAuditMetricVal(tr.Target, tr.Unit)),
-				fmt.Sprintf("Accelerates rising %s momentum (%s -> %s).", tr.Label, formatAuditMetricVal(tr.Current, tr.Unit), formatAuditMetricVal(tr.Target, tr.Unit)),
-				RiskLow,
-				tr.FunnelEvents,
-				[]string{
-					fmt.Sprintf("Audit the winning user path driving %s (%s) inside `%s`.", tr.Label, tr.DeltaText, appScope),
-					"Polish speed, shareability, or follow-on engagement hooks on that path so traction compounds.",
-					"Add experiment instrumentation confirming sustained week-over-week lift.",
-				},
-			)
-		}
-	}
-
-	// 2. Break down every declared KPI gap with real trend context & funnel events!
-	for _, k := range obj.KPIs {
-		if k.Target <= 0 {
-			continue
-		}
-		var missing float64
-		if k.Direction == "lower_is_better" {
-			missing = k.Current - k.Target
-		} else {
-			missing = k.Target - k.Current
-		}
-		if missing <= 0 {
-			continue
-		}
-		ws := strings.TrimSpace(k.Workstream)
-		if ws == "" {
-			ws = "product"
-		}
-		tr := trendByMetric[k.ID]
-		curFmt := formatAuditMetricVal(k.Current, k.Unit)
-		tgtFmt := formatAuditMetricVal(k.Target, k.Unit)
-
-		phase := "2 · Build Value"
-		patKind := "activation_dropoff"
-		trendLabel := tr.DeltaText
-		if trendLabel == "" {
-			trendLabel = fmt.Sprintf("%s -> %s", curFmt, tgtFmt)
-		}
-		low := strings.ToLower(k.ID + " " + k.Label)
-		switch {
-		case tr.Trend == "uninstrumented" && len(tr.FunnelEvents) > 0:
-			phase = "1 · Measure & Activate"
-			patKind = "instrumentation_gap"
-		case strings.Contains(low, "retention") || strings.Contains(low, "streak"):
-			patKind = "retention_decay"
-		case strings.Contains(low, "trial") || strings.Contains(low, "billing") || strings.Contains(low, "merchant"):
-			patKind = "conversion_friction"
-		case ws == "sre":
-			patKind = "reliability_slo"
-		}
-
-		predictedRisk := RiskLow
-		if ws == "growth" || ws == "sre" {
-			predictedRisk = RiskMedium
-		}
-		expectedImpact := fmt.Sprintf("Move %s from %s toward %s to drive %s (%s -> %s)",
-			k.Label, curFmt, tgtFmt, nsName, nsCur, nsTgt)
-		valueHyp := fmt.Sprintf("By shipping scoped improvements for %s inside `%s`%s, %s moves from %s toward %s.",
-			k.Label, appScope, formatFunnelClause(tr.FunnelEvents), k.Label, curFmt, tgtFmt)
-
-		steps := buildUsageAwareSteps(ws, obj, k.Label, appScope, tr.FunnelEvents, patKind)
-		title := fmt.Sprintf("[%s][%s] Architect & close %s (%s -> %s)", obj.AppName, ws, k.Label, curFmt, tgtFmt)
-		emitProposal(phase, patKind, trendLabel, ws, title, valueHyp, expectedImpact, predictedRisk, tr.FunnelEvents, steps)
-	}
-
-	return proposals
+	return GenerateMultiTrackProductProposals(obj, ev, audit, existingTitles, studioGoal)
 }
 
 func formatFunnelClause(events []string) string {

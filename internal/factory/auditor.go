@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/matthewmc1/darkfactory/internal/store"
+	"github.com/matthewmc1/darkfactory/internal/tasks"
 )
 
 // AuditRunReport summarizes one periodic Performance, Security & Auth, Cost & Billing, and Goal-Gap audit pass.
@@ -200,14 +201,18 @@ func (e *Engine) RunPillarAudits(ctx context.Context, repoFilter string, createB
 // PromoteAuditFinding turns a concrete Performance, Security & Auth, Cost & Billing, or Goal-Gap finding
 // into a tracked GitHub issue (`needs-human` or `ai-ready`) and, when `aiReady` is true, immediately
 // queues a scoped `WorkerJob` and opens a reviewable Automation Context Session.
-func (e *Engine) PromoteAuditFinding(ctx context.Context, repoName, appName, findingID string, aiReady bool, actor string) (store.AuditFinding, *store.WorkerJob, *store.AutomationSession, error) {
+func (e *Engine) PromoteAuditFinding(ctx context.Context, repoName, appName, findingID string, aiReady bool, actor string, findingTitleFallback ...string) (store.AuditFinding, *store.WorkerJob, *store.AutomationSession, error) {
 	if e.Store == nil {
 		return store.AuditFinding{}, nil, nil, fmt.Errorf("store unavailable")
 	}
 	repoName = strings.TrimSpace(repoName)
 	appName = strings.TrimSpace(appName)
 	findingID = strings.TrimSpace(findingID)
-	if repoName == "" || findingID == "" {
+	fallbackTitle := ""
+	if len(findingTitleFallback) > 0 {
+		fallbackTitle = strings.TrimSpace(findingTitleFallback[0])
+	}
+	if repoName == "" || (findingID == "" && fallbackTitle == "") {
 		return store.AuditFinding{}, nil, nil, fmt.Errorf("repo_name and finding_id are required")
 	}
 
@@ -220,7 +225,7 @@ func (e *Engine) PromoteAuditFinding(ctx context.Context, repoName, appName, fin
 	for i := range audits {
 		if audits[i].AppName == appName {
 			for j := range audits[i].Findings {
-				if audits[i].Findings[j].ID == findingID {
+				if findingID != "" && audits[i].Findings[j].ID == findingID {
 					targetAudit = &audits[i]
 					findingIdx = j
 					break
@@ -231,8 +236,26 @@ func (e *Engine) PromoteAuditFinding(ctx context.Context, repoName, appName, fin
 			break
 		}
 	}
+	// Fallback match by title if a background audit refreshed positional IDs since the UI loaded.
+	if targetAudit == nil && fallbackTitle != "" {
+		for i := range audits {
+			if audits[i].AppName == appName {
+				for j := range audits[i].Findings {
+					if strings.EqualFold(strings.TrimSpace(audits[i].Findings[j].Title), fallbackTitle) ||
+						strings.EqualFold(strings.TrimSpace(audits[i].Findings[j].RecommendedTicketTitle), fallbackTitle) {
+						targetAudit = &audits[i]
+						findingIdx = j
+						break
+					}
+				}
+			}
+			if targetAudit != nil {
+				break
+			}
+		}
+	}
 	if targetAudit == nil || findingIdx < 0 {
-		return store.AuditFinding{}, nil, nil, fmt.Errorf("audit finding %q not found for %s (%s)", findingID, repoName, nonEmpty(appName, "repo"))
+		return store.AuditFinding{}, nil, nil, fmt.Errorf("audit finding %q not found for %s (%s) — click Refresh Health and retry", nonEmpty(findingID, fallbackTitle), repoName, nonEmpty(appName, "repo"))
 	}
 
 	f := &targetAudit.Findings[findingIdx]
@@ -240,15 +263,37 @@ func (e *Engine) PromoteAuditFinding(ctx context.Context, repoName, appName, fin
 	if title == "" {
 		title = fmt.Sprintf("[%s][%s] %s", nonEmpty(appName, "platform"), f.Pillar, f.Title)
 	}
+	var matchedObj *store.AppObjective
+	if appName != "" {
+		if obj, oErr := e.Store.GetAppObjective(ctx, repoName, appName); oErr == nil {
+			matchedObj = &obj
+		}
+	}
+	isMonorepoApp := appName != "" && (matchedObj == nil || strings.HasPrefix(matchedObj.ManifestPath, "apps/"))
+
 	stateLabel := LabelNeedsHuman
 	if aiReady {
 		stateLabel = LabelAIReady
 	}
 	labels := []string{stateLabel, "workstream:" + nonEmpty(f.Workstream, "platform"), "pillar:" + f.Pillar}
-	if appName != "" {
+	if isMonorepoApp {
 		labels = append(labels, "app:"+appName)
 	}
 	body := formatAuditFindingIssueBody(repoName, appName, *f, actor)
+
+	// Re-link any existing open GitHub issue with the exact same title so we never duplicate issues.
+	if f.GitHubIssueNumber == 0 {
+		if existingIssues, iErr := e.Store.ListProjectIssues(ctx, repoName); iErr == nil {
+			for _, iss := range existingIssues {
+				if iss.State == "open" && iss.GitHubNumber > 0 && strings.EqualFold(strings.TrimSpace(iss.Title), strings.TrimSpace(title)) {
+					f.TicketCreated = true
+					f.GitHubIssueNumber = iss.GitHubNumber
+					f.GitHubIssueURL = iss.HTMLURL
+					break
+				}
+			}
+		}
+	}
 
 	if f.GitHubIssueNumber == 0 && strings.Contains(repoName, "/") && !strings.HasPrefix(repoName, "org/") {
 		num, url, cErr := e.gh().CreateIssue(ctx, repoName, title, body, labels)
@@ -259,7 +304,9 @@ func (e *Engine) PromoteAuditFinding(ctx context.Context, repoName, appName, fin
 		f.GitHubIssueNumber = num
 		f.GitHubIssueURL = url
 	} else if aiReady && f.GitHubIssueNumber > 0 {
-		_ = e.gh().EditIssueLabels(ctx, repoName, f.GitHubIssueNumber, []string{LabelAIReady}, []string{LabelNeedsHuman})
+		if lErr := e.gh().EditIssueLabels(ctx, repoName, f.GitHubIssueNumber, []string{LabelAIReady}, []string{LabelNeedsHuman}); lErr != nil {
+			return *f, nil, nil, lErr
+		}
 	}
 	if f.GitHubIssueNumber > 0 || f.TicketCreated {
 		f.TicketCreated = true
@@ -287,6 +334,9 @@ func (e *Engine) PromoteAuditFinding(ctx context.Context, repoName, appName, fin
 			Priority:     1,
 			Labels:       labels,
 		})
+		if cfg, cErr := e.Store.GetFactoryLoopConfig(ctx); cErr == nil && f.GitHubIssueURL != "" {
+			_ = e.gh().MirrorToProjectV2(ctx, cfg.GitHubProjectOwner, cfg.GitHubProjectNumber, f.GitHubIssueURL)
+		}
 	}
 
 	if !aiReady {
@@ -303,7 +353,7 @@ func (e *Engine) PromoteAuditFinding(ctx context.Context, repoName, appName, fin
 		}
 	}
 	if len(scopePaths) == 0 {
-		if appName != "" {
+		if isMonorepoApp {
 			scopePaths = []string{fmt.Sprintf("%s:apps/%s/**", repoName, appName)}
 		} else {
 			scopePaths = []string{repoName + ":**"}
@@ -311,10 +361,28 @@ func (e *Engine) PromoteAuditFinding(ctx context.Context, repoName, appName, fin
 	}
 	objSnap := ""
 	prompt := body
-	if appName != "" {
-		if obj, oErr := e.Store.GetAppObjective(ctx, repoName, appName); oErr == nil {
-			objSnap = FormatObjectiveContext(obj)
-			prompt = objSnap + "\n---\n" + body
+	if matchedObj != nil {
+		objSnap = FormatObjectiveContext(*matchedObj)
+		prompt = objSnap + "\n---\n" + body
+	}
+
+	taskID := ""
+	if f.GitHubIssueNumber > 0 {
+		taskID = fmt.Sprintf("GH-%d", f.GitHubIssueNumber)
+		if e.Tasks != nil {
+			if _, tErr := e.Tasks.GetTask(ctx, taskID); tErr != nil {
+				_, _ = e.Tasks.CreateTask(ctx, tasks.Caller{UID: e.OwnerUID, Login: nonEmpty(actor, "operator")}, tasks.CreateTaskReq{
+					ID:                taskID,
+					Repo:              repoName,
+					Title:             title,
+					SpecMarkdown:      prompt,
+					Priority:          1,
+					Labels:            labels,
+					ScopePaths:        scopePaths,
+					GitHubIssueNumber: f.GitHubIssueNumber,
+					GitHubIssueURL:    f.GitHubIssueURL,
+				})
+			}
 		}
 	}
 
@@ -338,6 +406,7 @@ func (e *Engine) PromoteAuditFinding(ctx context.Context, repoName, appName, fin
 		var enqErr error
 		job, enqErr = e.Store.EnqueueWorkerJob(ctx, store.WorkerJob{
 			RepoName:          repoName,
+			TaskID:            taskID,
 			GitHubIssueNumber: f.GitHubIssueNumber,
 			AppName:           appName,
 			Workstream:        nonEmpty(f.Workstream, "platform"),
@@ -349,6 +418,12 @@ func (e *Engine) PromoteAuditFinding(ctx context.Context, repoName, appName, fin
 		if enqErr != nil {
 			return *f, nil, nil, enqErr
 		}
+		_, _ = e.Store.RecordWatchdogEvent(ctx, store.WatchdogEvent{
+			Kind:     "factory_audit_promoted",
+			Severity: "info",
+			Repo:     repoName,
+			Summary:  fmt.Sprintf("Promoted %s %s recommendation -> ai-ready (GH #%d, job %s): %s", nonEmpty(appName, repoName), f.Pillar, f.GitHubIssueNumber, job.ID, f.Title),
+		})
 	}
 	f.WorkerJobID = job.ID
 	if job.Status == "running" || job.Status == "leased" {
@@ -1078,7 +1153,7 @@ func evaluateScopeAudit(
 	}
 	cost = clampScore(cost)
 
-	// 4. GOAL ALIGNMENT & BACKLOG HEALTH (0-100)
+	// 4. GOAL ALIGNMENT, DISTRIBUTION & PRODUCT EVOLUTION HEALTH (0-100)
 	goal := 75
 	var goalReasons []string
 	if obj != nil {
@@ -1089,18 +1164,91 @@ func evaluateScopeAudit(
 		if obj.NorthStarMetric != "" {
 			goalReasons = append(goalReasons, fmt.Sprintf("%s %s / %s", metricLabel, curFmt, tgtFmt))
 		}
+		contracts := LoadAnalyticsKPIContracts(repo.LocalPath, obj.AppName)
+		toolAudit := InspectProductToolSurface(repo.LocalPath, *obj, contracts)
+		appRelPrefix := ""
+		if strings.HasPrefix(obj.ManifestPath, "apps/") {
+			appRelPrefix = "apps/" + obj.AppName + "/"
+		}
+
 		if obj.GapScore >= 40 {
+			// A. Distribution, Outreach & YouTube Launch gap (don't treat 0-traffic goal gaps as pure engineering!)
+			outreachTitle, outreachHyp, outreachSteps := buildAudienceOutreachPlan(*obj, toolAudit, appRelPrefix, metricLabel, curFmt, tgtFmt)
 			addRichFinding("backlog_gap", "high", "growth",
-				fmt.Sprintf("Close %s goal gap (%s -> %s)", metricLabel, curFmt, tgtFmt),
-				fmt.Sprintf("Move %s from %s toward %s (%d%% achieved).", metricLabel, curFmt, tgtFmt, clampScore(100-obj.GapScore)),
-				fmt.Sprintf("North Star %s at %s vs target %s (%d%% gap)", metricLabel, curFmt, tgtFmt, obj.GapScore),
-				fmt.Sprintf("Ship the highest-leverage product and activation improvements scoped to %s to move %s toward %s.", nonEmpty(obj.DisplayName, appName), metricLabel, tgtFmt),
-				fmt.Sprintf("Directly advances %s's primary North Star (%s -> %s).", nonEmpty(obj.DisplayName, appName), curFmt, tgtFmt),
+				strings.TrimPrefix(outreachTitle, fmt.Sprintf("[%s][growth] ", obj.AppName)),
+				fmt.Sprintf("%s is at %s vs target %s — shipping features alone won't drive traffic without targeted outreach & distribution.", metricLabel, curFmt, tgtFmt),
+				fmt.Sprintf("North Star %s at %s / %s (%d%% gap); growth_playbook=%v (%s audience)", metricLabel, curFmt, tgtFmt, obj.GapScore, toolAudit.HasGrowthPlaybook, toolAudit.AudienceKind),
+				outreachHyp,
+				fmt.Sprintf("Unlocks top-of-funnel distribution & outreach to move %s (%s -> %s).", metricLabel, curFmt, tgtFmt),
+				outreachSteps,
+			)
+			if !toolAudit.HasDemoOrVideo || obj.NorthStarCurrent == 0 {
+				ytTitle, ytHyp, ytSteps := buildYouTubeLaunchPlan(*obj, toolAudit, appRelPrefix, metricLabel, curFmt, tgtFmt)
+				addRichFinding("backlog_gap", "medium", "growth",
+					strings.TrimPrefix(ytTitle, fmt.Sprintf("[%s][growth] ", obj.AppName)),
+					fmt.Sprintf("No launch video script or self-serve demo kit wired to showcase %s on YouTube and the landing page.", nonEmpty(obj.DisplayName, appName)),
+					fmt.Sprintf("has_demo_or_video=%v across %s (%s)", toolAudit.HasDemoOrVideo, nonEmpty(appRelPrefix, "repo"), toolAudit.Framework),
+					ytHyp,
+					fmt.Sprintf("Provides a repeatable 90-second YouTube product demo that converts visitors into %s.", metricLabel),
+					ytSteps,
+				)
+			}
+		}
+
+		// B. Tool-grounded Product Capability Gap (from real README Known Gaps or analytics/kpis.yaml no_source).
+		if len(toolAudit.KnownGaps) > 0 {
+			topGap := toolAudit.KnownGaps[0]
+			addRichFinding("backlog_gap", "high", "product",
+				fmt.Sprintf("Close tool gap: %s", truncateTitle(topGap, 72)),
+				fmt.Sprintf("Documented product gap in %s blocks clean user attribution, conversion, or end-to-end execution.", nonEmpty(obj.DisplayName, appName)),
+				topGap,
+				fmt.Sprintf("Resolve this documented gap inside %s with tests and updated docs so %s works end-to-end.", nonEmpty(appRelPrefix, "the product"), nonEmpty(obj.DisplayName, appName)),
+				fmt.Sprintf("Removes a concrete structural blocker in %s.", nonEmpty(obj.DisplayName, appName)),
 				[]string{
-					fmt.Sprintf("Review %s KPIs and active user-funnel bottlenecks.", nonEmpty(obj.DisplayName, appName)),
-					"Implement the highest-leverage UX/conversion improvement within scope.",
-					"Verify analytics/telemetry captures the improved metric cleanly.",
-				})
+					fmt.Sprintf("Inspect the affected code path referenced by: %s", topGap),
+					"Implement the minimal clean fix respecting privacy, consent, and SLO guardrails.",
+					"Add automated tests verifying the fix and remove the resolved gap note from README.",
+				},
+			)
+		}
+
+		// C. Product Simplification & Pruning Opportunity (remove dead modules/deps or trim pre-PMF bloat).
+		if len(toolAudit.UnusedModules) > 0 || len(toolAudit.UnusedDependencies) > 0 {
+			var parts []string
+			if len(toolAudit.UnusedModules) > 0 {
+				parts = append(parts, fmt.Sprintf("%d unused module(s): %s", len(toolAudit.UnusedModules), strings.Join(toolAudit.UnusedModules, ", ")))
+			}
+			if len(toolAudit.UnusedDependencies) > 0 {
+				parts = append(parts, fmt.Sprintf("%d unused dep(s): %s", len(toolAudit.UnusedDependencies), strings.Join(toolAudit.UnusedDependencies, ", ")))
+			}
+			addRichFinding("backlog_gap", "medium", "product",
+				fmt.Sprintf("Prune unused modules & dependencies in %s", nonEmpty(obj.DisplayName, appName)),
+				"Unreferenced code and packages add bundle weight and cognitive drag without delivering user value.",
+				strings.Join(parts, "; "),
+				"Delete verified dead modules and unused packages so the product stays lean and fast to evolve.",
+				"Shrinks bundle & maintenance surface with zero user-facing loss.",
+				[]string{
+					"Confirm zero live references to the listed unused modules/dependencies.",
+					"Delete dead code/deps and run typecheck + test suite + bundle budget check.",
+				},
+			)
+		} else if len(toolAudit.OversizedFiles) > 0 || (obj.GapScore >= 50 && (toolAudit.RouteCount >= 3 || toolAudit.ComponentCount >= 8)) {
+			ev := fmt.Sprintf("%d route(s), %d UI component(s) while %s is %s / %s", toolAudit.RouteCount, toolAudit.ComponentCount, metricLabel, curFmt, tgtFmt)
+			if len(toolAudit.OversizedFiles) > 0 {
+				ev = "Oversized files: " + strings.Join(toolAudit.OversizedFiles, ", ")
+			}
+			addRichFinding("backlog_gap", "medium", "product",
+				fmt.Sprintf("Simplify & prune non-essential UI surface in %s", nonEmpty(obj.DisplayName, appName)),
+				"Keep the product sharp over time by cutting unused flows, secondary controls, or monolithic screens that slow down first-run value.",
+				ev,
+				fmt.Sprintf("Audit %s's landing-to-core-action journey, remove or hide secondary controls not driving %s, and decompose oversized screens.", nonEmpty(obj.DisplayName, appName), metricLabel),
+				"Shortens time-to-first-value and eliminates pre-PMF UI bloat.",
+				[]string{
+					fmt.Sprintf("Walk the first-run journey in %s and identify non-essential screens or controls to cut.", nonEmpty(appRelPrefix, "the product")),
+					"Remove redundant UI branches/files and keep core flows focused.",
+					"Verify tests & mobile layout stay clean.",
+				},
+			)
 		}
 	} else {
 		if openTickets > 0 {
@@ -1316,29 +1464,50 @@ func inspectCodebasePerformance(scopeRoot, appName string, addRichFinding richFi
 		return delta, reasons
 	}
 
-	// 2. Check package.json for automated Lighthouse / performance budget enforcement.
+	// 2. Check package.json for automated Lighthouse / Core Web Vitals & bundle-size budget enforcement.
 	if rawPkg, err := os.ReadFile(filepath.Join(webRoot, "package.json")); err == nil {
 		lowPkg := strings.ToLower(string(rawPkg))
 		isWebFramework := strings.Contains(lowPkg, `"vite"`) || strings.Contains(lowPkg, `"next"`)
 		if isWebFramework {
-			hasPerfGate := strings.Contains(lowPkg, `"lighthouse"`) ||
+			hasLighthouse := strings.Contains(lowPkg, `"lighthouse"`) || strings.Contains(lowPkg, `"web-vitals"`)
+			hasBundleBudget := strings.Contains(lowPkg, `"check:bundle"`) ||
 				strings.Contains(lowPkg, `"size-limit"`) ||
-				strings.Contains(lowPkg, `"web-vitals"`) ||
+				strings.Contains(lowPkg, `check-bundle`) ||
 				strings.Contains(lowPkg, `"perf"`)
-			if hasPerfGate {
+			switch {
+			case hasLighthouse && hasBundleBudget:
+				delta += 5
+				reasons = append(reasons, "Lighthouse + bundle budget")
+			case hasLighthouse:
 				delta += 4
 				reasons = append(reasons, "Lighthouse perf budget")
-			} else {
+			case hasBundleBudget:
+				delta -= 3
+				reasons = append(reasons, "bundle budget (no Lighthouse)")
+				addRichFinding(
+					"performance", "medium", "sre",
+					"Add automated Lighthouse Core Web Vitals check",
+					"Web app enforces JS bundle budgets (check:bundle) but has no Lighthouse / Core Web Vitals audit script in package.json.",
+					fmt.Sprintf("%spackage.json defines check:bundle, but no lighthouse / web-vitals audit script", webRelPrefix),
+					"Add a `lighthouse` script (mirroring `web-template`'s `scripts/lighthouse.mjs`) enforcing Performance >= 90, LCP <= 2.5s, and CLS <= 0.1 in CI.",
+					"Catches Core Web Vitals, accessibility, and mobile rendering regressions alongside existing bundle checks.",
+					[]string{
+						fmt.Sprintf("Add a `lighthouse` script to %spackage.json and wire %sscripts/lighthouse.mjs.", webRelPrefix, webRelPrefix),
+						"Configure strict thresholds (Performance >= 90, LCP <= 2.5s, CLS <= 0.1) against the production build.",
+						"Run the script locally to confirm baseline scores pass.",
+					},
+				)
+			default:
 				delta -= 6
 				addRichFinding(
 					"performance", "medium", "sre",
 					"Add automated Lighthouse & bundle performance budget check",
 					"Web app has no Lighthouse, web-vitals, or bundle-size budget script in package.json.",
-					fmt.Sprintf("%spackage.json defines no lighthouse / size-limit / web-vitals check", webRelPrefix),
+					fmt.Sprintf("%spackage.json defines no lighthouse / check:bundle / size-limit / web-vitals check", webRelPrefix),
 					"Add a `lighthouse` / bundle budget script (mirroring `web-template`'s `scripts/lighthouse.mjs`) enforcing LCP, CLS, and max JS transfer size in CI.",
 					"Catches Core Web Vitals and JS weight regressions automatically before merge.",
 					[]string{
-						fmt.Sprintf("Add a `lighthouse` or bundle budget script to %spackage.json.", webRelPrefix),
+						fmt.Sprintf("Add a `lighthouse` and bundle budget script to %spackage.json.", webRelPrefix),
 						fmt.Sprintf("Configure strict thresholds (Performance >= 90, LCP <= 2.5s, CLS <= 0.1) inside %sscripts/.", webRelPrefix),
 						"Run the script locally to confirm baseline scores pass.",
 					},

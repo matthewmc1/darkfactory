@@ -91,10 +91,16 @@ type GitHubClient interface {
 
 // GHCLIClient implements GitHubClient via the authenticated `gh` CLI binary.
 type GHCLIClient struct {
-	scopeMu       sync.Mutex
-	scopeChecked  time.Time
-	scopeReady    bool
-	scopeDetail   string
+	// execRunner is an optional test hook overriding subprocess execution of `gh`.
+	execRunner func(ctx context.Context, args ...string) ([]byte, error)
+
+	scopeMu      sync.Mutex
+	scopeChecked time.Time
+	scopeReady   bool
+	scopeDetail  string
+
+	labelsMu    sync.Mutex
+	knownLabels map[string]map[string]string // repo -> lower(label) -> canonical label name
 }
 
 func (c *GHCLIClient) ghBin() (string, error) {
@@ -106,6 +112,9 @@ func (c *GHCLIClient) ghBin() (string, error) {
 }
 
 func (c *GHCLIClient) runGH(ctx context.Context, args ...string) ([]byte, error) {
+	if c.execRunner != nil {
+		return c.execRunner(ctx, args...)
+	}
 	bin, err := c.ghBin()
 	if err != nil {
 		return nil, err
@@ -123,6 +132,173 @@ func (c *GHCLIClient) runGH(ctx context.Context, args ...string) ([]byte, error)
 	return stdout.Bytes(), nil
 }
 
+func labelSpecForName(name string) (color, description string) {
+	clean := strings.TrimSpace(name)
+	low := strings.ToLower(clean)
+	for _, spec := range StandardFactoryLabels {
+		if strings.ToLower(spec.Name) == low {
+			return spec.Color, spec.Description
+		}
+	}
+	switch {
+	case strings.HasPrefix(low, "workstream:"):
+		return "0052CC", "Darkfactory workstream: " + strings.TrimPrefix(clean, "workstream:")
+	case strings.HasPrefix(low, "pillar:"):
+		return "5319E7", "Product health audit pillar: " + strings.TrimPrefix(clean, "pillar:")
+	case strings.HasPrefix(low, "app:"):
+		return "006B75", "Product workspace: " + strings.TrimPrefix(clean, "app:")
+	case strings.HasPrefix(low, "pattern:"):
+		return "D4C5F9", "Detected usage/product pattern: " + strings.TrimPrefix(clean, "pattern:")
+	case strings.HasPrefix(low, "track:"):
+		return "1D76DB", "Product evolution track: " + strings.TrimPrefix(clean, "track:")
+	case strings.HasPrefix(low, "action:remove"), strings.HasPrefix(low, "action:simplify"):
+		return "D93F0B", "Product pruning / simplification action: " + strings.TrimPrefix(clean, "action:")
+	case strings.HasPrefix(low, "action:"):
+		return "0E8A16", "Product evolution action: " + strings.TrimPrefix(clean, "action:")
+	case low == "jira":
+		return "0052CC", "Mirrored from Jira ticket"
+	default:
+		return "6E7781", "Managed by darkfactory"
+	}
+}
+
+func (c *GHCLIClient) invalidateRepoLabels(repo string) {
+	c.labelsMu.Lock()
+	if c.knownLabels != nil {
+		delete(c.knownLabels, repo)
+	}
+	c.labelsMu.Unlock()
+}
+
+func (c *GHCLIClient) loadRepoLabels(ctx context.Context, repo string) map[string]string {
+	c.labelsMu.Lock()
+	if c.knownLabels != nil {
+		if existing, ok := c.knownLabels[repo]; ok {
+			cp := make(map[string]string, len(existing))
+			for k, v := range existing {
+				cp[k] = v
+			}
+			c.labelsMu.Unlock()
+			return cp
+		}
+	}
+	c.labelsMu.Unlock()
+
+	loaded := map[string]string{}
+	if out, err := c.runGH(ctx, "label", "list", "--repo", repo, "--limit", "200", "--json", "name"); err == nil {
+		var rows []struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(out, &rows) == nil {
+			for _, r := range rows {
+				n := strings.TrimSpace(r.Name)
+				if n != "" {
+					loaded[strings.ToLower(n)] = n
+				}
+			}
+		}
+	}
+
+	c.labelsMu.Lock()
+	if c.knownLabels == nil {
+		c.knownLabels = map[string]map[string]string{}
+	}
+	c.knownLabels[repo] = loaded
+	cp := make(map[string]string, len(loaded))
+	for k, v := range loaded {
+		cp[k] = v
+	}
+	c.labelsMu.Unlock()
+	return cp
+}
+
+// ensureLabels guarantees every requested label exists on `repo` before attaching it to an issue or PR.
+// Missing labels are created idempotently with `--force` and cached per repo. If a label cannot be created
+// (e.g. restricted repo permissions), it is skipped rather than failing ticket creation.
+func (c *GHCLIClient) ensureLabels(ctx context.Context, repo string, wanted []string) []string {
+	cleaned := make([]string, 0, len(wanted))
+	seen := map[string]bool{}
+	for _, raw := range wanted {
+		l := strings.TrimSpace(raw)
+		if l == "" {
+			continue
+		}
+		low := strings.ToLower(l)
+		if seen[low] {
+			continue
+		}
+		seen[low] = true
+		cleaned = append(cleaned, l)
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+
+	existing := c.loadRepoLabels(ctx, repo)
+	resolved := make([]string, 0, len(cleaned))
+	createdAny := map[string]string{}
+	for _, l := range cleaned {
+		low := strings.ToLower(l)
+		if canon, ok := existing[low]; ok {
+			resolved = append(resolved, canon)
+			continue
+		}
+		color, desc := labelSpecForName(l)
+		if _, err := c.runGH(ctx, "label", "create", l,
+			"--repo", repo,
+			"--color", color,
+			"--description", desc,
+			"--force"); err == nil {
+			createdAny[low] = l
+			resolved = append(resolved, l)
+		}
+	}
+	if len(createdAny) > 0 {
+		c.labelsMu.Lock()
+		if c.knownLabels == nil {
+			c.knownLabels = map[string]map[string]string{}
+		}
+		if c.knownLabels[repo] == nil {
+			c.knownLabels[repo] = map[string]string{}
+		}
+		for k, v := range createdAny {
+			c.knownLabels[repo][k] = v
+		}
+		c.labelsMu.Unlock()
+	}
+	return resolved
+}
+
+// filterExistingLabels returns only labels that currently exist on `repo`, preventing `gh issue/pr edit --remove-label`
+// from failing when a repo does not define the removed label.
+func (c *GHCLIClient) filterExistingLabels(ctx context.Context, repo string, names []string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	existing := c.loadRepoLabels(ctx, repo)
+	out := make([]string, 0, len(names))
+	seen := map[string]bool{}
+	for _, raw := range names {
+		low := strings.ToLower(strings.TrimSpace(raw))
+		if low == "" || seen[low] {
+			continue
+		}
+		if canon, ok := existing[low]; ok {
+			seen[low] = true
+			out = append(out, canon)
+		}
+	}
+	return out
+}
+
+func isLabelNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "label") && strings.Contains(low, "not found")
+}
+
 func (c *GHCLIClient) EnsureStandardLabels(ctx context.Context, repo string) error {
 	for _, spec := range StandardFactoryLabels {
 		if _, err := c.runGH(ctx, "label", "create", spec.Name,
@@ -133,6 +309,7 @@ func (c *GHCLIClient) EnsureStandardLabels(ctx context.Context, repo string) err
 			return err
 		}
 	}
+	c.invalidateRepoLabels(repo)
 	return nil
 }
 
@@ -179,13 +356,28 @@ func (c *GHCLIClient) ListOpenIssues(ctx context.Context, repo string) ([]GitHub
 var issueNumberTailRe = regexp.MustCompile(`/issues/(\d+)$`)
 
 func (c *GHCLIClient) CreateIssue(ctx context.Context, repo, title, body string, labels []string) (int, string, error) {
-	args := []string{"issue", "create", "--repo", repo, "--title", title, "--body", body}
-	for _, l := range labels {
-		if strings.TrimSpace(l) != "" {
-			args = append(args, "--label", strings.TrimSpace(l))
+	buildArgs := func(lbls []string) []string {
+		args := []string{"issue", "create", "--repo", repo, "--title", title, "--body", body}
+		for _, l := range lbls {
+			if strings.TrimSpace(l) != "" {
+				args = append(args, "--label", strings.TrimSpace(l))
+			}
+		}
+		return args
+	}
+
+	resolved := c.ensureLabels(ctx, repo, labels)
+	out, err := c.runGH(ctx, buildArgs(resolved)...)
+	if err != nil && isLabelNotFoundError(err) {
+		// Cache may be stale (label deleted remotely); invalidate, recreate, and retry once.
+		c.invalidateRepoLabels(repo)
+		resolved = c.ensureLabels(ctx, repo, labels)
+		out, err = c.runGH(ctx, buildArgs(resolved)...)
+		if err != nil && isLabelNotFoundError(err) {
+			// Final safety fallback: create issue without decorative labels so ticket creation never blocks.
+			out, err = c.runGH(ctx, buildArgs(nil)...)
 		}
 	}
-	out, err := c.runGH(ctx, args...)
 	if err != nil {
 		return 0, "", err
 	}
@@ -198,21 +390,37 @@ func (c *GHCLIClient) CreateIssue(ctx context.Context, repo, title, body string,
 }
 
 func (c *GHCLIClient) EditIssueLabels(ctx context.Context, repo string, number int, add, remove []string) error {
-	args := []string{"issue", "edit", strconv.Itoa(number), "--repo", repo}
-	for _, l := range add {
-		if strings.TrimSpace(l) != "" {
-			args = append(args, "--add-label", strings.TrimSpace(l))
+	buildArgs := func(addLbls, rmLbls []string) []string {
+		args := []string{"issue", "edit", strconv.Itoa(number), "--repo", repo}
+		for _, l := range addLbls {
+			if strings.TrimSpace(l) != "" {
+				args = append(args, "--add-label", strings.TrimSpace(l))
+			}
 		}
-	}
-	for _, l := range remove {
-		if strings.TrimSpace(l) != "" {
-			args = append(args, "--remove-label", strings.TrimSpace(l))
+		for _, l := range rmLbls {
+			if strings.TrimSpace(l) != "" {
+				args = append(args, "--remove-label", strings.TrimSpace(l))
+			}
 		}
+		return args
 	}
+	resolvedAdd := c.ensureLabels(ctx, repo, add)
+	resolvedRemove := c.filterExistingLabels(ctx, repo, remove)
+	args := buildArgs(resolvedAdd, resolvedRemove)
 	if len(args) == 5 {
 		return nil
 	}
 	_, err := c.runGH(ctx, args...)
+	if err != nil && isLabelNotFoundError(err) {
+		c.invalidateRepoLabels(repo)
+		resolvedAdd = c.ensureLabels(ctx, repo, add)
+		resolvedRemove = c.filterExistingLabels(ctx, repo, remove)
+		args = buildArgs(resolvedAdd, resolvedRemove)
+		if len(args) == 5 {
+			return nil
+		}
+		_, err = c.runGH(ctx, args...)
+	}
 	return err
 }
 
@@ -319,21 +527,37 @@ func (c *GHCLIClient) CommentPR(ctx context.Context, repo string, number int, bo
 }
 
 func (c *GHCLIClient) EditPRLabels(ctx context.Context, repo string, number int, add, remove []string) error {
-	args := []string{"pr", "edit", strconv.Itoa(number), "--repo", repo}
-	for _, l := range add {
-		if strings.TrimSpace(l) != "" {
-			args = append(args, "--add-label", strings.TrimSpace(l))
+	buildArgs := func(addLbls, rmLbls []string) []string {
+		args := []string{"pr", "edit", strconv.Itoa(number), "--repo", repo}
+		for _, l := range addLbls {
+			if strings.TrimSpace(l) != "" {
+				args = append(args, "--add-label", strings.TrimSpace(l))
+			}
 		}
-	}
-	for _, l := range remove {
-		if strings.TrimSpace(l) != "" {
-			args = append(args, "--remove-label", strings.TrimSpace(l))
+		for _, l := range rmLbls {
+			if strings.TrimSpace(l) != "" {
+				args = append(args, "--remove-label", strings.TrimSpace(l))
+			}
 		}
+		return args
 	}
+	resolvedAdd := c.ensureLabels(ctx, repo, add)
+	resolvedRemove := c.filterExistingLabels(ctx, repo, remove)
+	args := buildArgs(resolvedAdd, resolvedRemove)
 	if len(args) == 5 {
 		return nil
 	}
 	_, err := c.runGH(ctx, args...)
+	if err != nil && isLabelNotFoundError(err) {
+		c.invalidateRepoLabels(repo)
+		resolvedAdd = c.ensureLabels(ctx, repo, add)
+		resolvedRemove = c.filterExistingLabels(ctx, repo, remove)
+		args = buildArgs(resolvedAdd, resolvedRemove)
+		if len(args) == 5 {
+			return nil
+		}
+		_, err = c.runGH(ctx, args...)
+	}
 	return err
 }
 
@@ -1085,8 +1309,16 @@ func (e *Engine) ApproveIssueAIReady(ctx context.Context, repoName string, issue
 		ws = "product"
 	}
 	scopePath := fmt.Sprintf("%s:**", repoName)
+	prompt := body
 	if appName != "" {
-		scopePath = fmt.Sprintf("%s:apps/%s/**", repoName, appName)
+		if obj, oErr := e.Store.GetAppObjective(ctx, repoName, appName); oErr == nil {
+			if strings.HasPrefix(obj.ManifestPath, "apps/") {
+				scopePath = fmt.Sprintf("%s:apps/%s/**", repoName, appName)
+			}
+			prompt = FormatObjectiveContext(obj) + "\n---\n" + body
+		} else {
+			scopePath = fmt.Sprintf("%s:apps/%s/**", repoName, appName)
+		}
 	}
 	taskID := fmt.Sprintf("GH-%d", issueNumber)
 	if e.Tasks != nil {
@@ -1095,13 +1327,22 @@ func (e *Engine) ApproveIssueAIReady(ctx context.Context, repoName string, issue
 				ID:                taskID,
 				Repo:              repoName,
 				Title:             title,
-				SpecMarkdown:      body,
+				SpecMarkdown:      prompt,
 				Priority:          1,
 				Labels:            labels,
 				ScopePaths:        []string{scopePath},
 				GitHubIssueNumber: issueNumber,
 				GitHubIssueURL:    issueURL,
 			})
+		}
+	}
+	// Idempotent pickup: reuse any already queued/leased/running worker job for this issue.
+	if existingJobs, jErr := e.Store.ListWorkerJobs(ctx, "", 120); jErr == nil {
+		for _, ej := range existingJobs {
+			if ej.RepoName == repoName && ej.GitHubIssueNumber == issueNumber &&
+				(ej.Status == "queued" || ej.Status == "leased" || ej.Status == "running") {
+				return ej, nil
+			}
 		}
 	}
 	job, err := e.Store.EnqueueWorkerJob(ctx, store.WorkerJob{
@@ -1111,7 +1352,7 @@ func (e *Engine) ApproveIssueAIReady(ctx context.Context, repoName string, issue
 		AppName:           appName,
 		Workstream:        ws,
 		Title:             title,
-		Prompt:            body,
+		Prompt:            prompt,
 		ScopePaths:        []string{scopePath},
 		Status:            "queued",
 	})
@@ -1242,11 +1483,21 @@ func (e *Engine) DispatchProposal(ctx context.Context, p PlannedTicketProposal, 
 		return p, nil, nil, fmt.Errorf("store unavailable")
 	}
 	p.RepoName = strings.TrimSpace(p.RepoName)
+	p.AppName = strings.TrimSpace(p.AppName)
 	p.Title = strings.TrimSpace(p.Title)
 	if p.RepoName == "" || p.Title == "" {
 		return p, nil, nil, fmt.Errorf("repo_name and title are required")
 	}
-	labels := make([]string, 0, len(p.Labels)+2)
+
+	var matchedObj *store.AppObjective
+	if p.AppName != "" {
+		if obj, oErr := e.Store.GetAppObjective(ctx, p.RepoName, p.AppName); oErr == nil {
+			matchedObj = &obj
+		}
+	}
+	isMonorepoApp := p.AppName != "" && (matchedObj == nil || strings.HasPrefix(matchedObj.ManifestPath, "apps/"))
+
+	labels := make([]string, 0, len(p.Labels)+3)
 	for _, l := range p.Labels {
 		low := strings.ToLower(strings.TrimSpace(l))
 		if low == LabelNeedsHuman || low == LabelAIReady {
@@ -1259,38 +1510,63 @@ func (e *Engine) DispatchProposal(ctx context.Context, p PlannedTicketProposal, 
 	} else {
 		labels = append(labels, LabelNeedsHuman)
 	}
-	if p.AppName != "" && !hasLabel(labels, "app:"+p.AppName) {
+	if isMonorepoApp && !hasLabel(labels, "app:"+p.AppName) {
 		labels = append(labels, "app:"+p.AppName)
 	}
 	if p.Workstream != "" && !hasLabel(labels, "workstream:"+p.Workstream) {
 		labels = append(labels, "workstream:"+p.Workstream)
 	}
 
-	if strings.Contains(p.RepoName, "/") && !strings.HasPrefix(p.RepoName, "org/") {
-		num, url, err := e.gh().CreateIssue(ctx, p.RepoName, p.Title, p.BodyMarkdown, labels)
-		if err != nil {
-			return p, nil, nil, err
+	// Avoid duplicating an existing open GitHub issue with the exact same title.
+	if p.GitHubNumber == 0 {
+		if existingIssues, iErr := e.Store.ListProjectIssues(ctx, p.RepoName); iErr == nil {
+			for _, iss := range existingIssues {
+				if iss.State == "open" && iss.GitHubNumber > 0 && strings.EqualFold(strings.TrimSpace(iss.Title), p.Title) {
+					p.GitHubNumber = iss.GitHubNumber
+					p.GitHubURL = iss.HTMLURL
+					p.Created = true
+					break
+				}
+			}
 		}
-		p.GitHubNumber = num
-		p.GitHubURL = url
-		p.Created = true
+	}
+
+	if strings.Contains(p.RepoName, "/") && !strings.HasPrefix(p.RepoName, "org/") {
+		if p.GitHubNumber == 0 {
+			num, url, err := e.gh().CreateIssue(ctx, p.RepoName, p.Title, p.BodyMarkdown, labels)
+			if err != nil {
+				return p, nil, nil, err
+			}
+			p.GitHubNumber = num
+			p.GitHubURL = url
+			p.Created = true
+		} else if aiReady {
+			if err := e.gh().EditIssueLabels(ctx, p.RepoName, p.GitHubNumber, []string{LabelAIReady}, []string{LabelNeedsHuman}); err != nil {
+				return p, nil, nil, err
+			}
+		}
 		p.Labels = labels
 		repoID := ""
 		if reg, rErr := e.Store.GetRepoByName(ctx, p.RepoName); rErr == nil {
 			repoID = reg.ID
 		}
-		_ = e.Store.UpsertProjectIssue(ctx, &store.ProjectIssue{
-			RepoID:       repoID,
-			RepoName:     p.RepoName,
-			Source:       "github",
-			GitHubNumber: num,
-			Title:        p.Title,
-			BodyMarkdown: p.BodyMarkdown,
-			HTMLURL:      url,
-			State:        "open",
-			Priority:     1,
-			Labels:       labels,
-		})
+		if p.GitHubNumber > 0 {
+			_ = e.Store.UpsertProjectIssue(ctx, &store.ProjectIssue{
+				RepoID:       repoID,
+				RepoName:     p.RepoName,
+				Source:       "github",
+				GitHubNumber: p.GitHubNumber,
+				Title:        p.Title,
+				BodyMarkdown: p.BodyMarkdown,
+				HTMLURL:      p.GitHubURL,
+				State:        "open",
+				Priority:     1,
+				Labels:       labels,
+			})
+			if cfg, cErr := e.Store.GetFactoryLoopConfig(ctx); cErr == nil && p.GitHubURL != "" {
+				_ = e.gh().MirrorToProjectV2(ctx, cfg.GitHubProjectOwner, cfg.GitHubProjectNumber, p.GitHubURL)
+			}
+		}
 	}
 	if !aiReady {
 		return p, nil, nil, nil
@@ -1298,7 +1574,7 @@ func (e *Engine) DispatchProposal(ctx context.Context, p PlannedTicketProposal, 
 
 	scopePaths := p.ScopePaths
 	if len(scopePaths) == 0 {
-		if p.AppName != "" {
+		if isMonorepoApp {
 			scopePaths = []string{fmt.Sprintf("%s:apps/%s/**", p.RepoName, p.AppName)}
 		} else {
 			scopePaths = []string{p.RepoName + ":**"}
@@ -1306,25 +1582,69 @@ func (e *Engine) DispatchProposal(ctx context.Context, p PlannedTicketProposal, 
 	}
 	objSnap := ""
 	prompt := p.BodyMarkdown
-	if p.AppName != "" {
-		if obj, oErr := e.Store.GetAppObjective(ctx, p.RepoName, p.AppName); oErr == nil {
-			objSnap = FormatObjectiveContext(obj)
-			prompt = objSnap + "\n---\n" + p.BodyMarkdown
+	if matchedObj != nil {
+		objSnap = FormatObjectiveContext(*matchedObj)
+		prompt = objSnap + "\n---\n" + p.BodyMarkdown
+	}
+	taskID := ""
+	if p.GitHubNumber > 0 {
+		taskID = fmt.Sprintf("GH-%d", p.GitHubNumber)
+		if e.Tasks != nil {
+			if _, tErr := e.Tasks.GetTask(ctx, taskID); tErr != nil {
+				_, _ = e.Tasks.CreateTask(ctx, tasks.Caller{UID: e.OwnerUID, Login: nonEmpty(actor, "operator")}, tasks.CreateTaskReq{
+					ID:                taskID,
+					Repo:              p.RepoName,
+					Title:             p.Title,
+					SpecMarkdown:      prompt,
+					Priority:          1,
+					Labels:            labels,
+					ScopePaths:        scopePaths,
+					GitHubIssueNumber: p.GitHubNumber,
+					GitHubIssueURL:    p.GitHubURL,
+				})
+			}
 		}
 	}
-	job, err := e.Store.EnqueueWorkerJob(ctx, store.WorkerJob{
-		RepoName:          p.RepoName,
-		TaskID:            fmt.Sprintf("GH-%d", p.GitHubNumber),
-		GitHubIssueNumber: p.GitHubNumber,
-		AppName:           p.AppName,
-		Workstream:        nonEmpty(p.Workstream, "product"),
-		Title:             p.Title,
-		Prompt:            prompt,
-		ScopePaths:        scopePaths,
-		Status:            "queued",
-	})
-	if err != nil {
-		return p, nil, nil, err
+
+	// Idempotent pickup: reuse an already queued/leased/running worker job for this issue/title.
+	var job store.WorkerJob
+	if existingJobs, jErr := e.Store.ListWorkerJobs(ctx, "", 120); jErr == nil {
+		for _, ej := range existingJobs {
+			if ej.RepoName != p.RepoName {
+				continue
+			}
+			if ej.Status != "queued" && ej.Status != "leased" && ej.Status != "running" {
+				continue
+			}
+			if (p.GitHubNumber > 0 && ej.GitHubIssueNumber == p.GitHubNumber) ||
+				strings.EqualFold(strings.TrimSpace(ej.Title), p.Title) {
+				job = ej
+				break
+			}
+		}
+	}
+	if job.ID == "" {
+		var enqErr error
+		job, enqErr = e.Store.EnqueueWorkerJob(ctx, store.WorkerJob{
+			RepoName:          p.RepoName,
+			TaskID:            taskID,
+			GitHubIssueNumber: p.GitHubNumber,
+			AppName:           p.AppName,
+			Workstream:        nonEmpty(p.Workstream, "product"),
+			Title:             p.Title,
+			Prompt:            prompt,
+			ScopePaths:        scopePaths,
+			Status:            "queued",
+		})
+		if enqErr != nil {
+			return p, nil, nil, enqErr
+		}
+		_, _ = e.Store.RecordWatchdogEvent(ctx, store.WatchdogEvent{
+			Kind:     "factory_proposal_dispatched",
+			Severity: "info",
+			Repo:     p.RepoName,
+			Summary:  fmt.Sprintf("Dispatched %s proposal -> ai-ready (GH #%d, job %s): %s", nonEmpty(p.AppName, p.RepoName), p.GitHubNumber, job.ID, p.Title),
+		})
 	}
 	now := store.NowUTC()
 	var artifacts []store.DeliveryArtifact

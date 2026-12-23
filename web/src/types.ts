@@ -854,6 +854,10 @@ export interface PlannedTicketProposal {
   repo_name: string;
   app_name: string;
   workstream: string;
+  category?: 'growth_marketing' | 'product_improve' | 'product_prune' | 'engineering_ops' | string;
+  evolution_action?: 'distribute' | 'add' | 'improve' | 'simplify' | 'remove' | string;
+  execution_mode?: 'autonomous' | 'co_pilot' | string;
+  evidence?: string;
   phase?: string;
   pattern_kind?: string;
   trend_label?: string;
@@ -869,6 +873,25 @@ export interface PlannedTicketProposal {
   github_number?: number;
   github_url?: string;
   created: boolean;
+}
+
+export interface ProductToolAudit {
+  framework: string;
+  audience_kind: string;
+  route_count: number;
+  component_count: number;
+  source_file_count: number;
+  test_file_count: number;
+  has_demo_or_video: boolean;
+  has_growth_playbook: boolean;
+  has_social_meta: boolean;
+  has_sitemap_or_robots: boolean;
+  known_gaps?: string[];
+  unused_modules?: string[];
+  unused_dependencies?: string[];
+  oversized_files?: string[];
+  deprecated_files?: string[];
+  todo_count: number;
 }
 
 export interface UsageMetricSnapshot {
@@ -937,6 +960,7 @@ export interface ProductUsageEvolution {
   improving_metrics_count: number;
   regressing_count: number;
   uninstrumented_count: number;
+  tool_audit?: ProductToolAudit;
   metric_trends: UsageMetricTrend[];
   patterns: UsagePatternInsight[];
   recent_observations: UsageMetricSnapshot[];
