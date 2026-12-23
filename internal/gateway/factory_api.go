@@ -679,7 +679,8 @@ func (s *Server) handleListWorkers(w http.ResponseWriter, r *http.Request, _ aut
 func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
 	var body struct {
 		store.WorkerNode
-		ReclaimOrphans bool `json:"reclaim_orphans"`
+		ReclaimOrphans bool     `json:"reclaim_orphans"`
+		ActiveJobIDs   []string `json:"active_job_ids"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -707,6 +708,14 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request, _ 
 				Kind:     "worker_orphan_requeued",
 				Severity: "info",
 				Summary:  "Re-queued " + strconv.Itoa(n) + " orphaned job(s) after worker " + saved.ID + " restarted",
+			})
+		}
+	} else if body.ActiveJobIDs != nil {
+		if n, rErr := s.Store.ReconcileWorkerActiveJobs(r.Context(), saved.ID, body.ActiveJobIDs); rErr == nil && n > 0 {
+			_, _ = s.Store.RecordWatchdogEvent(r.Context(), store.WatchdogEvent{
+				Kind:     "worker_phantom_reconciled",
+				Severity: "warn",
+				Summary:  "Cleared " + strconv.Itoa(n) + " phantom running job(s) no longer active on worker " + saved.ID,
 			})
 		}
 	}

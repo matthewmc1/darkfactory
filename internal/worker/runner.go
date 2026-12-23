@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/matthewmc1/darkfactory/internal/harness"
@@ -210,9 +211,17 @@ func (r *Runner) RegisterOrHeartbeat(ctx context.Context) error {
 func (r *Runner) register(ctx context.Context, reclaimOrphans bool) error {
 	host, _ := os.Hostname()
 	caps := r.DetectCapabilities(ctx)
+	activeIDs := []string{}
+	r.runningJobs.Range(func(k, _ any) bool {
+		if id, ok := k.(string); ok && id != "" {
+			activeIDs = append(activeIDs, id)
+		}
+		return true
+	})
 	payload := struct {
 		store.WorkerNode
-		ReclaimOrphans bool `json:"reclaim_orphans,omitempty"`
+		ReclaimOrphans bool     `json:"reclaim_orphans,omitempty"`
+		ActiveJobIDs   []string `json:"active_job_ids"`
 	}{
 		WorkerNode: store.WorkerNode{
 			ID:           r.Cfg.WorkerID,
@@ -225,6 +234,7 @@ func (r *Runner) register(ctx context.Context, reclaimOrphans bool) error {
 			Status:       "online",
 		},
 		ReclaimOrphans: reclaimOrphans,
+		ActiveJobIDs:   activeIDs,
 	}
 	return r.postJSON(ctx, "/api/v1/workers/register", payload, nil)
 }
@@ -455,7 +465,7 @@ func (r *Runner) reportJob(ctx context.Context, jobID, status, runID string, prN
 }
 
 func (r *Runner) reportJobRich(ctx context.Context, jobID, status, runID, runner, branch string, prNum int, prURL, summary, execOut, verifyOut string) error {
-	return r.postJSON(ctx, "/api/v1/workers/jobs/"+jobID+"/complete", map[string]any{
+	payload := map[string]any{
 		"status":           status,
 		"run_id":           runID,
 		"runner":           runner,
@@ -465,7 +475,30 @@ func (r *Runner) reportJobRich(ctx context.Context, jobID, status, runID, runner
 		"result_summary":   summary,
 		"execution_output": tailText(execOut, 2500),
 		"verify_output":    tailText(verifyOut, 2500),
-	}, nil)
+	}
+	// Retry transient connection failures (e.g. brief Hub restart) so terminal job completions are never dropped.
+	attempts := 1
+	if status == "completed" || status == "failed" || status == "cancelled" {
+		attempts = 4
+	}
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		if i > 0 {
+			delay := time.Duration(1<<uint(i-1)) * time.Second
+			select {
+			case <-ctx.Done():
+				return lastErr
+			case <-time.After(delay):
+			}
+		}
+		if err := r.postJSON(ctx, "/api/v1/workers/jobs/"+jobID+"/complete", payload, nil); err != nil {
+			lastErr = err
+			continue
+		}
+		return nil
+	}
+	r.logf("reportJobRich(%s, %s) failed after %d attempt(s): %v", jobID, status, attempts, lastErr)
+	return lastErr
 }
 
 func (r *Runner) pickRunner(ctx context.Context, preferred string) string {
@@ -662,6 +695,15 @@ func runRepoVerification(ctx context.Context, wtPath, appName, jobID string, att
 	runCmd := func(dir, name string, args ...string) (string, error) {
 		cmd := exec.CommandContext(cmdCtx, name, args...)
 		cmd.Dir = dir
+		// Isolate verification in its own process group so timeouts kill all vitest/pytest descendants cleanly.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error {
+			if cmd.Process != nil {
+				return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
+			return nil
+		}
+		cmd.WaitDelay = 3 * time.Second
 		env := enrichedWorkerEnv()
 		if verifyDir != "" {
 			env = append(env, "LOGDIR="+verifyDir)
@@ -683,8 +725,11 @@ func runRepoVerification(ctx context.Context, wtPath, appName, jobID string, att
 		if err := cmd.Start(); err != nil {
 			return buf.String(), err
 		}
-		writeVerifyMeta(verifyDir, cmdLine, wtPath, cmd.Process.Pid, attempt, maxAttempts)
+		pgid := cmd.Process.Pid
+		writeVerifyMeta(verifyDir, cmdLine, wtPath, pgid, attempt, maxAttempts)
 		err := cmd.Wait()
+		// Reap any stray background workers left in this verification process group.
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		return buf.String(), err
 	}
 

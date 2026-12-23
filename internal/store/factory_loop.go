@@ -905,6 +905,52 @@ func (s *Store) CompleteWorkerJob(ctx context.Context, jobID, status, runID stri
 	return scanWorkerJob(row)
 }
 
+// ReconcileWorkerActiveJobs resolves any phantom leased/running jobs belonging to `workerID`
+// that are no longer reported in the worker's live `activeJobIDs` heartbeat (e.g. if a job
+// completion POST was lost during a brief Hub restart). A 20s grace window protects freshly
+// leased jobs still spinning up.
+func (s *Store) ReconcileWorkerActiveJobs(ctx context.Context, workerID string, activeJobIDs []string) (int, error) {
+	workerID = strings.TrimSpace(workerID)
+	if workerID == "" {
+		return 0, nil
+	}
+	activeSet := map[string]bool{}
+	for _, id := range activeJobIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			activeSet[id] = true
+		}
+	}
+	jobs, err := s.ListWorkerJobs(ctx, "", 100)
+	if err != nil {
+		return 0, err
+	}
+	now := time.Now().UTC()
+	nowStr := now.Format(time.RFC3339Nano)
+	reconciled := 0
+	for _, j := range jobs {
+		if j.WorkerID != workerID || (j.Status != "running" && j.Status != "leased") {
+			continue
+		}
+		if activeSet[j.ID] {
+			continue
+		}
+		if ts, pErr := time.Parse(time.RFC3339Nano, j.UpdatedAt); pErr == nil && now.Sub(ts) < 20*time.Second {
+			continue
+		}
+		if _, uErr := s.db.ExecContext(ctx, `
+			UPDATE worker_jobs
+			SET status = 'failed',
+			    completed_at = ?,
+			    result_summary = 'Worker no longer executing job (completion report missed during hub reconnect). Re-label ai-ready or retry to run again.',
+			    updated_at = ?
+			WHERE id = ? AND status IN ('leased', 'running')
+		`, nowStr, nowStr, j.ID); uErr == nil {
+			reconciled++
+		}
+	}
+	return reconciled, nil
+}
+
 // RequeueOrphanedWorkerJobs resets any leased/running jobs belonging to a worker that just restarted
 // with 0 active slots so restarts never leave tasks orphaned until the 45-minute sweep.
 func (s *Store) RequeueOrphanedWorkerJobs(ctx context.Context, workerID string) (int, error) {
