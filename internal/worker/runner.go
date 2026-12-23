@@ -93,6 +93,7 @@ func (CLIExecutor) Execute(ctx context.Context, workdir string, job store.Worker
 	defer cancel()
 	cmd := exec.CommandContext(cmdCtx, wrapped[0], wrapped[1:]...)
 	cmd.Dir = workdir
+	cmd.Env = enrichedWorkerEnv()
 	var out bytes.Buffer
 	logFile := openWorkerJobLog(job.ID)
 	if logFile != nil {
@@ -576,6 +577,45 @@ func cleanupWorktree(repoPath, wtPath string) {
 	_ = os.RemoveAll(wtPath)
 }
 
+func enrichedWorkerEnv() []string {
+	home, _ := os.UserHomeDir()
+	extra := []string{"/opt/homebrew/bin", "/usr/local/bin"}
+	if home != "" {
+		extra = append(extra,
+			filepath.Join(home, ".local", "bin"),
+			filepath.Join(home, ".cargo", "bin"),
+			filepath.Join(home, "go", "bin"),
+		)
+	}
+	curPath := os.Getenv("PATH")
+	seen := map[string]bool{}
+	var parts []string
+	for _, p := range append(extra, strings.Split(curPath, string(os.PathListSeparator))...) {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		parts = append(parts, p)
+	}
+	newPath := strings.Join(parts, string(os.PathListSeparator))
+	env := os.Environ()
+	out := make([]string, 0, len(env)+1)
+	replaced := false
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "PATH=") {
+			out = append(out, "PATH="+newPath)
+			replaced = true
+			continue
+		}
+		out = append(out, kv)
+	}
+	if !replaced {
+		out = append(out, "PATH="+newPath)
+	}
+	return out
+}
+
 func runRepoVerification(ctx context.Context, wtPath, appName, jobID string) (string, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
@@ -583,6 +623,7 @@ func runRepoVerification(ctx context.Context, wtPath, appName, jobID string) (st
 	runCmd := func(dir, name string, args ...string) (string, error) {
 		cmd := exec.CommandContext(cmdCtx, name, args...)
 		cmd.Dir = dir
+		cmd.Env = enrichedWorkerEnv()
 		var buf bytes.Buffer
 		logFile := openWorkerJobLog(jobID)
 		if logFile != nil {
