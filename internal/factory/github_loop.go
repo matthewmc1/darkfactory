@@ -516,9 +516,18 @@ func (e *Engine) Tick(ctx context.Context, repoFilter string) LoopTickReport {
 		if err != nil {
 			rep.Errors = append(rep.Errors, fmt.Sprintf("%s prs: %v", repo.Name, err))
 		} else {
+			// Cap fresh LLM adversarial reviews per background pass so a backlog of open PRs
+			// doesn't spawn a burst of heavy agent CLIs simultaneously on the host.
+			const maxFreshReviewsPerTick = 2
 			for _, pr := range prs {
 				if pr.Draft {
 					continue
+				}
+				if len(rep.PRsReviewed) >= maxFreshReviewsPerTick {
+					// Still skip unreviewed PRs until next pass, while continuing to evaluate already-reviewed ones.
+					if existing, err := e.Store.GetPRReviewByNumber(ctx, repo.Name, pr.Number); err != nil || existing.HeadSHA != pr.HeadSHA || existing.AIVerdict == "" || existing.AIVerdict == "pending" {
+						continue
+					}
 				}
 				e.processOpenPR(ctx, cfg, repo, pr, &rep)
 			}

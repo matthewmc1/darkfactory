@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -59,19 +60,82 @@ func (s *Server) registerOpsRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/ops/integrations/github/sync-all", s.withWriteAuth(s.handleSyncAllGitHubIssues))
 }
 
-func (s *Server) buildOpsStatus(ctx context.Context) OpsStatusResponse {
-	opsCfg, err := s.Store.GetFactoryOpsConfig(ctx)
-	if err != nil {
-		opsCfg = store.DefaultFactoryOpsConfig()
+const opsProbeCacheTTL = 60 * time.Second
+
+type opsProbeCache struct {
+	mu           sync.Mutex
+	fetchedAt    time.Time
+	hostTel      watchdog.HostTelemetry
+	integrations []watchdog.IntegrationStatus
+	probes       map[string]harness.HarnessAuthProbe
+}
+
+var opsProbeCaches sync.Map // map[*Server]*opsProbeCache
+
+func (s *Server) getOpsProbeCache() *opsProbeCache {
+	if v, ok := opsProbeCaches.Load(s); ok {
+		return v.(*opsProbeCache)
+	}
+	c := &opsProbeCache{probes: make(map[string]harness.HarnessAuthProbe)}
+	actual, _ := opsProbeCaches.LoadOrStore(s, c)
+	return actual.(*opsProbeCache)
+}
+
+func (s *Server) invalidateOpsProbeCache() {
+	c := s.getOpsProbeCache()
+	c.mu.Lock()
+	c.fetchedAt = time.Time{}
+	c.mu.Unlock()
+}
+
+func (s *Server) updateCachedRunnerProbe(runnerID string, probe harness.HarnessAuthProbe) {
+	c := s.getOpsProbeCache()
+	c.mu.Lock()
+	if c.probes == nil {
+		c.probes = make(map[string]harness.HarnessAuthProbe)
+	}
+	c.probes[runnerID] = probe
+	c.mu.Unlock()
+}
+
+func (s *Server) loadOpsProbes(ctx context.Context, opsCfg store.FactoryOpsConfig, rawLics []store.HarnessLicense, forceFresh bool) (watchdog.HostTelemetry, []watchdog.IntegrationStatus, map[string]harness.HarnessAuthProbe) {
+	c := s.getOpsProbeCache()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if !forceFresh && !c.fetchedAt.IsZero() && time.Since(c.fetchedAt) < opsProbeCacheTTL && len(c.probes) >= len(rawLics) {
+		probesCopy := make(map[string]harness.HarnessAuthProbe, len(c.probes))
+		for k, v := range c.probes {
+			probesCopy[k] = v
+		}
+		igsCopy := make([]watchdog.IntegrationStatus, len(c.integrations))
+		copy(igsCopy, c.integrations)
+		// Reflect latest live alert channel config without re-spawning external CLIs.
+		for i := range igsCopy {
+			if igsCopy[i].ID == "alerts" {
+				var activeCh []string
+				if strings.TrimSpace(opsCfg.NtfyTopic) != "" {
+					activeCh = append(activeCh, "ntfy.sh")
+				}
+				if strings.TrimSpace(opsCfg.SlackWebhookURL) != "" {
+					activeCh = append(activeCh, "Slack")
+				}
+				if opsCfg.MacOSNotifyEnabled && runtime.GOOS == "darwin" {
+					activeCh = append(activeCh, "macOS")
+				}
+				igsCopy[i].Connected = len(activeCh) > 0
+				igsCopy[i].Identity = strings.Join(activeCh, " · ")
+			}
+		}
+		return c.hostTel, igsCopy, probesCopy
 	}
 
-	rawLics, _ := s.Store.ListHarnessLicenses(ctx)
-	licStatuses := make([]HarnessLicenseStatus, len(rawLics))
 	var hostTel watchdog.HostTelemetry
 	var integrations []watchdog.IntegrationStatus
+	probes := make([]harness.HarnessAuthProbe, len(rawLics))
 
-	// Run host telemetry, integration probes, and all CLI auth probes concurrently so /api/v1/ops/status
-	// returns within a single subprocess timeout window (~3s worst case) instead of stacking linearly.
+	// Run host telemetry, integration probes, and all CLI auth probes concurrently so a cold refresh
+	// completes in a single subprocess timeout window (~2.5s worst case) and is then cached for 60s.
 	var probeWG sync.WaitGroup
 	probeWG.Add(2)
 	go func() {
@@ -92,13 +156,45 @@ func (s *Server) buildOpsStatus(ctx context.Context) OpsStatusResponse {
 		probeWG.Add(1)
 		go func(idx int, lic store.HarnessLicense) {
 			defer probeWG.Done()
-			licStatuses[idx] = HarnessLicenseStatus{
-				HarnessLicense: lic,
-				Probe:          harness.ProbeHarnessAuth(ctx, lic.RunnerID, lic.CustomBinary),
-			}
+			probes[idx] = harness.ProbeHarnessAuth(ctx, lic.RunnerID, lic.CustomBinary)
 		}(i, l)
 	}
 	probeWG.Wait()
+
+	probeMap := make(map[string]harness.HarnessAuthProbe, len(rawLics))
+	for i, l := range rawLics {
+		probeMap[l.RunnerID] = probes[i]
+	}
+	c.hostTel = hostTel
+	c.integrations = make([]watchdog.IntegrationStatus, len(integrations))
+	copy(c.integrations, integrations)
+	c.probes = make(map[string]harness.HarnessAuthProbe, len(probeMap))
+	for k, v := range probeMap {
+		c.probes[k] = v
+	}
+	c.fetchedAt = time.Now()
+	return hostTel, integrations, probeMap
+}
+
+func (s *Server) buildOpsStatus(ctx context.Context) OpsStatusResponse {
+	return s.buildOpsStatusFresh(ctx, false)
+}
+
+func (s *Server) buildOpsStatusFresh(ctx context.Context, forceFresh bool) OpsStatusResponse {
+	opsCfg, err := s.Store.GetFactoryOpsConfig(ctx)
+	if err != nil {
+		opsCfg = store.DefaultFactoryOpsConfig()
+	}
+
+	rawLics, _ := s.Store.ListHarnessLicenses(ctx)
+	hostTel, integrations, probeMap := s.loadOpsProbes(ctx, opsCfg, rawLics, forceFresh)
+	licStatuses := make([]HarnessLicenseStatus, len(rawLics))
+	for i, l := range rawLics {
+		licStatuses[i] = HarnessLicenseStatus{
+			HarnessLicense: l,
+			Probe:          probeMap[l.RunnerID],
+		}
+	}
 
 	activeRuns := 0
 	blockedRuns := 0
@@ -288,7 +384,8 @@ func (s *Server) buildOpsStatus(ctx context.Context) OpsStatusResponse {
 }
 
 func (s *Server) handleOpsStatus(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
-	writeJSON(w, http.StatusOK, s.buildOpsStatus(r.Context()))
+	fresh := r.URL.Query().Get("fresh") == "1" || r.URL.Query().Get("fresh") == "true"
+	writeJSON(w, http.StatusOK, s.buildOpsStatusFresh(r.Context(), fresh))
 }
 
 func (s *Server) handleUpdateOpsConfig(w http.ResponseWriter, r *http.Request, p auth.Principal) {
@@ -441,6 +538,7 @@ func (s *Server) handleUpdateHarnessLicense(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	probe := harness.ProbeHarnessAuth(r.Context(), cur.RunnerID, cur.CustomBinary)
+	s.updateCachedRunnerProbe(cur.RunnerID, probe)
 	_, _ = s.Store.RecordWatchdogEvent(r.Context(), store.WatchdogEvent{
 		Kind:     "license_check",
 		Severity: "info",
@@ -464,6 +562,7 @@ func (s *Server) handleVerifyHarnessLicense(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	probe := harness.ProbeHarnessAuth(r.Context(), cur.RunnerID, cur.CustomBinary)
+	s.updateCachedRunnerProbe(cur.RunnerID, probe)
 	sev := "info"
 	if !probe.Installed || !probe.Authenticated {
 		sev = "warn"
@@ -477,11 +576,12 @@ func (s *Server) handleVerifyHarnessLicense(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleTriggerWatchdogTick(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	s.invalidateOpsProbeCache()
 	if s.LocalBroker == nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":      true,
 			"message": "Remote broker runs its own per-UID supervisor loop every 15s.",
-			"status":  s.buildOpsStatus(r.Context()),
+			"status":  s.buildOpsStatusFresh(r.Context(), true),
 		})
 		return
 	}
@@ -489,7 +589,7 @@ func (s *Server) handleTriggerWatchdogTick(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"report": rep,
-		"status": s.buildOpsStatus(r.Context()),
+		"status": s.buildOpsStatusFresh(r.Context(), true),
 	})
 }
 

@@ -58,40 +58,90 @@ export function App() {
   const [wsConnected, setWsConnected] = useState(false);
   const [pushState, setPushState] = useState<'idle' | 'enabled' | 'unsupported'>('idle');
   const lastEventIdRef = useRef<number>(0);
+  const lastSlowFetchRef = useRef<number>(0);
+  const wsDebounceRef = useRef<number | null>(null);
 
-  const refreshAll = useCallback(async () => {
+  const refreshFast = useCallback(async () => {
     try {
-      const [meData, projectsData, catalogData, runsData, approvalsData, locksData, svcData, opsData, factoryData] =
-        await Promise.all([
-          api.me(),
-          api.listProjects().catch(() => [] as FactoryProject[]),
-          api.listHarnesses().catch(() => null),
-          api.listRuns().catch(() => [] as Run[]),
-          api.listApprovals(false).catch(() => [] as Approval[]),
-          api.listScopeLocks().catch(() => [] as ScopeLock[]),
-          api.listServices(false).catch(() => [] as ServiceStatus[]),
-          api.getOpsStatus().catch(() => null),
-          api.getFactoryStatus().catch(() => null),
-        ]);
+      const [meData, runsData, approvalsData, locksData, factoryData] = await Promise.all([
+        api.me(),
+        api.listRuns().catch(() => [] as Run[]),
+        api.listApprovals(false).catch(() => [] as Approval[]),
+        api.listScopeLocks().catch(() => [] as ScopeLock[]),
+        api.getFactoryStatus().catch(() => null),
+      ]);
       setMe(meData);
-      setProjects(projectsData);
-      if (catalogData) setCatalog(catalogData);
       setRuns(runsData);
       setApprovals(approvalsData);
       setLocks(locksData);
-      setServices(svcData);
-      if (opsData) setOpsStatus(opsData);
       if (factoryData) setFactoryStatus(factoryData);
     } catch {
       // Specific view notices surface interactive errors.
     }
   }, []);
 
+  const refreshSlow = useCallback(async () => {
+    lastSlowFetchRef.current = Date.now();
+    try {
+      const [projectsData, svcData, opsData] = await Promise.all([
+        api.listProjects().catch(() => [] as FactoryProject[]),
+        api.listServices(false).catch(() => [] as ServiceStatus[]),
+        api.getOpsStatus().catch(() => null),
+      ]);
+      setProjects(projectsData);
+      setServices(svcData);
+      if (opsData) setOpsStatus(opsData);
+    } catch {
+      // Specific view notices surface interactive errors.
+    }
+  }, []);
+
+  const refreshAll = useCallback(async () => {
+    await Promise.all([refreshFast(), refreshSlow()]);
+  }, [refreshFast, refreshSlow]);
+
+  // Load static harness catalog once on mount; poll fast/slow slices gently and pause while tab is hidden.
   useEffect(() => {
+    void api
+      .listHarnesses()
+      .then((c) => {
+        if (c) setCatalog(c);
+      })
+      .catch(() => null);
     void refreshAll();
-    const timer = window.setInterval(() => void refreshAll(), 15000);
-    return () => window.clearInterval(timer);
-  }, [refreshAll]);
+
+    const fastTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshFast();
+      }
+    }, 30000);
+    const slowTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshSlow();
+      }
+    }, 90000);
+    const onVisChange = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshFast();
+        if (Date.now() - lastSlowFetchRef.current > 45000) {
+          void refreshSlow();
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => {
+      window.clearInterval(fastTimer);
+      window.clearInterval(slowTimer);
+      document.removeEventListener('visibilitychange', onVisChange);
+    };
+  }, [refreshAll, refreshFast, refreshSlow]);
+
+  // Refresh slow telemetry when switching to Ops/Apps/Fleet if older than 30s.
+  useEffect(() => {
+    if ((tab === 'ops' || tab === 'apps' || tab === 'fleet') && Date.now() - lastSlowFetchRef.current > 30000) {
+      void refreshSlow();
+    }
+  }, [tab, refreshSlow]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -121,7 +171,14 @@ export function App() {
           if (parsed.id && parsed.id > lastEventIdRef.current) {
             lastEventIdRef.current = parsed.id;
           }
-          void refreshAll();
+          // Debounce bursts of WebSocket control events and refresh only lightweight live endpoints.
+          if (wsDebounceRef.current !== null) window.clearTimeout(wsDebounceRef.current);
+          wsDebounceRef.current = window.setTimeout(() => {
+            wsDebounceRef.current = null;
+            if (document.visibilityState !== 'hidden') {
+              void refreshFast();
+            }
+          }, 750);
         } catch {
           // ignore keepalive frames
         }
@@ -129,7 +186,7 @@ export function App() {
       ws.onclose = () => {
         setWsConnected(false);
         if (active) {
-          reconnectTimer = window.setTimeout(connect, 2500);
+          reconnectTimer = window.setTimeout(connect, 5000);
         }
       };
     };
@@ -138,9 +195,10 @@ export function App() {
     return () => {
       active = false;
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (wsDebounceRef.current !== null) window.clearTimeout(wsDebounceRef.current);
       ws?.close();
     };
-  }, [refreshAll]);
+  }, [refreshFast]);
 
   const readOnly = me?.principal.role === 'share_viewer';
   const diskLow = me ? me.disk_free_gb <= me.disk_warn_gb : false;

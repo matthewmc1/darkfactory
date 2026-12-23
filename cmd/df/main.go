@@ -486,7 +486,7 @@ func cmdDev(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	localBrk.StartSupervisor(ctx, 20*time.Second)
+	localBrk.StartSupervisor(ctx, 30*time.Second)
 	factoryEng.StartLoop(ctx)
 
 	httpSrv := &http.Server{Addr: *listen, Handler: srv.Handler()}
