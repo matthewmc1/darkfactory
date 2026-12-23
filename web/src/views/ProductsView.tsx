@@ -530,8 +530,82 @@ export function ProductsView({
                   </div>
                   <p className="mt-0.5 text-[11px] text-[#57554e]">{p.expected_impact}</p>
                 </div>
-                <span className="shrink-0 whitespace-nowrap rounded-full bg-[#fef4e5] px-2.5 py-0.5 text-[10px] font-semibold text-[#9a5504]">
-                  {p.created ? `Created #${p.github_number}` : `${p.predicted_risk} risk`}
+                {p.created ? (
+                  <span className="shrink-0 whitespace-nowrap rounded-full bg-[#e7f4ee] px-2.5 py-0.5 text-[10px] font-semibold text-[#0e6b44]">
+                    Created #{p.github_number}
+                  </span>
+                ) : !readOnly ? (
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() =>
+                        void runAction(`p-nh-${i}`, async () => {
+                          const r = await api.dispatchPlannerProposal(p, false);
+                          setProposals((prev) => prev.map((x, idx) => (idx === i ? r.proposal : x)));
+                          return `Added #${r.proposal.github_number} to backlog.`;
+                        })
+                      }
+                      className="rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-2 py-1 text-[10px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110]"
+                    >
+                      Backlog
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() =>
+                        void runAction(`p-air-${i}`, async () => {
+                          const r = await api.dispatchPlannerProposal(p, true);
+                          setProposals((prev) => prev.map((x, idx) => (idx === i ? r.proposal : x)));
+                          return `Queued autonomous build #${r.proposal.github_number}${r.job ? ` (${r.job.id})` : ''}.`;
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg bg-[#0e6b44] px-2 py-1 text-[10px] font-medium text-white hover:opacity-90"
+                    >
+                      Build Now
+                      <ArrowRight className="h-2.5 w-2.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <span className="shrink-0 whitespace-nowrap rounded-full bg-[#fef4e5] px-2.5 py-0.5 text-[10px] font-semibold text-[#9a5504]">
+                    {p.predicted_risk} risk
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Live Active Autonomous Builds Banner (shows picked-up ai-ready tickets immediately on Home!) */}
+      {activeJobs.length > 0 && (
+        <section className="rounded-2xl border border-[#b7e2cd] bg-[#e7f4ee]/45 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-semibold text-[#0e6b44]">
+              Autonomous Fleet Working Now ({activeJobs.length})
+            </div>
+            <button
+              type="button"
+              onClick={onOpenReview}
+              className="text-[11px] font-medium text-[#0e6b44] underline hover:text-[#111110]"
+            >
+              View Review &amp; Queue →
+            </button>
+          </div>
+          <div className="mt-2 space-y-1.5">
+            {activeJobs.slice(0, 3).map((j) => (
+              <div key={j.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#b7e2cd] bg-white px-3 py-2 text-xs">
+                <div className="min-w-0 flex-1">
+                  <span className="mr-1.5 rounded bg-[#f4f3ee] px-1.5 py-0.5 text-[10px] font-semibold text-[#111110]">
+                    {productDisplayName(j.app_name, objectives, j.repo_name)}
+                  </span>
+                  <span className="font-semibold text-[#111110]">
+                    {j.github_issue_number ? `#${j.github_issue_number} · ` : ''}{j.title}
+                  </span>
+                  {j.result_summary && <span className="ml-2 text-[11px] text-[#57554e]">— {j.result_summary}</span>}
+                </div>
+                <span className="shrink-0 whitespace-nowrap rounded-full bg-[#e7f4ee] px-2 py-0.5 text-[10px] font-semibold uppercase text-[#0e6b44]">
+                  {j.status}
                 </span>
               </div>
             ))}

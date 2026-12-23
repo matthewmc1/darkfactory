@@ -893,6 +893,49 @@ func (s *Store) CompleteWorkerJob(ctx context.Context, jobID, status, runID stri
 	return scanWorkerJob(row)
 }
 
+// RequeueOrphanedWorkerJobs resets any leased/running jobs belonging to a worker that just restarted
+// with 0 active slots so restarts never leave tasks orphaned until the 45-minute sweep.
+func (s *Store) RequeueOrphanedWorkerJobs(ctx context.Context, workerID string) (int, error) {
+	if strings.TrimSpace(workerID) == "" {
+		return 0, nil
+	}
+	now := NowUTC()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE worker_jobs
+		SET status = 'queued',
+		    worker_id = '',
+		    leased_at = '',
+		    result_summary = 'Re-queued automatically after worker restart',
+		    updated_at = ?
+		WHERE worker_id = ? AND status IN ('leased', 'running')
+	`, now, strings.TrimSpace(workerID))
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+// RequeueWorkerJob manually resets a stuck or failed job back to `queued` for immediate pickup.
+func (s *Store) RequeueWorkerJob(ctx context.Context, jobID string) (WorkerJob, error) {
+	now := NowUTC()
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE worker_jobs
+		SET status = 'queued',
+		    worker_id = '',
+		    leased_at = '',
+		    completed_at = '',
+		    result_summary = 'Re-queued for autonomous pickup',
+		    updated_at = ?
+		WHERE id = ?
+	`, now, strings.TrimSpace(jobID))
+	if err != nil {
+		return WorkerJob{}, err
+	}
+	row := s.db.QueryRowContext(ctx, workerJobSelect+` WHERE id = ?`, strings.TrimSpace(jobID))
+	return scanWorkerJob(row)
+}
+
 func (s *Store) ListWorkerJobs(ctx context.Context, status string, limit int) ([]WorkerJob, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50

@@ -208,14 +208,44 @@ export function AutopilotView({
             {activeJobs.map((j) => (
               <div key={j.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs">
                 <div className="min-w-0 flex-1">
-                  <span className="mr-1.5 rounded bg-[#f4f3ee] px-1.5 py-0.5 text-[10px] font-semibold text-[#111110]">
-                    {productDisplayName(j.app_name, objectives, j.repo_name)}
-                  </span>
-                  <span className="font-medium text-[#111110]">{j.title}</span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="rounded bg-[#f4f3ee] px-1.5 py-0.5 text-[10px] font-semibold text-[#111110]">
+                      {productDisplayName(j.app_name, objectives, j.repo_name)}
+                    </span>
+                    {j.github_issue_number ? (
+                      <a
+                        href={`https://github.com/${j.repo_name}/issues/${j.github_issue_number}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="font-mono-code text-[11px] text-[#8a877f] hover:text-[#111110]"
+                      >
+                        #{j.github_issue_number}
+                      </a>
+                    ) : null}
+                    <span className="font-medium text-[#111110]">{j.title}</span>
+                  </div>
+                  {j.result_summary && <div className="mt-0.5 text-[11px] text-[#57554e]">{j.result_summary}</div>}
                 </div>
-                <span className="whitespace-nowrap rounded-full bg-[#e7f4ee] px-2.5 py-0.5 text-[10px] font-semibold text-[#0e6b44]">
-                  {j.status}
-                </span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <span className="whitespace-nowrap rounded-full bg-[#e7f4ee] px-2.5 py-0.5 text-[10px] font-semibold text-[#0e6b44]">
+                    {j.status}
+                  </span>
+                  {!readOnly && j.status === 'failed' && (
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() =>
+                        void runAction(`rq-${j.id}`, async () => {
+                          await api.requeueWorkerJob(j.id);
+                          return `Re-queued job ${j.id} for immediate worker pickup.`;
+                        })
+                      }
+                      className="rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-2 py-0.5 text-[10px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110]"
+                    >
+                      Retry
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
             {realRuns.map((r) => (

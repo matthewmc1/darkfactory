@@ -605,10 +605,26 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ repo: repo || '' }),
     }),
-  runObjectivePlanner: (repo?: string, createGitHub = false) =>
+  runObjectivePlanner: (repo?: string, createGitHub = false, app?: string) =>
     request<{ ok: boolean; proposals: PlannedTicketProposal[]; status: FactoryStatusResponse }>(
       '/api/v1/factory/planner/run',
-      { method: 'POST', body: JSON.stringify({ repo: repo || '', create_github: createGitHub }) },
+      { method: 'POST', body: JSON.stringify({ repo: repo || '', app: app || '', create_github: createGitHub }) },
+    ),
+  dispatchPlannerProposal: (proposal: PlannedTicketProposal, aiReady: boolean) =>
+    request<{
+      ok: boolean;
+      proposal: PlannedTicketProposal;
+      job?: WorkerJob;
+      session?: AutomationSession;
+      status: FactoryStatusResponse;
+    }>('/api/v1/factory/planner/dispatch', {
+      method: 'POST',
+      body: JSON.stringify({ proposal, ai_ready: aiReady }),
+    }),
+  requeueWorkerJob: (jobId: string) =>
+    request<{ ok: boolean; job: WorkerJob; status: FactoryStatusResponse }>(
+      `/api/v1/workers/jobs/${encodeURIComponent(jobId)}/requeue`,
+      { method: 'POST', body: JSON.stringify({}) },
     ),
   simulateGCPIncident: (serviceName: string, title: string, severity = 'P1') =>
     request<{ ok: boolean; incident: SREIncident }>('/api/v1/sre/webhooks/gcp', {
