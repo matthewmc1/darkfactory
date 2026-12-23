@@ -977,12 +977,18 @@ export interface AuditFinding {
   severity: 'low' | 'medium' | 'high' | 'critical' | string;
   title: string;
   detail: string;
+  evidence?: string;
+  recommendation?: string;
+  expected_impact?: string;
+  action_steps?: string[];
   workstream: string;
   recommended_ticket_title: string;
   scope_paths: string[];
   ticket_created?: boolean;
   github_issue_number?: number;
   github_issue_url?: string;
+  workflow_state?: 'open' | 'needs_human' | 'ai_ready' | 'building' | 'delivered' | string;
+  worker_job_id?: string;
   jira_key?: string;
 }
 

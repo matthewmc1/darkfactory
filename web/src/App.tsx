@@ -45,6 +45,7 @@ export type TabKey = NavTabKey;
 export function App() {
   const [tab, setTab] = useState<TabKey>('products');
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
+  const [selectedProductPillar, setSelectedProductPillar] = useState<string>('');
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [projectWizardOpen, setProjectWizardOpen] = useState(false);
   const [newRunModalOpen, setNewRunModalOpen] = useState(false);
@@ -276,8 +277,9 @@ export function App() {
     window.scrollTo?.({ top: 0 });
   };
 
-  const openProduct = (id: string) => {
+  const openProduct = (id: string, pillar = '') => {
     setSelectedProductId(id);
+    setSelectedProductPillar(pillar);
     window.scrollTo?.({ top: 0 });
   };
 
@@ -458,8 +460,12 @@ export function App() {
               <ProductDetailView
                 objective={selectedObjective}
                 factory={factoryStatus}
+                initialPillar={selectedProductPillar}
                 readOnly={Boolean(readOnly)}
-                onBack={() => setSelectedProductId(null)}
+                onBack={() => {
+                  setSelectedProductId(null);
+                  setSelectedProductPillar('');
+                }}
                 onRefresh={() => void refreshAll()}
               />
             ) : (

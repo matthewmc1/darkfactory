@@ -8,19 +8,25 @@ import (
 )
 
 // AuditFinding captures one concrete Performance, Security & Auth, Cost & Billing, or Goal-Gap finding
-// that can be promoted directly into a backlog ticket (`needs-human` or `ai-ready`).
+// with observed evidence, an actionable engineering recommendation, and full GitHub/worker lifecycle state.
 type AuditFinding struct {
 	ID                     string   `json:"id"`
 	Pillar                 string   `json:"pillar"`   // performance | security_auth | cost_billing | backlog_gap
 	Severity               string   `json:"severity"` // low | medium | high | critical
 	Title                  string   `json:"title"`
 	Detail                 string   `json:"detail"`
+	Evidence               string   `json:"evidence,omitempty"`
+	Recommendation         string   `json:"recommendation,omitempty"`
+	ExpectedImpact         string   `json:"expected_impact,omitempty"`
+	ActionSteps            []string `json:"action_steps,omitempty"`
 	Workstream             string   `json:"workstream"`
 	RecommendedTicketTitle string   `json:"recommended_ticket_title"`
 	ScopePaths             []string `json:"scope_paths"`
 	TicketCreated          bool     `json:"ticket_created,omitempty"`
 	GitHubIssueNumber      int      `json:"github_issue_number,omitempty"`
 	GitHubIssueURL         string   `json:"github_issue_url,omitempty"`
+	WorkflowState          string   `json:"workflow_state,omitempty"` // open | needs_human | ai_ready | building | delivered
+	WorkerJobID            string   `json:"worker_job_id,omitempty"`
 	JiraKey                string   `json:"jira_key,omitempty"`
 }
 

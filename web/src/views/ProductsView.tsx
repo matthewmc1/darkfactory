@@ -46,7 +46,7 @@ interface Props {
   runs: Run[];
   readOnly: boolean;
   onRefresh: () => void;
-  onSelectProduct: (objectiveId: string) => void;
+  onSelectProduct: (objectiveId: string, pillar?: string) => void;
   onOpenReview: () => void;
   onNewProject: () => void;
 }
@@ -81,6 +81,7 @@ export function ProductsView({
   const [notice, setNotice] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [proposals, setProposals] = useState<PlannedTicketProposal[]>([]);
+  const [challengePillar, setChallengePillar] = useState<string>('');
 
   const realProjects = projects.filter((p) => !p.name.startsWith('org/'));
   const objectives = factory?.objectives ?? [];
@@ -128,13 +129,13 @@ export function ProductsView({
     });
   };
 
-  // Deduplicated, highest-leverage cross-portfolio challenges (dedupe identical fleet-wide cost warnings once).
+  // Deduplicated, highest-leverage cross-portfolio recommendations (keep needs_human GH issues visible so users can click Pick Up Now).
   const fleetChallenges: FleetChallengeItem[] = [];
   const seenGlobalTitles = new Set<string>();
   const sevRank: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
   for (const a of audits) {
     for (const f of a.findings ?? []) {
-      if (f.ticket_created) continue;
+      if (f.workflow_state === 'delivered' || f.workflow_state === 'building' || f.workflow_state === 'ai_ready') continue;
       if (f.pillar === 'cost_billing' && seenGlobalTitles.has(f.title)) continue;
       if (f.pillar === 'cost_billing') seenGlobalTitles.add(f.title);
       fleetChallenges.push({
@@ -259,16 +260,22 @@ export function ProductsView({
             </div>
           )}
 
-          {/* Compact 4-Pillar Health Meter (4 clean mini bars, zero nested box clutter) */}
+          {/* Compact 4-Pillar Health Meter — click any pillar to open that product's Audit Reviews filtered to it! */}
           {audit && (
             <div className="mt-3.5 grid grid-cols-4 gap-2">
               {[
-                { label: 'Perf', score: audit.performance_score, tip: audit.performance_summary },
-                { label: 'Security', score: audit.security_auth_score, tip: audit.security_auth_summary },
-                { label: 'Cost', score: audit.cost_billing_score, tip: audit.cost_billing_summary },
-                { label: 'Goals', score: audit.goal_alignment_score, tip: audit.goal_alignment_summary },
+                { key: 'performance', label: 'Perf', score: audit.performance_score, tip: audit.performance_summary },
+                { key: 'security_auth', label: 'Security', score: audit.security_auth_score, tip: audit.security_auth_summary },
+                { key: 'cost_billing', label: 'Cost', score: audit.cost_billing_score, tip: audit.cost_billing_summary },
+                { key: 'backlog_gap', label: 'Goals', score: audit.goal_alignment_score, tip: audit.goal_alignment_summary },
               ].map((p) => (
-                <div key={p.label} title={p.tip} className="min-w-0">
+                <button
+                  key={p.label}
+                  type="button"
+                  onClick={() => onSelectProduct(obj.id, p.key)}
+                  title={`${p.tip} — Click to inspect ${p.label} audit recommendations`}
+                  className="min-w-0 rounded-md p-1 -m-1 text-left transition hover:bg-[#f4f3ee]"
+                >
                   <div className="flex items-center justify-between text-[10px]">
                     <span className="truncate text-[#8a877f]">{p.label}</span>
                     <span className={`font-semibold tabular-nums ${scoreTextTone(p.score)}`}>{p.score}</span>
@@ -276,7 +283,7 @@ export function ProductsView({
                   <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-[#efede7]">
                     <div className={`h-full rounded-full ${scoreBarTone(p.score)}`} style={{ width: `${p.score}%` }} />
                   </div>
-                </div>
+                </button>
               ))}
             </div>
           )}
@@ -633,97 +640,151 @@ export function ProductsView({
         </div>
       )}
 
-      {/* Cross-Portfolio Challenges & Opportunities (Application-Driven Fleet Pulse) */}
+      {/* Cross-Portfolio Actionable Audit Recommendations (Filterable by Performance, Security, Cost, Goals) */}
       {fleetChallenges.length > 0 && (
         <section className="rounded-2xl border border-[#e5e3dc] bg-white p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h2 className="flex items-center gap-2 text-sm font-semibold text-[#111110]">
                 <Zap className="h-4 w-4 text-[#d9481e]" />
-                Top Fleet Challenges &amp; Opportunities ({fleetChallenges.length})
+                Actionable Audit Recommendations ({fleetChallenges.length})
               </h2>
               <p className="mt-0.5 text-xs text-[#57554e]">
-                Highest-impact Performance, Security, Cost, and Goal gaps identified across your products.
+                Create a GitHub issue for review or pick up directly as <code className="rounded bg-[#f4f3ee] px-1 text-[11px]">ai-ready</code> to dispatch an autonomous PR.
               </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  ['', 'All', fleetChallenges.length],
+                  ['performance', 'Performance', fleetChallenges.filter((c) => c.finding.pillar === 'performance').length],
+                  ['security_auth', 'Security', fleetChallenges.filter((c) => c.finding.pillar === 'security_auth').length],
+                  ['cost_billing', 'Cost', fleetChallenges.filter((c) => c.finding.pillar === 'cost_billing').length],
+                  ['backlog_gap', 'Goals', fleetChallenges.filter((c) => c.finding.pillar === 'backlog_gap').length],
+                ] as const
+              ).map(([key, label, count]) => (
+                <button
+                  key={key || 'all'}
+                  type="button"
+                  onClick={() => setChallengePillar(key)}
+                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                    challengePillar === key
+                      ? 'bg-[#111110] text-white'
+                      : 'border border-[#e5e3dc] bg-[#faf9f6] text-[#57554e] hover:border-[#111110] hover:text-[#111110]'
+                  }`}
+                >
+                  {label}
+                  <span className={`tabular-nums text-[10px] ${challengePillar === key ? 'text-[#d4d1c7]' : 'text-[#8a877f]'}`}>
+                    {count}
+                  </span>
+                </button>
+              ))}
             </div>
           </div>
 
           <div className="mt-3 divide-y divide-[#efede7]">
-            {fleetChallenges.slice(0, 6).map((item) => {
-              const f = item.finding;
-              return (
-                <div
-                  key={`${item.repoName}-${item.appName}-${f.id}`}
-                  className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-1 last:pb-0"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="rounded-md bg-[#f4f3ee] px-2 py-0.5 text-[10px] font-semibold text-[#111110]">
-                        {item.productName}
-                      </span>
-                      <span className="rounded-md border border-[#e5e3dc] bg-white px-1.5 py-0.5 text-[10px] font-medium text-[#57554e]">
-                        {PILLAR_LABELS[f.pillar] || f.pillar}
-                      </span>
-                      <span
-                        className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
-                          f.severity === 'high' || f.severity === 'critical'
-                            ? 'bg-[#fdeceb] text-[#b42318]'
-                            : 'bg-[#fef4e5] text-[#9a5504]'
-                        }`}
-                      >
-                        {f.severity}
-                      </span>
+            {fleetChallenges
+              .filter((item) => !challengePillar || item.finding.pillar === challengePillar)
+              .slice(0, 8)
+              .map((item) => {
+                const f = item.finding;
+                const hasIssue = Boolean(f.github_issue_number);
+                return (
+                  <div
+                    key={`${item.repoName}-${item.appName}-${f.id}`}
+                    className="flex flex-wrap items-start justify-between gap-3 py-3.5 first:pt-1 last:pb-0"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="rounded-md bg-[#f4f3ee] px-2 py-0.5 text-[10px] font-semibold text-[#111110]">
+                          {item.productName}
+                        </span>
+                        <span className="rounded-md border border-[#e5e3dc] bg-white px-1.5 py-0.5 text-[10px] font-medium text-[#57554e]">
+                          {PILLAR_LABELS[f.pillar] || f.pillar}
+                        </span>
+                        <span
+                          className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                            f.severity === 'high' || f.severity === 'critical'
+                              ? 'bg-[#fdeceb] text-[#b42318]'
+                              : 'bg-[#fef4e5] text-[#9a5504]'
+                          }`}
+                        >
+                          {f.severity}
+                        </span>
+                        {hasIssue && (
+                          <a
+                            href={f.github_issue_url || `https://github.com/${item.repoName}/issues/${f.github_issue_number}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 rounded-full bg-[#fef4e5] px-2 py-0.5 font-mono-code text-[10px] font-semibold text-[#9a5504] hover:underline"
+                          >
+                            GH #{f.github_issue_number} · needs-human
+                            <ExternalLink className="h-2.5 w-2.5" />
+                          </a>
+                        )}
+                      </div>
+                      <div className="mt-1 text-xs font-semibold text-[#111110]">{f.title}</div>
+                      <p className="mt-0.5 text-[11px] leading-relaxed text-[#57554e]">
+                        {f.recommendation || f.detail}
+                      </p>
+                      {(f.evidence || f.expected_impact) && (
+                        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px]">
+                          {f.evidence && <span className="font-mono-code text-[#8a877f]">{f.evidence}</span>}
+                          {f.expected_impact && <span className="font-medium text-[#0e6b44]">{f.expected_impact}</span>}
+                        </div>
+                      )}
                     </div>
-                    <div className="mt-1 text-xs font-semibold text-[#111110]">{f.title}</div>
-                    <p className="mt-0.5 text-[11px] text-[#57554e]">{f.detail}</p>
-                  </div>
 
-                  {!readOnly && (
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={busy !== null}
-                        onClick={() =>
-                          void runAction(`ch-nh-${item.repoName}-${item.appName}-${f.id}`, async () => {
-                            const r = await api.promoteAuditGap({
-                              repo_name: item.repoName,
-                              app_name: item.appName,
-                              finding_id: f.id,
-                              ai_ready: false,
-                            });
-                            return r.finding.github_issue_number
-                              ? `Added #${r.finding.github_issue_number} to backlog.`
-                              : `Added "${f.title}" to backlog.`;
-                          })
-                        }
-                        className="whitespace-nowrap rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-2.5 py-1.5 text-[11px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110] disabled:opacity-50"
-                      >
-                        Add to Backlog
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy !== null}
-                        onClick={() =>
-                          void runAction(`ch-air-${item.repoName}-${item.appName}-${f.id}`, async () => {
-                            const r = await api.promoteAuditGap({
-                              repo_name: item.repoName,
-                              app_name: item.appName,
-                              finding_id: f.id,
-                              ai_ready: true,
-                            });
-                            return `Queued autonomous build for "${f.title}"${r.job ? ` (${r.job.id})` : ''}.`;
-                          })
-                        }
-                        className="inline-flex whitespace-nowrap items-center gap-1 rounded-lg bg-[#0e6b44] px-2.5 py-1.5 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50"
-                      >
-                        Build Now
-                        <ArrowRight className="h-3 w-3" />
-                      </button>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+                    {!readOnly && (
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {!hasIssue && (
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() =>
+                              void runAction(`ch-nh-${item.repoName}-${item.appName}-${f.id}`, async () => {
+                                const r = await api.promoteAuditGap({
+                                  repo_name: item.repoName,
+                                  app_name: item.appName,
+                                  finding_id: f.id,
+                                  ai_ready: false,
+                                });
+                                return r.finding.github_issue_number
+                                  ? `Created GH #${r.finding.github_issue_number} (needs-human).`
+                                  : `Added "${f.title}" to backlog.`;
+                              })
+                            }
+                            className="whitespace-nowrap rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-2.5 py-1.5 text-[11px] font-medium text-[#111110] hover:border-[#111110] disabled:opacity-50"
+                          >
+                            Create GH Issue
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={busy !== null}
+                          onClick={() =>
+                            void runAction(`ch-air-${item.repoName}-${item.appName}-${f.id}`, async () => {
+                              const r = await api.promoteAuditGap({
+                                repo_name: item.repoName,
+                                app_name: item.appName,
+                                finding_id: f.id,
+                                ai_ready: true,
+                              });
+                              return hasIssue
+                                ? `Marked #${r.finding.github_issue_number} ai-ready & queued worker job${r.job ? ` (${r.job.id})` : ''}.`
+                                : `Created GH #${r.finding.github_issue_number || ''} as ai-ready & queued build${r.job ? ` (${r.job.id})` : ''}.`;
+                            })
+                          }
+                          className="inline-flex whitespace-nowrap items-center gap-1 rounded-lg bg-[#0e6b44] px-2.5 py-1.5 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+                        >
+                          {hasIssue ? 'Mark ai-ready & Pick Up' : 'Pick Up Now'}
+                          <ArrowRight className="h-3 w-3" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
           </div>
         </section>
       )}

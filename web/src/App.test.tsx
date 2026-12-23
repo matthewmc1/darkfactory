@@ -466,20 +466,23 @@ describe('darkfactory v0.15.0 Product-Builder Autonomous Studio (4 screens)', ()
   it('opens on Products Studio, drills into Product Detail, separates Maintenance PRs in Review, moves Jira -> ai-ready, and navigates Autopilot & Settings', async () => {
     render(<App />);
 
-    // 1. Default screen is Products Studio with humanized metric labels & Fleet Challenges.
+    // 1. Default screen is Products Studio with humanized metric labels & Actionable Audit Recommendations.
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: 'Products' })).toBeInTheDocument();
       expect(screen.getByRole('heading', { name: 'AstraSign' })).toBeInTheDocument();
       expect(screen.getByText('D7 Retention')).toBeInTheDocument();
-      expect(screen.getByText('Top Fleet Challenges & Opportunities (1)')).toBeInTheDocument();
+      expect(screen.getByText('Actionable Audit Recommendations (1)')).toBeInTheDocument();
     });
 
-    // 1b. Click Open Studio -> full Product Detail Studio view.
+    // 1b. Click Open Studio -> full Product Detail Studio view with Actionable Audit Reviews & 1-click actions.
     fireEvent.click(screen.getByRole('button', { name: /Open Studio/i }));
     await waitFor(() => {
       expect(screen.getByText('North Star & Product Goals')).toBeInTheDocument();
       expect(screen.getByText('24h Activation')).toBeInTheDocument();
       expect(screen.getByText('4-Pillar Product Health')).toBeInTheDocument();
+      expect(screen.getByText('Actionable Audit Reviews (1)')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Create GH Issue/i })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Pick Up Now \(ai-ready\)/i })).toBeInTheDocument();
     });
 
     // 2. Navigate to Review: Product Feature PR on top, Dependabot separated cleanly into Maintenance group.

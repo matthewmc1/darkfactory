@@ -42,6 +42,12 @@ func (e *Engine) RunPillarAudits(ctx context.Context, repoFilter string, createB
 	allPRs, _ := e.Store.ListPRReviews(ctx, "", "", 150)
 	allIncidents, _ := e.Store.ListSREIncidents(ctx, "", 100)
 	allIssues, _ := e.Store.ListProjectIssues(ctx, "")
+	allJobs, _ := e.Store.ListWorkerJobs(ctx, "", 200)
+	prevAudits, _ := e.Store.ListWorkstreamAudits(ctx, repoFilter)
+	prevAuditByKey := map[string]store.WorkstreamAudit{}
+	for _, pa := range prevAudits {
+		prevAuditByKey[store.AuditKey(pa.RepoName, pa.AppName)] = pa
+	}
 
 	objsByRepo := map[string][]store.AppObjective{}
 	for _, o := range objs {
@@ -85,6 +91,8 @@ func (e *Engine) RunPillarAudits(ctx context.Context, repoFilter string, createB
 		var appAudits []store.WorkstreamAudit
 		for _, obj := range repoObjs {
 			a := evaluateScopeAudit(repo, &obj, allPRs, allIncidents, allIssues, primarySubsProtected, now)
+			prev := prevAuditByKey[store.AuditKey(repo.Name, obj.AppName)]
+			a = reconcileAuditFindingsWithLiveState(a, &prev, allIssues, allJobs, allPRs)
 			if createBacklogTickets {
 				a = e.maybeCreateAuditTickets(ctx, repo, a, existingTitles, &rep, &sessionArtifacts)
 			}
@@ -114,6 +122,8 @@ func (e *Engine) RunPillarAudits(ctx context.Context, repoFilter string, createB
 			repoAudit.GoalAlignmentScore = sumGoal / n
 			repoAudit.OverallScore = weightedOverallScore(repoAudit)
 		}
+		prevRepo := prevAuditByKey[store.AuditKey(repo.Name, "")]
+		repoAudit = reconcileAuditFindingsWithLiveState(repoAudit, &prevRepo, allIssues, allJobs, allPRs)
 		if createBacklogTickets && len(appAudits) == 0 {
 			repoAudit = e.maybeCreateAuditTickets(ctx, repo, repoAudit, existingTitles, &rep, &sessionArtifacts)
 		}
@@ -238,8 +248,7 @@ func (e *Engine) PromoteAuditFinding(ctx context.Context, repoName, appName, fin
 	if appName != "" {
 		labels = append(labels, "app:"+appName)
 	}
-	body := fmt.Sprintf("## Pillar Audit Backlog Ticket (`%s`)\n\n- **Repository:** `%s`\n- **App Workspace:** `%s`\n- **Severity:** `%s`\n- **Scope Paths:** `%s`\n- **Promoted By:** `%s`\n\n### Finding\n%s\n",
-		f.Pillar, repoName, nonEmpty(appName, "repo-root"), f.Severity, strings.Join(f.ScopePaths, "`, `"), nonEmpty(actor, "operator"), f.Detail)
+	body := formatAuditFindingIssueBody(repoName, appName, *f, actor)
 
 	if f.GitHubIssueNumber == 0 && strings.Contains(repoName, "/") && !strings.HasPrefix(repoName, "org/") {
 		num, url, cErr := e.gh().CreateIssue(ctx, repoName, title, body, labels)
@@ -251,6 +260,14 @@ func (e *Engine) PromoteAuditFinding(ctx context.Context, repoName, appName, fin
 		f.GitHubIssueURL = url
 	} else if aiReady && f.GitHubIssueNumber > 0 {
 		_ = e.gh().EditIssueLabels(ctx, repoName, f.GitHubIssueNumber, []string{LabelAIReady}, []string{LabelNeedsHuman})
+	}
+	if f.GitHubIssueNumber > 0 || f.TicketCreated {
+		f.TicketCreated = true
+		if aiReady {
+			f.WorkflowState = "ai_ready"
+		} else if f.WorkflowState == "" || f.WorkflowState == "open" {
+			f.WorkflowState = "needs_human"
+		}
 	}
 
 	repoID := ""
@@ -271,9 +288,9 @@ func (e *Engine) PromoteAuditFinding(ctx context.Context, repoName, appName, fin
 			Labels:       labels,
 		})
 	}
-	_, _ = e.Store.UpsertWorkstreamAudit(ctx, *targetAudit)
 
 	if !aiReady {
+		_, _ = e.Store.UpsertWorkstreamAudit(ctx, *targetAudit)
 		return *f, nil, nil, nil
 	}
 
@@ -301,19 +318,46 @@ func (e *Engine) PromoteAuditFinding(ctx context.Context, repoName, appName, fin
 		}
 	}
 
-	job, err := e.Store.EnqueueWorkerJob(ctx, store.WorkerJob{
-		RepoName:          repoName,
-		GitHubIssueNumber: f.GitHubIssueNumber,
-		AppName:           appName,
-		Workstream:        nonEmpty(f.Workstream, "platform"),
-		Title:             title,
-		Prompt:            prompt,
-		ScopePaths:        scopePaths,
-		Status:            "queued",
-	})
-	if err != nil {
-		return *f, nil, nil, err
+	// Idempotent pickup: reuse any already-queued/running job for this exact issue instead of duplicating.
+	var job store.WorkerJob
+	existingJobs, _ := e.Store.ListWorkerJobs(ctx, "", 120)
+	for _, ej := range existingJobs {
+		if ej.RepoName != repoName {
+			continue
+		}
+		if ej.Status != "queued" && ej.Status != "leased" && ej.Status != "running" {
+			continue
+		}
+		if (f.GitHubIssueNumber > 0 && ej.GitHubIssueNumber == f.GitHubIssueNumber) ||
+			strings.EqualFold(strings.TrimSpace(ej.Title), strings.TrimSpace(title)) {
+			job = ej
+			break
+		}
 	}
+	if job.ID == "" {
+		var enqErr error
+		job, enqErr = e.Store.EnqueueWorkerJob(ctx, store.WorkerJob{
+			RepoName:          repoName,
+			GitHubIssueNumber: f.GitHubIssueNumber,
+			AppName:           appName,
+			Workstream:        nonEmpty(f.Workstream, "platform"),
+			Title:             title,
+			Prompt:            prompt,
+			ScopePaths:        scopePaths,
+			Status:            "queued",
+		})
+		if enqErr != nil {
+			return *f, nil, nil, enqErr
+		}
+	}
+	f.WorkerJobID = job.ID
+	if job.Status == "running" || job.Status == "leased" {
+		f.WorkflowState = "building"
+	} else {
+		f.WorkflowState = "ai_ready"
+	}
+	_, _ = e.Store.UpsertWorkstreamAudit(ctx, *targetAudit)
+
 	now := store.NowUTC()
 	var artifacts []store.DeliveryArtifact
 	if f.GitHubIssueURL != "" {
@@ -340,8 +384,8 @@ func (e *Engine) PromoteAuditFinding(ctx context.Context, repoName, appName, fin
 				TS:      now,
 				Stage:   "context_seeded",
 				Actor:   nonEmpty(actor, "operator"),
-				Summary: fmt.Sprintf("Promoted %s audit gap -> ai-ready (job %s)", f.Pillar, job.ID),
-				Detail:  f.Detail,
+				Summary: fmt.Sprintf("Promoted %s audit recommendation -> ai-ready (job %s)", f.Pillar, job.ID),
+				Detail:  nonEmpty(f.Recommendation, f.Detail),
 			},
 		},
 		DeliveryStatus:    "in_progress",
@@ -351,6 +395,228 @@ func (e *Engine) PromoteAuditFinding(ctx context.Context, repoName, appName, fin
 		StartedAt:         now,
 	})
 	return *f, &job, &sess, nil
+}
+
+func formatAuditFindingIssueBody(repoName, appName string, f store.AuditFinding, actor string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "## Actionable %s Audit Recommendation\n\n", humanizePillarName(f.Pillar))
+	fmt.Fprintf(&b, "- **Repository:** `%s`\n", repoName)
+	fmt.Fprintf(&b, "- **Product Workspace:** `%s`\n", nonEmpty(appName, "repo-root"))
+	fmt.Fprintf(&b, "- **Severity:** `%s`\n", f.Severity)
+	fmt.Fprintf(&b, "- **Workstream:** `%s`\n", nonEmpty(f.Workstream, "platform"))
+	if len(f.ScopePaths) > 0 {
+		fmt.Fprintf(&b, "- **Scope Paths:** `%s`\n", strings.Join(f.ScopePaths, "`, `"))
+	}
+	if actor != "" {
+		fmt.Fprintf(&b, "- **Created By:** `%s`\n", actor)
+	}
+	b.WriteString("\n### Summary\n")
+	b.WriteString(f.Detail + "\n")
+	if f.Evidence != "" {
+		b.WriteString("\n### Observed Evidence\n")
+		b.WriteString(f.Evidence + "\n")
+	}
+	if f.Recommendation != "" {
+		b.WriteString("\n### Recommended Fix\n")
+		b.WriteString(f.Recommendation + "\n")
+	}
+	if f.ExpectedImpact != "" {
+		b.WriteString("\n### Expected Impact\n")
+		b.WriteString(f.ExpectedImpact + "\n")
+	}
+	if len(f.ActionSteps) > 0 {
+		b.WriteString("\n### Implementation Checklist\n")
+		for _, step := range f.ActionSteps {
+			fmt.Fprintf(&b, "- [ ] %s\n", step)
+		}
+	}
+	b.WriteString("\n> Generated by darkfactory Product Audit Review. Label `ai-ready` (or click **Pick Up Now** in darkfactory) to dispatch an autonomous worker PR inside the declared scope paths.\n")
+	return b.String()
+}
+
+func humanizePillarName(p string) string {
+	switch p {
+	case "performance":
+		return "Performance"
+	case "security_auth":
+		return "Security & Auth"
+	case "cost_billing":
+		return "Cost & Billing"
+	case "backlog_gap":
+		return "Goal Alignment"
+	default:
+		return p
+	}
+}
+
+func reconcileAuditFindingsWithLiveState(
+	a store.WorkstreamAudit,
+	prev *store.WorkstreamAudit,
+	allIssues []store.ProjectIssue,
+	allJobs []store.WorkerJob,
+	allPRs []store.PRReview,
+) store.WorkstreamAudit {
+	prevByTitle := map[string]store.AuditFinding{}
+	prevByID := map[string]store.AuditFinding{}
+	if prev != nil {
+		for _, pf := range prev.Findings {
+			prevByID[pf.ID] = pf
+			if pf.RecommendedTicketTitle != "" {
+				prevByTitle[strings.ToLower(strings.TrimSpace(pf.RecommendedTicketTitle))] = pf
+			}
+			prevByTitle[strings.ToLower(strings.TrimSpace(pf.Title))] = pf
+		}
+	}
+
+	issueByNum := map[int]store.ProjectIssue{}
+	issueByTitle := map[string]store.ProjectIssue{}
+	for _, iss := range allIssues {
+		if iss.RepoName != a.RepoName {
+			continue
+		}
+		if iss.GitHubNumber > 0 {
+			issueByNum[iss.GitHubNumber] = iss
+		}
+		issueByTitle[strings.ToLower(strings.TrimSpace(iss.Title))] = iss
+	}
+
+	jobByIssue := map[int]store.WorkerJob{}
+	jobByTitle := map[string]store.WorkerJob{}
+	jobRank := func(s string) int {
+		switch s {
+		case "running":
+			return 5
+		case "leased":
+			return 4
+		case "queued":
+			return 3
+		case "completed":
+			return 2
+		default:
+			return 1
+		}
+	}
+	for _, j := range allJobs {
+		if j.RepoName != a.RepoName {
+			continue
+		}
+		if j.GitHubIssueNumber > 0 {
+			if cur, ok := jobByIssue[j.GitHubIssueNumber]; !ok || jobRank(j.Status) >= jobRank(cur.Status) {
+				jobByIssue[j.GitHubIssueNumber] = j
+			}
+		}
+		tk := strings.ToLower(strings.TrimSpace(j.Title))
+		if cur, ok := jobByTitle[tk]; !ok || jobRank(j.Status) >= jobRank(cur.Status) {
+			jobByTitle[tk] = j
+		}
+	}
+
+	mergedIssueNums := map[int]bool{}
+	for _, pr := range allPRs {
+		if pr.RepoName == a.RepoName && (pr.State == "auto_merged" || pr.State == "approved_merged") && pr.IssueNumber > 0 {
+			mergedIssueNums[pr.IssueNumber] = true
+		}
+	}
+
+	for i := range a.Findings {
+		f := &a.Findings[i]
+		if f.WorkflowState == "" {
+			f.WorkflowState = "open"
+		}
+		recKey := strings.ToLower(strings.TrimSpace(f.RecommendedTicketTitle))
+		titleKey := strings.ToLower(strings.TrimSpace(f.Title))
+
+		// Preserve earlier linked issue / worker job from previous audit snapshot.
+		if pf, ok := prevByTitle[recKey]; ok {
+			if pf.GitHubIssueNumber > 0 {
+				f.TicketCreated = true
+				f.GitHubIssueNumber = pf.GitHubIssueNumber
+				f.GitHubIssueURL = pf.GitHubIssueURL
+			}
+			if pf.WorkerJobID != "" {
+				f.WorkerJobID = pf.WorkerJobID
+			}
+		} else if pf, ok := prevByTitle[titleKey]; ok {
+			if pf.GitHubIssueNumber > 0 {
+				f.TicketCreated = true
+				f.GitHubIssueNumber = pf.GitHubIssueNumber
+				f.GitHubIssueURL = pf.GitHubIssueURL
+			}
+			if pf.WorkerJobID != "" {
+				f.WorkerJobID = pf.WorkerJobID
+			}
+		} else if pf, ok := prevByID[f.ID]; ok && strings.EqualFold(pf.Title, f.Title) {
+			if pf.GitHubIssueNumber > 0 {
+				f.TicketCreated = true
+				f.GitHubIssueNumber = pf.GitHubIssueNumber
+				f.GitHubIssueURL = pf.GitHubIssueURL
+			}
+			if pf.WorkerJobID != "" {
+				f.WorkerJobID = pf.WorkerJobID
+			}
+		}
+
+		// Match live GitHub issue by number or title.
+		var matchedIssue *store.ProjectIssue
+		if f.GitHubIssueNumber > 0 {
+			if iss, ok := issueByNum[f.GitHubIssueNumber]; ok {
+				matchedIssue = &iss
+			}
+		}
+		if matchedIssue == nil {
+			if iss, ok := issueByTitle[recKey]; ok {
+				matchedIssue = &iss
+			} else if iss, ok := issueByTitle[titleKey]; ok {
+				matchedIssue = &iss
+			}
+		}
+		if matchedIssue != nil {
+			f.TicketCreated = true
+			f.GitHubIssueNumber = matchedIssue.GitHubNumber
+			f.GitHubIssueURL = matchedIssue.HTMLURL
+			if matchedIssue.State != "open" {
+				f.WorkflowState = "delivered"
+			} else if hasLabel(matchedIssue.Labels, LabelAIReady) || hasLabel(matchedIssue.Labels, "ai-in-progress") {
+				f.WorkflowState = "ai_ready"
+			} else {
+				f.WorkflowState = "needs_human"
+			}
+		} else if f.GitHubIssueNumber > 0 {
+			if f.WorkflowState == "open" {
+				f.WorkflowState = "needs_human"
+			}
+		}
+
+		// Match active/completed WorkerJob so the UI shows live Queued / Building Now state!
+		var matchedJob *store.WorkerJob
+		if f.GitHubIssueNumber > 0 {
+			if j, ok := jobByIssue[f.GitHubIssueNumber]; ok {
+				matchedJob = &j
+			}
+		}
+		if matchedJob == nil {
+			if j, ok := jobByTitle[recKey]; ok {
+				matchedJob = &j
+			}
+		}
+		if matchedJob != nil {
+			f.WorkerJobID = matchedJob.ID
+			switch matchedJob.Status {
+			case "running", "leased":
+				f.WorkflowState = "building"
+			case "queued":
+				f.WorkflowState = "ai_ready"
+			case "completed":
+				if matchedJob.PRNumber > 0 {
+					f.WorkflowState = "delivered"
+				}
+			}
+		}
+		if f.GitHubIssueNumber > 0 && mergedIssueNums[f.GitHubIssueNumber] {
+			f.WorkflowState = "delivered"
+		}
+	}
+	return a
 }
 
 func (e *Engine) maybeCreateAuditTickets(
@@ -378,8 +644,7 @@ func (e *Engine) maybeCreateAuditTickets(
 		if a.AppName != "" {
 			labels = append(labels, "app:"+a.AppName)
 		}
-		body := fmt.Sprintf("## Automated Pillar Audit Finding (`%s`)\n\n- **Repository:** `%s`\n- **App Workspace:** `%s`\n- **Severity:** `%s`\n- **Scope Paths:** `%s`\n\n### Finding\n%s\n\n> Generated by darkfactory periodic auditor. Approve to `ai-ready` to dispatch an autonomous worker PR.",
-			f.Pillar, repo.Name, nonEmpty(a.AppName, "repo-root"), f.Severity, strings.Join(f.ScopePaths, "`, `"), f.Detail)
+		body := formatAuditFindingIssueBody(repo.Name, a.AppName, *f, "darkfactory-auditor")
 		num, url, err := e.gh().CreateIssue(ctx, repo.Name, title, body, labels)
 		if err != nil {
 			continue
@@ -387,6 +652,7 @@ func (e *Engine) maybeCreateAuditTickets(
 		f.TicketCreated = true
 		f.GitHubIssueNumber = num
 		f.GitHubIssueURL = url
+		f.WorkflowState = "needs_human"
 		existingTitles[strings.ToLower(strings.TrimSpace(title))] = true
 		createdForScope++
 		rep.TicketsCreated = append(rep.TicketsCreated, fmt.Sprintf("%s#%d", repo.Name, num))
@@ -433,7 +699,7 @@ func evaluateScopeAudit(
 	}
 
 	findings := []store.AuditFinding{}
-	addFinding := func(pillar, sev, workstream, title, detail string) {
+	addRichFinding := func(pillar, sev, workstream, title, detail, evidence, recommendation, expectedImpact string, steps []string) {
 		prefix := appName
 		if prefix == "" {
 			prefix = "repo"
@@ -444,10 +710,18 @@ func evaluateScopeAudit(
 			Severity:               sev,
 			Title:                  title,
 			Detail:                 detail,
+			Evidence:               evidence,
+			Recommendation:         recommendation,
+			ExpectedImpact:         expectedImpact,
+			ActionSteps:            steps,
 			Workstream:             workstream,
 			RecommendedTicketTitle: fmt.Sprintf("[%s][%s] %s", prefix, pillar, title),
 			ScopePaths:             scopeGlobs,
+			WorkflowState:          "open",
 		})
+	}
+	addFinding := func(pillar, sev, workstream, title, detail string) {
+		addRichFinding(pillar, sev, workstream, title, detail, "", detail, "", nil)
 	}
 
 	// Count open incidents, failing/open security PRs, open drift/SRE report signals, and open tickets scoped to this repo/app.
@@ -498,7 +772,7 @@ func evaluateScopeAudit(
 		}
 	}
 
-	// 1. PERFORMANCE PILLAR (0-100) — grounded in real SLOs, telemetry, perf/reliability KPIs, tests & CI
+	// 1. PERFORMANCE PILLAR (0-100) — grounded in real codebase bundles, perf budgets, nginx caching, SLOs, KPIs, tests & CI
 	perf := 82
 	var perfReasons []string
 	if obj != nil {
@@ -507,16 +781,38 @@ func evaluateScopeAudit(
 			perfReasons = append(perfReasons, fmt.Sprintf("p95 SLO ≤%dms", obj.SLO.P95LatencyMs))
 		} else if obj.SLO.P95LatencyMs == 0 {
 			perf -= 14
-			addFinding("performance", "medium", "sre", "Define p95 latency SLO guardrail in objective.yaml",
-				"No p95 latency SLO target is declared; add slo_guardrails.p95_latency_ms so regression alerts fire automatically.")
+			addRichFinding(
+				"performance", "medium", "sre",
+				"Define p95 latency SLO guardrail in objective.yaml",
+				"No p95 latency SLO target is declared for this product.",
+				fmt.Sprintf("Manifest %s has slo_guardrails.p95_latency_ms = 0", nonEmpty(obj.ManifestPath, "objective.yaml")),
+				"Declare an explicit p95 latency budget (e.g. 250-400ms) in objective.yaml so regression checks and SRE alerts fire before users feel slowdowns.",
+				"Establishes an automated latency ceiling enforced on every PR and SRE report.",
+				[]string{
+					fmt.Sprintf("Add slo_guardrails.p95_latency_ms to %s.", nonEmpty(obj.ManifestPath, "objective.yaml")),
+					"Wire the same p95 threshold into the product's Lighthouse/API smoke check.",
+					"Verify darkfactory scans the updated SLO target cleanly.",
+				},
+			)
 		}
 		if obj.Observability.HealthURL != "" {
 			perf += 4
 			perfReasons = append(perfReasons, "live health probe")
 		} else {
 			perf -= 6
-			addFinding("performance", "low", "sre", "Add live health_url telemetry probe",
-				"No health_url configured in objective.yaml; add a health endpoint for continuous latency & availability tracking.")
+			addRichFinding(
+				"performance", "low", "sre",
+				"Add live health_url telemetry probe",
+				"No live health endpoint URL is wired in objective.yaml for latency & availability tracking.",
+				fmt.Sprintf("Manifest %s has observability.health_url unset", nonEmpty(obj.ManifestPath, "objective.yaml")),
+				"Expose a lightweight /healthz endpoint (returning 200 OK with <50ms p95) and register its URL under observability.health_url.",
+				"Enables continuous uptime and p95 response latency monitoring in darkfactory.",
+				[]string{
+					"Confirm or add a fast /healthz route with zero heavy DB/network calls.",
+					fmt.Sprintf("Set observability.health_url in %s.", nonEmpty(obj.ManifestPath, "objective.yaml")),
+					"Verify probe returns HTTP 200 and records latency samples.",
+				},
+			)
 		}
 		// Inspect real Performance / Reliability KPIs declared for this specific product.
 		for _, k := range obj.KPIs {
@@ -528,36 +824,98 @@ func evaluateScopeAudit(
 			if !isPerfOrRel {
 				continue
 			}
+			curFmt := formatAuditMetricVal(k.Current, k.Unit)
+			tgtFmt := formatAuditMetricVal(k.Target, k.Unit)
 			if k.Direction == "lower_is_better" && k.Current > k.Target {
 				perf -= 12
-				addFinding("performance", "high", "sre",
-					fmt.Sprintf("Reduce %s (%s -> %s)", k.Label, formatAuditMetricVal(k.Current, k.Unit), formatAuditMetricVal(k.Target, k.Unit)),
-					fmt.Sprintf("Current %s exceeds product target (%s > %s).", k.Label, formatAuditMetricVal(k.Current, k.Unit), formatAuditMetricVal(k.Target, k.Unit)))
+				addRichFinding(
+					"performance", "high", "sre",
+					fmt.Sprintf("Reduce %s (%s -> %s)", k.Label, curFmt, tgtFmt),
+					fmt.Sprintf("Current %s exceeds the product's declared target (%s > %s).", k.Label, curFmt, tgtFmt),
+					fmt.Sprintf("KPI %q measured at %s vs target <= %s in %s", k.ID, curFmt, tgtFmt, nonEmpty(obj.ManifestPath, "objective.yaml")),
+					fmt.Sprintf("Profile the hot path driving %s, add structured error/latency instrumentation, and ship targeted fixes with regression tests until %s stays below %s.", k.Label, k.Label, tgtFmt),
+					fmt.Sprintf("Brings %s within SLO target (%s -> %s) and improves product reliability.", k.Label, curFmt, tgtFmt),
+					[]string{
+						fmt.Sprintf("Identify the top root causes contributing to %s inside %s.", k.Label, strings.Join(scopeGlobs, ", ")),
+						"Implement the fix with defensive timeouts/retries or validation guards.",
+						"Add an automated regression test covering the failure/latency scenario and verify all checks pass.",
+					},
+				)
 			} else if k.Direction != "lower_is_better" && k.Current < k.Target*0.5 {
 				perf -= 8
-				addFinding("performance", "medium", nonEmpty(k.Workstream, "sre"),
-					fmt.Sprintf("Deliver %s (%s -> %s)", k.Label, formatAuditMetricVal(k.Current, k.Unit), formatAuditMetricVal(k.Target, k.Unit)),
-					fmt.Sprintf("Reliability/observability KPI is at %s vs target %s.", formatAuditMetricVal(k.Current, k.Unit), formatAuditMetricVal(k.Target, k.Unit)))
+				addRichFinding(
+					"performance", "medium", nonEmpty(k.Workstream, "sre"),
+					fmt.Sprintf("Deliver %s (%s -> %s)", k.Label, curFmt, tgtFmt),
+					fmt.Sprintf("Reliability/observability KPI is currently at %s vs target %s.", curFmt, tgtFmt),
+					fmt.Sprintf("KPI %q is at %s / %s in %s", k.ID, curFmt, tgtFmt, nonEmpty(obj.ManifestPath, "objective.yaml")),
+					fmt.Sprintf("Implement the missing instrumentation or persistence layer required to complete %s with automated test coverage.", k.Label),
+					fmt.Sprintf("Closes the reliability/telemetry gap (%s -> %s) so regressions are caught automatically.", curFmt, tgtFmt),
+					[]string{
+						fmt.Sprintf("Audit existing implementation for %s inside %s.", k.Label, strings.Join(scopeGlobs, ", ")),
+						"Implement the end-to-end feature/telemetry wiring following repository conventions.",
+						"Add unit/integration tests and confirm check-all passes cleanly.",
+					},
+				)
 			}
 		}
 	}
+
+	// Real codebase-level performance inspection (JS bundle weight, Lighthouse budget, nginx compression/cache, heavy images).
+	if scopeRoot != "" {
+		delta, reasons := inspectCodebasePerformance(scopeRoot, appName, addRichFinding)
+		perf += delta
+		perfReasons = append(perfReasons, reasons...)
+	}
+
 	if hasTestsInDir(scopeRoot) {
 		perf += 6
 		perfReasons = append(perfReasons, "test suite present")
 	} else if scopeRoot != "" {
 		perf -= 14
-		addFinding("performance", "medium", "platform", "Add automated test & latency regression checks",
-			fmt.Sprintf("No *_test.go or *.test.ts(x) files found directly under %s.", nonEmpty(appName, "repo")))
+		addRichFinding(
+			"performance", "medium", "platform",
+			"Add automated test & latency regression checks",
+			fmt.Sprintf("No *_test.go or *.test.ts(x) files found directly under %s.", nonEmpty(appName, "repo")),
+			fmt.Sprintf("Scanned %s and found 0 unit/integration test files", nonEmpty(appName, "repo-root")),
+			"Add unit & smoke tests covering the primary user journey and critical API/render paths so performance and correctness regressions fail in CI.",
+			"Prevents silent latency and functional regressions from shipping to production.",
+			[]string{
+				"Add a fast unit/component test suite covering core rendering and API flows.",
+				"Wire the suite into package.json / check-all.sh so every PR executes it.",
+			},
+		)
 	}
 	if failingPRs > 0 {
 		perf -= failingPRs * 10
-		addFinding("performance", "high", "platform", fmt.Sprintf("Resolve %d failing CI PR check(s)", failingPRs),
-			"Open pull request(s) currently have failing CI checks blocking clean delivery.")
+		addRichFinding(
+			"performance", "high", "platform",
+			fmt.Sprintf("Resolve %d failing CI PR check(s)", failingPRs),
+			"Open pull request(s) currently have failing CI checks blocking clean delivery.",
+			fmt.Sprintf("%d open PR(s) in %s report ci_status=failing", failingPRs, nonEmpty(appName, repo.Name)),
+			"Inspect the failing CI check logs on open PRs, fix broken tests or workflow config, and re-run verification to restore green merges.",
+			"Unblocks continuous delivery and eliminates repeated CI retry waste.",
+			[]string{
+				"Inspect failing GitHub Actions logs for open PRs in this scope.",
+				"Fix the failing test, build, or workflow configuration inside scope.",
+				"Verify all required CI checks report green.",
+			},
+		)
 	}
 	if openIncidents > 0 {
 		perf -= openIncidents * 15
-		addFinding("performance", "high", "sre", fmt.Sprintf("Mitigate %d active SRE reliability incident(s)", openIncidents),
-			"Unresolved production/staging SRE incidents are degrading SLO reliability.")
+		addRichFinding(
+			"performance", "high", "sre",
+			fmt.Sprintf("Mitigate %d active SRE reliability incident(s)", openIncidents),
+			"Unresolved production/staging SRE incidents are degrading SLO reliability.",
+			fmt.Sprintf("%d open SRE incident(s) linked to %s", openIncidents, nonEmpty(appName, repo.Name)),
+			"Triage the open SRE incident root cause, ship a minimal rollback or reliability fix, and add a guardrail test so it cannot recur.",
+			"Restores healthy SLO compliance and clears active reliability alerts.",
+			[]string{
+				"Review the linked SRE incident triage notes and logs.",
+				"Implement the reliability fix and verify locally.",
+				"Open PR and confirm incident health probe recovers.",
+			},
+		)
 	}
 	perf = clampScore(perf)
 
@@ -573,8 +931,12 @@ func evaluateScopeAudit(
 			sec += 4
 		} else {
 			sec -= 10
-			addFinding("security_auth", "high", "platform", "Add .gitignore secret & env hygiene rules",
-				"Repository is missing a root .gitignore; add rules excluding .env, *.tfvars, *.tfstate, and credential files.")
+			addRichFinding("security_auth", "high", "platform", "Add .gitignore secret & env hygiene rules",
+				"Repository is missing a root .gitignore.",
+				"Root .gitignore not found in repository",
+				"Add a root .gitignore excluding .env*, *.tfvars, *.tfstate, and local credential artifacts.",
+				"Eliminates accidental secret commits across autonomous and human sessions.",
+				[]string{"Create .gitignore excluding .env*, *.tfstate, and credential files.", "Run secret-scan check to confirm clean tree."})
 		}
 		if hasSecurityWorkflow(repo.LocalPath) {
 			sec += 8
@@ -594,34 +956,56 @@ func evaluateScopeAudit(
 		secReasons = append(secReasons, "sensitive-path locks")
 	} else if obj != nil {
 		sec -= 6
-		addFinding("security_auth", "medium", "platform", "Declare auth & billing sensitive paths in objective.yaml",
-			"Configure risk_overrides.extra_sensitive_paths so auth, IAM, and payment edits always enforce human review.")
+		addRichFinding("security_auth", "medium", "platform", "Declare auth & billing sensitive paths in objective.yaml",
+			"No extra_sensitive_paths are configured for this product.",
+			fmt.Sprintf("Manifest %s has empty risk_overrides.extra_sensitive_paths", nonEmpty(obj.ManifestPath, "objective.yaml")),
+			"Add auth, consent, IAM, and billing path globs to risk_overrides.extra_sensitive_paths so high-risk edits always require human review.",
+			"Enforces defense-in-depth human approval on security-critical paths.",
+			[]string{"List auth, billing, and consent directories in risk_overrides.extra_sensitive_paths.", "Verify adversarial reviewer escalates edits touching those paths."})
 	}
 	if obj != nil {
 		for _, k := range obj.KPIs {
 			lowLabel := strings.ToLower(k.Label + " " + k.ID)
 			if (strings.Contains(lowLabel, "auth") || strings.Contains(lowLabel, "consent")) && k.Target > 0 && k.Current < k.Target*0.75 {
 				sec -= 10
-				addFinding("security_auth", "medium", nonEmpty(k.Workstream, "platform"),
-					fmt.Sprintf("Complete %s (%s -> %s)", k.Label, formatAuditMetricVal(k.Current, k.Unit), formatAuditMetricVal(k.Target, k.Unit)),
-					fmt.Sprintf("Auth/consent parity is at %s vs target %s.", formatAuditMetricVal(k.Current, k.Unit), formatAuditMetricVal(k.Target, k.Unit)))
+				curFmt := formatAuditMetricVal(k.Current, k.Unit)
+				tgtFmt := formatAuditMetricVal(k.Target, k.Unit)
+				addRichFinding("security_auth", "medium", nonEmpty(k.Workstream, "platform"),
+					fmt.Sprintf("Complete %s (%s -> %s)", k.Label, curFmt, tgtFmt),
+					fmt.Sprintf("Auth/consent parity is at %s vs target %s.", curFmt, tgtFmt),
+					fmt.Sprintf("KPI %q at %s / %s in %s", k.ID, curFmt, tgtFmt, nonEmpty(obj.ManifestPath, "objective.yaml")),
+					fmt.Sprintf("Close the remaining auth/consent wiring gaps for %s and verify zero pre-consent vendor events with E2E tests.", k.Label),
+					fmt.Sprintf("Reaches 100%% auth & GDPR consent compliance (%s -> %s).", curFmt, tgtFmt),
+					[]string{"Audit consent gating and auth flow parity against template/conventions.", "Add automated test verifying zero analytics/ad calls before consent."})
 			}
 		}
 	}
 	if openDepOrSecPRs > 0 {
 		sec -= min(openDepOrSecPRs*8, 24)
-		addFinding("security_auth", "medium", "platform", fmt.Sprintf("Review & merge %d pending dependency/high-risk PR(s)", openDepOrSecPRs),
-			"Pending dependency updates or high-risk PRs are open; run security/auth verification and land or close them.")
+		addRichFinding("security_auth", "medium", "platform", fmt.Sprintf("Review & merge %d pending dependency/high-risk PR(s)", openDepOrSecPRs),
+			"Pending dependency updates or high-risk PRs are open.",
+			fmt.Sprintf("%d open dependency or high-risk PR(s) awaiting triage", openDepOrSecPRs),
+			"Verify CI checks and security diffs on the pending PRs, then merge clean updates or close superseded ones.",
+			"Reduces vulnerability exposure window and clears review backlog.",
+			[]string{"Review CI status and changelog/diff on each pending dependency or high-risk PR.", "Approve & ship clean updates or fix failing checks."})
 	}
 	if openDriftIssues > 0 {
 		sec -= min(openDriftIssues*6, 14)
-		addFinding("security_auth", "high", "platform", fmt.Sprintf("Reconcile %d open Terraform drift issue(s)", openDriftIssues),
-			"Unreconciled qa/prod Terraform drift breaks infrastructure-as-code auditability; inspect pending plans and reconcile.")
+		addRichFinding("security_auth", "high", "platform", fmt.Sprintf("Reconcile %d open Terraform drift issue(s)", openDriftIssues),
+			"Unreconciled qa/prod Terraform drift breaks infrastructure-as-code auditability.",
+			fmt.Sprintf("%d open Terraform drift issue(s) tracked in %s", openDriftIssues, repo.Name),
+			"Inspect the latest read-only Terraform drift plan and update HCL or apply via the gated pipeline so live state matches Git.",
+			"Restores deterministic IaC state and auditability.",
+			[]string{"Review the drift plan details on the open GitHub drift issue(s).", "Bring Terraform config and live state back in sync without import blocks."})
 	}
 	if iamMonitorGap {
 		sec -= 6
-		addFinding("security_auth", "low", "sre", "Grant read-only qa/prod monitoring viewer IAM role for SRE reports",
-			"SRE report monitoring for qa/prod is currently LIMITED; bind a least-privilege roles/monitoring.viewer reader identity.")
+		addRichFinding("security_auth", "low", "sre", "Grant read-only qa/prod monitoring viewer IAM role for SRE reports",
+			"SRE report monitoring for qa/prod is currently LIMITED.",
+			"Latest SRE report marks qa/prod monitoring visibility as LIMITED",
+			"Bind least-privilege roles/monitoring.viewer to the SRE report service account on qa and prod projects.",
+			"Unlocks full production/qa latency and error telemetry in daily SRE reports.",
+			[]string{"Add roles/monitoring.viewer binding in Terraform IAM module for the SRE reader SA.", "Verify terraform plan shows only the read-only viewer binding."})
 	}
 	sec = clampScore(sec)
 
@@ -635,8 +1019,12 @@ func evaluateScopeAudit(
 			costReasons = append(costReasons, "Claude/AGY subscription guard on")
 		} else {
 			cost -= 15
-			addFinding("cost_billing", "high", "platform", "Enable API-key scrubbing on Claude/AGY subscription harnesses",
-				"A primary subscription harness has strip_api_keys disabled, risking accidental pay-as-you-go API charges.")
+			addRichFinding("cost_billing", "high", "platform", "Enable API-key scrubbing on Claude/AGY subscription harnesses",
+				"A primary subscription harness has strip_api_keys disabled, risking accidental pay-as-you-go API charges.",
+				"One or more active subscription_oauth harnesses have strip_api_keys=false",
+				"Enable strip_api_keys=true on Claude Max and Gemini Ultra harnesses so child sessions always authenticate via OAuth subscription.",
+				"Prevents accidental pay-as-you-go API billing on subscription-licensed agents.",
+				[]string{"Enable strip_api_keys on all subscription_oauth harnesses in Settings.", "Verify WrapSubscriptionEnv strips ANTHROPIC_API_KEY and GEMINI_API_KEY."})
 		}
 	}
 	if obj != nil {
@@ -645,8 +1033,12 @@ func evaluateScopeAudit(
 			costReasons = append(costReasons, fmt.Sprintf("cap $%.0f/mo", obj.SLO.MonthlySpendCapUSD))
 		} else {
 			cost -= 15
-			addFinding("cost_billing", "medium", "platform", "Set monthly_spend_cap_usd budget guardrail",
-				"Add slo_guardrails.monthly_spend_cap_usd in objective.yaml to bound cloud & LLM spend per app.")
+			addRichFinding("cost_billing", "medium", "platform", "Set monthly_spend_cap_usd budget guardrail",
+				"No monthly spend cap is declared in objective.yaml.",
+				fmt.Sprintf("Manifest %s has slo_guardrails.monthly_spend_cap_usd = 0", nonEmpty(obj.ManifestPath, "objective.yaml")),
+				"Declare a realistic monthly_spend_cap_usd in objective.yaml to enforce per-product cloud and LLM cost alerts.",
+				"Prevents runaway cloud or AI spend without an explicit budget ceiling.",
+				[]string{fmt.Sprintf("Set slo_guardrails.monthly_spend_cap_usd in %s.", nonEmpty(obj.ManifestPath, "objective.yaml"))})
 		}
 		// Inspect real Billing / Monetization / Warehouse Cost KPIs declared in this product's objective.yaml!
 		for _, k := range obj.KPIs {
@@ -658,9 +1050,15 @@ func evaluateScopeAudit(
 				gapRatio := (k.Target - k.Current) / k.Target
 				if gapRatio >= 0.4 {
 					cost -= 12
-					addFinding("cost_billing", "medium", nonEmpty(k.Workstream, "growth"),
-						fmt.Sprintf("Close %s (%s -> %s)", k.Label, formatAuditMetricVal(k.Current, k.Unit), formatAuditMetricVal(k.Target, k.Unit)),
-						fmt.Sprintf("Product billing/revenue KPI is at %s vs target %s.", formatAuditMetricVal(k.Current, k.Unit), formatAuditMetricVal(k.Target, k.Unit)))
+					curFmt := formatAuditMetricVal(k.Current, k.Unit)
+					tgtFmt := formatAuditMetricVal(k.Target, k.Unit)
+					addRichFinding("cost_billing", "medium", nonEmpty(k.Workstream, "growth"),
+						fmt.Sprintf("Close %s (%s -> %s)", k.Label, curFmt, tgtFmt),
+						fmt.Sprintf("Product billing/revenue KPI is at %s vs target %s.", curFmt, tgtFmt),
+						fmt.Sprintf("KPI %q at %s / %s in %s", k.ID, curFmt, tgtFmt, nonEmpty(obj.ManifestPath, "objective.yaml")),
+						fmt.Sprintf("Ship the billing/monetization instrumentation and conversion improvements needed to move %s toward %s.", k.Label, tgtFmt),
+						fmt.Sprintf("Advances product revenue/billing coverage from %s toward %s.", curFmt, tgtFmt),
+						[]string{fmt.Sprintf("Inspect current billing/event implementation for %s.", k.Label), "Implement missing billing/conversion wiring with tests."})
 				}
 			}
 		}
@@ -671,7 +1069,12 @@ func evaluateScopeAudit(
 	}
 	if ciCostAlert != "" {
 		cost -= 16
-		addFinding("cost_billing", "high", "platform", "Reduce GitHub Actions CI minutes (exceeded 500 min/7d budget)", ciCostAlert)
+		addRichFinding("cost_billing", "high", "platform", "Reduce GitHub Actions CI minutes (exceeded 500 min/7d budget)",
+			ciCostAlert,
+			"Weekly SRE report flagged GitHub Actions minutes above the 500 min/7d threshold",
+			"Narrow path filters, cache Python/Node toolchains, and skip unchanged project jobs in .github/workflows/pr-checks.yml.",
+			"Cuts weekly CI spend and shortens PR verification turnaround time.",
+			[]string{"Audit longest-running jobs in .github/workflows/pr-checks.yml.", "Add path scoping and pass-marker caching for unchanged workspaces.", "Re-verify CI minutes stay within the 500 min/7d budget."})
 	}
 	cost = clampScore(cost)
 
@@ -687,9 +1090,17 @@ func evaluateScopeAudit(
 			goalReasons = append(goalReasons, fmt.Sprintf("%s %s / %s", metricLabel, curFmt, tgtFmt))
 		}
 		if obj.GapScore >= 40 {
-			addFinding("backlog_gap", "high", "growth",
+			addRichFinding("backlog_gap", "high", "growth",
 				fmt.Sprintf("Close %s goal gap (%s -> %s)", metricLabel, curFmt, tgtFmt),
-				fmt.Sprintf("Move %s from %s toward %s (%d%% achieved).", metricLabel, curFmt, tgtFmt, clampScore(100-obj.GapScore)))
+				fmt.Sprintf("Move %s from %s toward %s (%d%% achieved).", metricLabel, curFmt, tgtFmt, clampScore(100-obj.GapScore)),
+				fmt.Sprintf("North Star %s at %s vs target %s (%d%% gap)", metricLabel, curFmt, tgtFmt, obj.GapScore),
+				fmt.Sprintf("Ship the highest-leverage product and activation improvements scoped to %s to move %s toward %s.", nonEmpty(obj.DisplayName, appName), metricLabel, tgtFmt),
+				fmt.Sprintf("Directly advances %s's primary North Star (%s -> %s).", nonEmpty(obj.DisplayName, appName), curFmt, tgtFmt),
+				[]string{
+					fmt.Sprintf("Review %s KPIs and active user-funnel bottlenecks.", nonEmpty(obj.DisplayName, appName)),
+					"Implement the highest-leverage UX/conversion improvement within scope.",
+					"Verify analytics/telemetry captures the improved metric cleanly.",
+				})
 		}
 	} else {
 		if openTickets > 0 {
@@ -844,4 +1255,184 @@ func formatAuditMetricVal(v float64, unit string) string {
 	default:
 		return num + " " + u
 	}
+}
+
+type richFindingFn func(pillar, sev, workstream, title, detail, evidence, recommendation, expectedImpact string, steps []string)
+
+// inspectCodebasePerformance analyzes real files inside a product workspace (JS bundle chunks,
+// Lighthouse / perf budget scripts, nginx compression & caching, and oversized static images)
+// to emit concrete, actionable Performance Recommendations instead of generic score arithmetic.
+func inspectCodebasePerformance(scopeRoot, appName string, addRichFinding richFindingFn) (int, []string) {
+	delta := 0
+	var reasons []string
+
+	// Locate the web frontend directory (either directly in scopeRoot or under scopeRoot/web).
+	webRoot := ""
+	webRelPrefix := ""
+	if fileExists(filepath.Join(scopeRoot, "package.json")) {
+		webRoot = scopeRoot
+		if appName != "" {
+			webRelPrefix = "apps/" + appName + "/"
+		}
+	} else if fileExists(filepath.Join(scopeRoot, "web", "package.json")) {
+		webRoot = filepath.Join(scopeRoot, "web")
+		webRelPrefix = "web/"
+	}
+
+	// 1. Check nginx.conf compression & immutable static cache headers.
+	if rawNginx, err := os.ReadFile(filepath.Join(scopeRoot, "nginx.conf")); err == nil {
+		txt := strings.ToLower(string(rawNginx))
+		hasGzip := strings.Contains(txt, "gzip on")
+		hasCache := strings.Contains(txt, "cache-control")
+		if hasGzip && hasCache {
+			delta += 4
+			reasons = append(reasons, "nginx gzip + cache")
+		} else {
+			delta -= 8
+			missing := []string{}
+			if !hasGzip {
+				missing = append(missing, "gzip compression")
+			}
+			if !hasCache {
+				missing = append(missing, "immutable Cache-Control headers")
+			}
+			addRichFinding(
+				"performance", "medium", "sre",
+				"Enable nginx gzip compression & immutable static caching",
+				fmt.Sprintf("nginx.conf is missing %s for static delivery.", strings.Join(missing, " and ")),
+				fmt.Sprintf("%snginx.conf lacks %s", webRelPrefix, strings.Join(missing, ", ")),
+				"Enable `gzip on; gzip_proxied any;` and long-lived `Cache-Control: public, max-age=31536000, immutable` for content-hashed `/assets/*` files.",
+				"Cuts repeat-visit transfer size by ~65% and lowers TTFB/LCP on mobile.",
+				[]string{
+					fmt.Sprintf("Update %snginx.conf to enable gzip for text/css/js/svg/json and set immutable Cache-Control on /assets/.", webRelPrefix),
+					"Keep `Cache-Control: no-cache` on `index.html` so deploys roll out cleanly.",
+					"Verify nginx config syntax and static cache headers.",
+				},
+			)
+		}
+	}
+
+	if webRoot == "" {
+		return delta, reasons
+	}
+
+	// 2. Check package.json for automated Lighthouse / performance budget enforcement.
+	if rawPkg, err := os.ReadFile(filepath.Join(webRoot, "package.json")); err == nil {
+		lowPkg := strings.ToLower(string(rawPkg))
+		isWebFramework := strings.Contains(lowPkg, `"vite"`) || strings.Contains(lowPkg, `"next"`)
+		if isWebFramework {
+			hasPerfGate := strings.Contains(lowPkg, `"lighthouse"`) ||
+				strings.Contains(lowPkg, `"size-limit"`) ||
+				strings.Contains(lowPkg, `"web-vitals"`) ||
+				strings.Contains(lowPkg, `"perf"`)
+			if hasPerfGate {
+				delta += 4
+				reasons = append(reasons, "Lighthouse perf budget")
+			} else {
+				delta -= 6
+				addRichFinding(
+					"performance", "medium", "sre",
+					"Add automated Lighthouse & bundle performance budget check",
+					"Web app has no Lighthouse, web-vitals, or bundle-size budget script in package.json.",
+					fmt.Sprintf("%spackage.json defines no lighthouse / size-limit / web-vitals check", webRelPrefix),
+					"Add a `lighthouse` / bundle budget script (mirroring `web-template`'s `scripts/lighthouse.mjs`) enforcing LCP, CLS, and max JS transfer size in CI.",
+					"Catches Core Web Vitals and JS weight regressions automatically before merge.",
+					[]string{
+						fmt.Sprintf("Add a `lighthouse` or bundle budget script to %spackage.json.", webRelPrefix),
+						fmt.Sprintf("Configure strict thresholds (Performance >= 90, LCP <= 2.5s, CLS <= 0.1) inside %sscripts/.", webRelPrefix),
+						"Run the script locally to confirm baseline scores pass.",
+					},
+				)
+			}
+		}
+	}
+
+	// 3. Check built JS bundle size & code-splitting configuration (dist/assets/*.js).
+	var largestJSName string
+	var largestJSBytes int64
+	if entries, err := os.ReadDir(filepath.Join(webRoot, "dist", "assets")); err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".js") {
+				continue
+			}
+			if info, iErr := ent.Info(); iErr == nil && info.Size() > largestJSBytes {
+				largestJSBytes = info.Size()
+				largestJSName = ent.Name()
+			}
+		}
+	}
+	if largestJSBytes > 350*1024 {
+		kb := largestJSBytes / 1024
+		sev := "medium"
+		penalty := 6
+		if largestJSBytes > 500*1024 {
+			sev = "high"
+			penalty = 10
+		}
+		delta -= penalty
+		hasManualChunks := false
+		if rawVite, err := os.ReadFile(filepath.Join(webRoot, "vite.config.ts")); err == nil {
+			hasManualChunks = strings.Contains(string(rawVite), "manualChunks")
+		}
+		evidence := fmt.Sprintf("%sdist/assets/%s is %d KB (exceeds 350 KB single-chunk budget; manualChunks=%v)", webRelPrefix, largestJSName, kb, hasManualChunks)
+		addRichFinding(
+			"performance", sev, "sre",
+			fmt.Sprintf("Split oversized JS bundle (%d KB) via route lazy-loading & manualChunks", kb),
+			fmt.Sprintf("Primary JS chunk %s is %d KB uncompressed, slowing cold mobile parse and TTI.", largestJSName, kb),
+			evidence,
+			fmt.Sprintf("Lazy-load secondary views with `React.lazy()` + `<Suspense>` and configure `build.rollupOptions.output.manualChunks` in `%svite.config.ts` to isolate heavy vendor chunks.", webRelPrefix),
+			fmt.Sprintf("Reduces initial cold-load JS by ~35-50%% (target < 250 KB initial chunk) and speeds up mobile FCP/TTI."),
+			[]string{
+				fmt.Sprintf("Add vendor chunk splitting (`manualChunks`) in `%svite.config.ts`.", webRelPrefix),
+				fmt.Sprintf("Convert heavy non-landing views/terminals in `%ssrc/` to `React.lazy()` dynamic imports.", webRelPrefix),
+				fmt.Sprintf("Run `npm run build` inside `%s` and verify every initial JS chunk stays under 350 KB.", nonEmpty(strings.TrimSuffix(webRelPrefix, "/"), ".")),
+			},
+		)
+	} else if largestJSBytes > 0 {
+		reasons = append(reasons, fmt.Sprintf("JS bundle %dKB", largestJSBytes/1024))
+	}
+
+	// 4. Scan public/ and src/assets/ for oversized uncompressed PNG/JPEG assets (> 300 KB).
+	var heavyAssets []string
+	for _, sub := range []string{"public", filepath.Join("src", "assets")} {
+		root := filepath.Join(webRoot, sub)
+		if !fileExists(root) {
+			continue
+		}
+		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil || len(heavyAssets) >= 3 {
+				return filepath.SkipDir
+			}
+			if d.IsDir() {
+				return nil
+			}
+			low := strings.ToLower(d.Name())
+			if !strings.HasSuffix(low, ".png") && !strings.HasSuffix(low, ".jpg") && !strings.HasSuffix(low, ".jpeg") {
+				return nil
+			}
+			if info, iErr := d.Info(); iErr == nil && info.Size() > 300*1024 {
+				rel, _ := filepath.Rel(webRoot, p)
+				heavyAssets = append(heavyAssets, fmt.Sprintf("%s%s (%d KB)", webRelPrefix, filepath.ToSlash(rel), info.Size()/1024))
+			}
+			return nil
+		})
+	}
+	if len(heavyAssets) > 0 {
+		delta -= 6
+		addRichFinding(
+			"performance", "medium", "sre",
+			fmt.Sprintf("Optimize %d oversized static image asset(s) to WebP/AVIF", len(heavyAssets)),
+			fmt.Sprintf("Found uncompressed raster assets > 300 KB: %s.", strings.Join(heavyAssets, ", ")),
+			"Heavy static images: "+strings.Join(heavyAssets, ", "),
+			"Convert oversized PNG/JPEG assets to WebP/AVIF, add explicit `width`/`height` attributes to prevent CLS, and apply `loading=\"lazy\"` on below-the-fold images.",
+			"Cuts image bandwidth by ~60-80% and improves LCP on mobile networks.",
+			[]string{
+				"Convert the listed images to WebP/AVIF at appropriate display dimensions.",
+				"Update image references with explicit width/height and `loading=\"lazy\"` where below the fold.",
+				"Verify visual rendering and build tests pass cleanly.",
+			},
+		)
+	}
+
+	return delta, reasons
 }
