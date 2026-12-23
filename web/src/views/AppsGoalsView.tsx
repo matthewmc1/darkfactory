@@ -1,4 +1,18 @@
-import { Bot, CheckCircle2, ExternalLink, FolderGit2, Layers, RefreshCw, Rocket, Sparkles, Target } from 'lucide-react';
+import {
+  ArrowRight,
+  Bot,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  ExternalLink,
+  FolderGit2,
+  Layers,
+  RefreshCw,
+  Rocket,
+  ShieldCheck,
+  Sparkles,
+  Target,
+} from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../api';
 import type {
@@ -8,6 +22,7 @@ import type {
   OrcaRuntimeStatus,
   PlannedTicketProposal,
   ProjectIssue,
+  WorkstreamAudit,
 } from '../types';
 
 interface Props {
@@ -27,15 +42,30 @@ function issueMatchesApp(iss: ProjectIssue, appName: string): boolean {
   return iss.title.toLowerCase().startsWith(`[${lowApp}]`);
 }
 
+function scoreColor(score: number): string {
+  if (score >= 80) return 'text-[#0e6b44] bg-[#e7f4ee] border-[#b7e2cd]';
+  if (score >= 60) return 'text-[#9a5504] bg-[#fef4e5] border-[#f4d7aa]';
+  return 'text-[#b42318] bg-[#fdeceb] border-[#f6c5c2]';
+}
+
+const pillarLabel: Record<string, string> = {
+  performance: 'Perf',
+  security_auth: 'Sec & Auth',
+  cost_billing: 'Cost & Billing',
+  backlog_gap: 'Goal Gap',
+};
+
 export function AppsGoalsView({ projects, factory, orca, readOnly, onRefresh, onNewProject }: Props) {
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [repoFilter, setRepoFilter] = useState<string>('');
   const [proposals, setProposals] = useState<PlannedTicketProposal[]>([]);
+  const [expandedGaps, setExpandedGaps] = useState<Record<string, boolean>>({});
 
   const realProjects = projects.filter((p) => !p.name.startsWith('org/'));
   const filteredProjects = realProjects.filter((p) => !repoFilter || p.name === repoFilter);
   const allObjectives = factory?.objectives ?? [];
+  const allAudits = factory?.audits ?? [];
   const allPRs = (factory?.pr_reviews ?? []).filter(
     (p) => p.state === 'escalated_human' || p.state === 'pending_review',
   );
@@ -44,6 +74,9 @@ export function AppsGoalsView({ projects, factory, orca, readOnly, onRefresh, on
   const orcaWorkspaces = orca?.workspaces ?? [];
   const orcaRepos = orca?.repos ?? [];
   const targetRepo = repoFilter || realProjects[0]?.name || '';
+
+  const findAudit = (repoName: string, appName = ''): WorkstreamAudit | undefined =>
+    allAudits.find((a) => a.repo_name === repoName && (a.app_name || '') === appName);
 
   const runAction = async (key: string, fn: () => Promise<string>) => {
     setBusy(key);
@@ -85,7 +118,153 @@ export function AppsGoalsView({ projects, factory, orca, readOnly, onRefresh, on
       return res.message || `Opened workspace in Orca (${res.action}).`;
     });
 
+  const renderPillarScorecard = (audit: WorkstreamAudit | undefined, compact = false) => {
+    if (!audit) return null;
+    const gapKey = audit.id;
+    const isOpen = Boolean(expandedGaps[gapKey]);
+    const findings = audit.findings ?? [];
+
+    return (
+      <div className={`${compact ? 'mt-2.5' : 'mt-3.5'} rounded-lg border border-[#efede7] bg-[#faf9f6] p-2.5`}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+            <span
+              title={`Overall weighted health (${new Date(audit.audited_at).toLocaleString()})`}
+              className={`rounded-md border px-2 py-0.5 font-semibold tabular-nums ${scoreColor(audit.overall_score)}`}
+            >
+              Score {audit.overall_score}
+            </span>
+            <span
+              title={audit.performance_summary}
+              className="rounded-md border border-[#e5e3dc] bg-white px-1.5 py-0.5 font-medium tabular-nums text-[#111110]"
+            >
+              Perf <strong className={audit.performance_score >= 80 ? 'text-[#0e6b44]' : audit.performance_score >= 60 ? 'text-[#9a5504]' : 'text-[#b42318]'}>{audit.performance_score}</strong>
+            </span>
+            <span
+              title={audit.security_auth_summary}
+              className="rounded-md border border-[#e5e3dc] bg-white px-1.5 py-0.5 font-medium tabular-nums text-[#111110]"
+            >
+              Sec &amp; Auth <strong className={audit.security_auth_score >= 80 ? 'text-[#0e6b44]' : audit.security_auth_score >= 60 ? 'text-[#9a5504]' : 'text-[#b42318]'}>{audit.security_auth_score}</strong>
+            </span>
+            <span
+              title={audit.cost_billing_summary}
+              className="rounded-md border border-[#e5e3dc] bg-white px-1.5 py-0.5 font-medium tabular-nums text-[#111110]"
+            >
+              Cost &amp; Billing <strong className={audit.cost_billing_score >= 80 ? 'text-[#0e6b44]' : audit.cost_billing_score >= 60 ? 'text-[#9a5504]' : 'text-[#b42318]'}>{audit.cost_billing_score}</strong>
+            </span>
+            <span
+              title={audit.goal_alignment_summary}
+              className="rounded-md border border-[#e5e3dc] bg-white px-1.5 py-0.5 font-medium tabular-nums text-[#111110]"
+            >
+              Goals <strong className={audit.goal_alignment_score >= 80 ? 'text-[#0e6b44]' : audit.goal_alignment_score >= 60 ? 'text-[#9a5504]' : 'text-[#b42318]'}>{audit.goal_alignment_score}</strong>
+            </span>
+          </div>
+
+          {findings.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setExpandedGaps((prev) => ({ ...prev, [gapKey]: !prev[gapKey] }))}
+              className="inline-flex items-center gap-1 rounded-md border border-[#e5e3dc] bg-white px-2 py-0.5 text-[10px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110]"
+            >
+              Audit Gaps ({findings.length})
+              {isOpen ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+            </button>
+          )}
+        </div>
+
+        {isOpen && findings.length > 0 && (
+          <div className="mt-2.5 space-y-2 border-t border-[#e5e3dc] pt-2.5">
+            {findings.map((f) => (
+              <div
+                key={f.id}
+                className="flex flex-wrap items-start justify-between gap-2 rounded-md border border-[#e5e3dc] bg-white p-2 text-xs"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="rounded bg-[#f4f3ee] px-1.5 py-0.5 text-[10px] font-semibold text-[#111110]">
+                      {pillarLabel[f.pillar] || f.pillar}
+                    </span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                        f.severity === 'high' || f.severity === 'critical'
+                          ? 'bg-[#fdeceb] text-[#b42318]'
+                          : f.severity === 'medium'
+                            ? 'bg-[#fef4e5] text-[#9a5504]'
+                            : 'bg-[#f4f3ee] text-[#57554e]'
+                      }`}
+                    >
+                      {f.severity}
+                    </span>
+                    <span className="font-medium text-[#111110]">{f.title}</span>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-[#57554e]">{f.detail}</p>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {f.github_issue_number ? (
+                    <a
+                      href={f.github_issue_url || '#'}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 rounded bg-[#e7f4ee] px-2 py-1 text-[10px] font-semibold text-[#0e6b44]"
+                    >
+                      #{f.github_issue_number}
+                      <ExternalLink className="h-2.5 w-2.5" />
+                    </a>
+                  ) : !readOnly ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={busy !== null}
+                        onClick={() =>
+                          runAction(`gap-nh-${audit.id}-${f.id}`, async () => {
+                            const r = await api.promoteAuditGap({
+                              repo_name: audit.repo_name,
+                              app_name: audit.app_name,
+                              finding_id: f.id,
+                              ai_ready: false,
+                            });
+                            return r.finding.github_issue_number
+                              ? `Opened backlog ticket #${r.finding.github_issue_number} for "${f.title}".`
+                              : `Recorded backlog gap "${f.title}".`;
+                          })
+                        }
+                        className="rounded border border-[#e5e3dc] bg-[#faf9f6] px-2 py-1 text-[10px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110] disabled:opacity-50"
+                      >
+                        Raise Ticket
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy !== null}
+                        onClick={() =>
+                          runAction(`gap-air-${audit.id}-${f.id}`, async () => {
+                            const r = await api.promoteAuditGap({
+                              repo_name: audit.repo_name,
+                              app_name: audit.app_name,
+                              finding_id: f.id,
+                              ai_ready: true,
+                            });
+                            return `Promoted "${f.title}" -> ai-ready${r.job ? ` (job ${r.job.id})` : ''}.`;
+                          })
+                        }
+                        className="inline-flex items-center gap-1 rounded bg-[#0e6b44] px-2 py-1 text-[10px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+                      >
+                        ai-ready
+                        <ArrowRight className="h-2.5 w-2.5" />
+                      </button>
+                    </>
+                  ) : null}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   const renderAppWorkspaceCard = (repo: FactoryProject, obj: AppObjective) => {
+    const appAudit = findAudit(obj.repo_name, obj.app_name);
     const pct =
       obj.north_star_target > 0
         ? Math.min(100, Math.round((obj.north_star_current / obj.north_star_target) * 100))
@@ -146,6 +325,9 @@ export function AppsGoalsView({ projects, factory, orca, readOnly, onRefresh, on
               {appAIReady.length} ai-ready
             </span>
           </div>
+
+          {/* 4-Pillar Periodic Review Scorecard: Perf · Sec & Auth · Cost & Billing · Goals */}
+          {renderPillarScorecard(appAudit)}
 
           {obj.north_star_metric && (
             <div className="mt-3.5 rounded-lg bg-[#faf9f6] p-3 ring-1 ring-[#efede7]">
@@ -297,6 +479,20 @@ export function AppsGoalsView({ projects, factory, orca, readOnly, onRefresh, on
                 type="button"
                 disabled={busy !== null}
                 onClick={() =>
+                  runAction('pillar-audit', async () => {
+                    const r = await api.runPillarAudits(repoFilter, false);
+                    return `Audited ${r.report.audits.length} repo/app workspace(s) across Performance, Security & Auth, Cost & Billing, and Goals.`;
+                  })
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#e5e3dc] bg-white px-3 py-2 text-xs font-medium text-[#111110] hover:border-[#111110] disabled:opacity-50"
+              >
+                <ShieldCheck className="h-3.5 w-3.5 text-[#0e6b44]" />
+                {busy === 'pillar-audit' ? 'Auditing…' : 'Run Pillar Audit'}
+              </button>
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() =>
                   runAction('scan', async () => {
                     const r = await api.scanObjectives(repoFilter);
                     return `Scanned ${r.objectives.length} app objective manifest(s).`;
@@ -348,6 +544,7 @@ export function AppsGoalsView({ projects, factory, orca, readOnly, onRefresh, on
       <div className="space-y-6">
         {filteredProjects.map((repo) => {
           const repoObjectives = allObjectives.filter((o) => o.repo_name === repo.name);
+          const repoAudit = findAudit(repo.name, '');
           const repoPRs = allPRs.filter((p) => p.repo_name === repo.name);
           const repoIssues = allNeedsHuman.filter((i) => i.repo_name === repo.name);
           const repoInOrca = orcaRepos.some((r) => repo.local_path && r.path === repo.local_path);
@@ -421,6 +618,8 @@ export function AppsGoalsView({ projects, factory, orca, readOnly, onRefresh, on
                   </div>
                 )}
               </div>
+
+              {renderPillarScorecard(repoAudit, true)}
 
               {repoObjectives.length > 0 ? (
                 <div className="grid gap-4 md:grid-cols-2">

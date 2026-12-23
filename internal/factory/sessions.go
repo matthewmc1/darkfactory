@@ -106,16 +106,29 @@ func (e *Engine) RecordPRReviewSession(ctx context.Context, pr store.PRReview, d
 		sess.DeliverySummary = fmt.Sprintf("PR #%d undergoing CI (%s) and adversarial review.", pr.PRNumber, pr.CIStatus)
 	}
 	_, _ = e.Store.UpsertAutomationSession(ctx, sess)
+	e.syncJiraTicketFromPR(ctx, pr)
 }
 
-// RecordPRDeliveredSession marks the linked automation session as delivered once merged on GitHub or via 1-tap approval.
+// RecordPRDeliveredSession marks the linked automation session and Jira ticket as delivered once merged on GitHub or via 1-tap approval.
 func (e *Engine) RecordPRDeliveredSession(ctx context.Context, pr store.PRReview, actor, note string) {
 	if e.Store == nil {
 		return
 	}
+	// Always sync any linked Jira ticket (by [KEY] in PR title, issue number, or PR number) even if no prior PR session exists.
+	e.syncJiraTicketFromPR(ctx, pr)
+
 	sess, err := e.Store.FindAutomationSessionByPR(ctx, pr.RepoName, pr.PRNumber)
+	if err != nil && pr.IssueNumber > 0 {
+		sess, err = e.Store.FindAutomationSessionByIssue(ctx, pr.RepoName, pr.IssueNumber)
+	}
 	if err != nil {
 		return
+	}
+	if pr.PRNumber > 0 {
+		sess.PRNumber = pr.PRNumber
+	}
+	if pr.PRURL != "" {
+		sess.PRURL = pr.PRURL
 	}
 	now := store.NowUTC()
 	if pr.State == "approved_merged" || pr.State == "auto_merged" {
@@ -144,6 +157,51 @@ func (e *Engine) RecordPRDeliveredSession(ctx context.Context, pr store.PRReview
 		Detail:  note,
 	})
 	_, _ = e.Store.UpsertAutomationSession(ctx, sess)
+}
+
+func (e *Engine) syncJiraTicketFromPR(ctx context.Context, pr store.PRReview) {
+	if e.Store == nil {
+		return
+	}
+	key := ExtractJiraKey(pr.Title)
+	var tk store.JiraTicket
+	var found bool
+	if key != "" {
+		if existing, err := e.Store.GetJiraTicket(ctx, key); err == nil {
+			tk = existing
+			found = true
+		}
+	}
+	if !found && (pr.IssueNumber > 0 || pr.PRNumber > 0) {
+		if list, err := e.Store.ListJiraTickets(ctx, pr.RepoName, "", 80); err == nil {
+			for _, item := range list {
+				if (pr.PRNumber > 0 && item.PRNumber == pr.PRNumber) || (pr.IssueNumber > 0 && item.GitHubIssueNumber == pr.IssueNumber) {
+					tk = item
+					found = true
+					break
+				}
+			}
+		}
+	}
+	if !found {
+		return
+	}
+	if pr.PRNumber > 0 {
+		tk.PRNumber = pr.PRNumber
+	}
+	if pr.PRURL != "" {
+		tk.PRURL = pr.PRURL
+	}
+	switch pr.State {
+	case "auto_merged", "approved_merged":
+		tk.WorkflowState = "delivered"
+		tk.Status = "Done"
+	case "escalated_human", "pending_review":
+		if tk.WorkflowState != "delivered" {
+			tk.WorkflowState = "in_review"
+		}
+	}
+	_, _ = e.Store.UpsertJiraTicket(ctx, tk)
 }
 
 // RecordPlannerSession captures Objective Planner KPI gap analysis and created tickets as a reviewable context session.

@@ -1,6 +1,8 @@
 import type {
   ActionableInsight,
   Approval,
+  AuditFinding,
+  AuditRunReport,
   AutomationSession,
   BlueprintSpec,
   ChangeUnit,
@@ -12,6 +14,9 @@ import type {
   FactoryStatusResponse,
   HarnessCatalog,
   HarnessLicenseStatus,
+  JiraConfig,
+  JiraConnectionStatus,
+  JiraTicket,
   MeResponse,
   MergeBatch,
   OpsStatusResponse,
@@ -662,6 +667,70 @@ export const api = {
       `/api/v1/factory/sessions/${encodeURIComponent(id)}/review`,
       { method: 'POST', body: JSON.stringify(payload) },
     ),
+
+  // Periodic Pillar Audits (Performance, Security & Auth, Cost & Billing, Goals) & Goal-Gap Backlog Promotion
+  runPillarAudits: (repo?: string, createBacklogTickets = false) =>
+    request<{ ok: boolean; report: AuditRunReport; status: FactoryStatusResponse }>('/api/v1/factory/audits/run', {
+      method: 'POST',
+      body: JSON.stringify({ repo: repo || '', create_backlog_tickets: createBacklogTickets }),
+    }),
+  promoteAuditGap: (payload: { repo_name: string; app_name?: string; finding_id: string; ai_ready: boolean }) =>
+    request<{
+      ok: boolean;
+      finding: AuditFinding;
+      job?: WorkerJob;
+      session?: AutomationSession;
+      status: FactoryStatusResponse;
+    }>('/api/v1/factory/audits/promote-gap', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Unified Jira <-> GitHub PR Ticket Workflow (Orca Jira + Jira Cloud REST v3 + Direct Key Import)
+  getJiraStatus: () =>
+    request<{ config: JiraConfig; status: JiraConnectionStatus; tickets: JiraTicket[] }>('/api/v1/factory/jira/status'),
+  updateJiraConfig: (patch: Partial<JiraConfig>) =>
+    request<{ ok: boolean; config: JiraConfig; status: FactoryStatusResponse }>('/api/v1/factory/jira/config', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  syncJiraTickets: () =>
+    request<{ ok: boolean; mode: string; synced: number; status: FactoryStatusResponse }>('/api/v1/factory/jira/sync', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  importJiraTicket: (payload: {
+    key: string;
+    title: string;
+    repo_name?: string;
+    app_name?: string;
+    workstream?: string;
+    priority?: string;
+    body_markdown?: string;
+    html_url?: string;
+    move_ai_ready?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      ticket: JiraTicket;
+      job?: WorkerJob;
+      session?: AutomationSession;
+      status: FactoryStatusResponse;
+    }>('/api/v1/factory/jira/tickets', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  promoteJiraTicketAIReady: (key: string, repoName?: string, appName?: string) =>
+    request<{
+      ok: boolean;
+      ticket: JiraTicket;
+      job: WorkerJob;
+      session: AutomationSession;
+      status: FactoryStatusResponse;
+    }>(`/api/v1/factory/jira/tickets/${encodeURIComponent(key)}/ai-ready`, {
+      method: 'POST',
+      body: JSON.stringify({ repo_name: repoName || '', app_name: appName || '' }),
+    }),
 
   // Native Orca Runtime Bridge (per-app workspaces, repo sync & thread-continuing handoffs)
   getOrcaStatus: (fresh = false) =>

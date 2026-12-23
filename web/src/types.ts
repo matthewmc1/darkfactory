@@ -649,6 +649,8 @@ export interface FactoryPipelineFunnel {
   open_incidents: number;
   sessions_awaiting_review?: number;
   sessions_delivered?: number;
+  jira_needs_human?: number;
+  jira_ai_ready?: number;
 }
 
 export interface AppKPI {
@@ -890,7 +892,7 @@ export interface DeliveryArtifact {
 
 export interface AutomationSession {
   id: string;
-  kind: 'worker_job' | 'pr_review' | 'planner' | 'sre_triage' | 'orca_handoff' | string;
+  kind: 'worker_job' | 'pr_review' | 'planner' | 'sre_triage' | 'orca_handoff' | 'pillar_audit' | string;
   repo_name: string;
   app_name?: string;
   title: string;
@@ -921,6 +923,92 @@ export interface AutomationSession {
   updated_at: string;
 }
 
+export interface AuditFinding {
+  id: string;
+  pillar: 'performance' | 'security_auth' | 'cost_billing' | 'backlog_gap' | string;
+  severity: 'low' | 'medium' | 'high' | 'critical' | string;
+  title: string;
+  detail: string;
+  workstream: string;
+  recommended_ticket_title: string;
+  scope_paths: string[];
+  ticket_created?: boolean;
+  github_issue_number?: number;
+  github_issue_url?: string;
+  jira_key?: string;
+}
+
+export interface WorkstreamAudit {
+  id: string;
+  repo_name: string;
+  app_name: string;
+  performance_score: number;
+  performance_summary: string;
+  security_auth_score: number;
+  security_auth_summary: string;
+  cost_billing_score: number;
+  cost_billing_summary: string;
+  goal_alignment_score: number;
+  goal_alignment_summary: string;
+  overall_score: number;
+  findings: AuditFinding[];
+  audited_at: string;
+}
+
+export interface AuditRunReport {
+  audited_at: string;
+  audits: WorkstreamAudit[];
+  tickets_created: string[];
+  session_id?: string;
+}
+
+export interface JiraConfig {
+  enabled: boolean;
+  mode: 'auto' | 'orca' | 'rest' | string;
+  base_url: string;
+  email: string;
+  project_keys: string[];
+  default_repo: string;
+  jql_filter: string;
+  ai_ready_label: string;
+  ai_ready_status: string;
+  mirror_to_github: boolean;
+  sync_interval_min: number;
+  updated_at: string;
+}
+
+export interface JiraConnectionStatus {
+  connected: boolean;
+  mode: 'orca_jira' | 'jira_rest' | 'unconfigured' | string;
+  site_url?: string;
+  detail: string;
+  setup_hint?: string;
+}
+
+export interface JiraTicket {
+  key: string;
+  project_key: string;
+  repo_name: string;
+  app_name?: string;
+  workstream: string;
+  title: string;
+  body_markdown: string;
+  status: string;
+  priority: string;
+  labels: string[];
+  assignee?: string;
+  html_url?: string;
+  source: 'orca_jira' | 'jira_rest' | 'manual' | string;
+  workflow_state: 'needs_human' | 'ai_ready' | 'in_progress' | 'in_review' | 'delivered' | string;
+  github_issue_number?: number;
+  github_issue_url?: string;
+  pr_number?: number;
+  pr_url?: string;
+  worker_job_id?: string;
+  session_id?: string;
+  updated_at: string;
+}
+
 export interface FactoryStatusResponse {
   config: FactoryLoopConfig;
   funnel: FactoryPipelineFunnel;
@@ -947,4 +1035,8 @@ export interface FactoryStatusResponse {
   workers: WorkerNode[];
   jobs: WorkerJob[];
   automation_sessions?: AutomationSession[];
+  audits?: WorkstreamAudit[];
+  jira_tickets?: JiraTicket[];
+  jira_config?: JiraConfig;
+  jira_status?: JiraConnectionStatus;
 }

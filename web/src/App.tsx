@@ -212,9 +212,10 @@ export function App() {
       (p) => p.state === 'escalated_human' || p.state === 'pending_review',
     ).length;
     const issues = factoryStatus?.needs_human_issues.length ?? 0;
+    const jiraPending = (factoryStatus?.jira_tickets ?? []).filter((t) => t.workflow_state === 'needs_human').length;
     const incidents = (factoryStatus?.incidents ?? []).filter((i) => i.status !== 'resolved').length;
     const guards = approvals.filter((a) => a.status === 'pending' && a.kind !== 'pr_merge').length;
-    return prs + issues + incidents + guards;
+    return prs + issues + jiraPending + incidents + guards;
   }, [factoryStatus, approvals]);
 
   const activeFleetCount = useMemo(() => {

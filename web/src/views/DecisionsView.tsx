@@ -10,9 +10,11 @@ import {
   GitPullRequest,
   Layers,
   Play,
+  Plus,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  Ticket,
   XCircle,
 } from 'lucide-react';
 import { useState } from 'react';
@@ -93,8 +95,24 @@ export function DecisionsView({ factory, orca, approvals, runs, projects, readOn
   const [expandedDiff, setExpandedDiff] = useState<Record<string, { diff: string; loading?: boolean; error?: string }>>({});
   const [selectedRepo, setSelectedRepo] = useState<string>('');
   const [selectedApp, setSelectedApp] = useState<string>('');
+  const [showJiraPanel, setShowJiraPanel] = useState(false);
+  const [jiraKey, setJiraKey] = useState('');
+  const [jiraTitle, setJiraTitle] = useState('');
+  const [jiraTargetRepo, setJiraTargetRepo] = useState('');
+  const [jiraTargetApp, setJiraTargetApp] = useState('');
+  const [jiraBaseURL, setJiraBaseURL] = useState('');
+  const [jiraProjects, setJiraProjects] = useState('');
+  const [jiraConfigLoaded, setJiraConfigLoaded] = useState(false);
 
   const realRepos = projects.filter((p) => p.name.includes('/') && !p.name.startsWith('org/'));
+  const jiraStatus = factory?.jira_status;
+  const jiraConfig = factory?.jira_config;
+  if (jiraConfig && !jiraConfigLoaded) {
+    setJiraBaseURL(jiraConfig.base_url || '');
+    setJiraProjects((jiraConfig.project_keys ?? []).join(', '));
+    setJiraTargetRepo(jiraConfig.default_repo || realRepos[0]?.name || '');
+    setJiraConfigLoaded(true);
+  }
 
   const togglePRDiff = async (prId: string) => {
     if (expandedDiff[prId]) {
@@ -155,11 +173,13 @@ export function DecisionsView({ factory, orca, approvals, runs, projects, readOn
     (pr) => pr.state === 'escalated_human' || pr.state === 'pending_review',
   );
   const allNeedsHuman = factory?.needs_human_issues ?? [];
+  const allJiraTickets = factory?.jira_tickets ?? [];
   const allOpenIncidents = (factory?.incidents ?? []).filter((i) => i.status !== 'resolved');
 
   const countForRepo = (repoName: string) =>
     allEscalatedPRs.filter((p) => p.repo_name === repoName).length +
     allNeedsHuman.filter((i) => i.repo_name === repoName).length +
+    allJiraTickets.filter((j) => j.repo_name === repoName && j.workflow_state === 'needs_human').length +
     allOpenIncidents.filter((i) => i.repo_name === repoName).length;
 
   // App Workspaces discovered for the selected repo (or all repos)
@@ -188,13 +208,23 @@ export function DecisionsView({ factory, orca, approvals, runs, projects, readOn
 
   const escalatedPRs = allEscalatedPRs.filter((pr) => matchesScope(pr.repo_name, inferPRApp(pr)));
   const needsHumanIssues = allNeedsHuman.filter((iss) => matchesScope(iss.repo_name, inferIssueApp(iss)));
+  const scopedJiraTickets = allJiraTickets.filter((tk) =>
+    matchesScope(tk.repo_name || '', tk.app_name || '') || (!selectedRepo && !selectedApp),
+  );
+  const jiraNeedsHuman = scopedJiraTickets.filter((tk) => tk.workflow_state === 'needs_human');
   const openIncidents = allOpenIncidents.filter((inc) => matchesScope(inc.repo_name, inc.app_name));
   const sessionsAwaitingReview = (factory?.automation_sessions ?? []).filter(
     (s) => s.delivery_status === 'awaiting_review' && matchesScope(s.repo_name, s.app_name ?? ''),
   );
   const pendingGuardApprovals = approvals.filter((a) => a.status === 'pending' && a.kind !== 'pr_merge');
   const activeAgents = runs.filter((r) => r.state === 'working' || r.state === 'starting').length + (factory?.funnel.active_jobs ?? 0);
-  const totalDecisions = escalatedPRs.length + needsHumanIssues.length + openIncidents.length + pendingGuardApprovals.length + sessionsAwaitingReview.length;
+  const totalDecisions =
+    escalatedPRs.length +
+    needsHumanIssues.length +
+    jiraNeedsHuman.length +
+    openIncidents.length +
+    pendingGuardApprovals.length +
+    sessionsAwaitingReview.length;
 
   const orcaWorkspaces = orca?.workspaces ?? [];
   const hasOrcaPRWorkspace = (prNumber: number) =>
@@ -219,6 +249,17 @@ export function DecisionsView({ factory, orca, approvals, runs, projects, readOn
 
         {!readOnly && (
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowJiraPanel((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#e5e3dc] bg-white px-3 py-2 text-xs font-medium text-[#111110] transition hover:border-[#111110]"
+            >
+              <Ticket className="h-3.5 w-3.5 text-[#0e6b44]" />
+              Jira ({scopedJiraTickets.length})
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${jiraStatus?.connected ? 'bg-[#0e6b44]' : 'bg-[#d9481e]'}`}
+              />
+            </button>
             <button
               type="button"
               disabled={busy !== null}
@@ -336,6 +377,169 @@ export function DecisionsView({ factory, orca, approvals, runs, projects, readOn
         </div>
       )}
 
+      {/* Collapsible Jira Bridge Sync & Direct Ticket Intake Panel */}
+      {showJiraPanel && !readOnly && (
+        <section className="space-y-3 rounded-xl border border-[#e5e3dc] bg-white p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-2 text-xs font-semibold text-[#111110]">
+                <Ticket className="h-3.5 w-3.5 text-[#0e6b44]" />
+                Jira → GitHub PR Workflow
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                    jiraStatus?.connected
+                      ? 'bg-[#e7f4ee] text-[#0e6b44]'
+                      : 'bg-[#fef4e5] text-[#9a5504]'
+                  }`}
+                >
+                  {jiraStatus?.connected ? jiraStatus.mode : 'Manual / Connect Orca Jira'}
+                </span>
+              </div>
+              <p className="mt-0.5 text-[11px] text-[#57554e]">
+                {jiraStatus?.detail || 'Move Jira tickets to ai-ready inside darkfactory to mirror them into GitHub Issues + PRs and queue autonomous workers.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() =>
+                runAction('jira-sync', async () => {
+                  const r = await api.syncJiraTickets();
+                  return `Synced ${r.synced} Jira ticket(s) via ${r.mode}.`;
+                })
+              }
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#111110] bg-white px-3 py-1.5 text-xs font-medium text-[#111110] hover:bg-[#f4f3ee] disabled:opacity-50"
+            >
+              <RefreshCw className="h-3 w-3" />
+              {busy === 'jira-sync' ? 'Syncing…' : 'Sync Jira'}
+            </button>
+          </div>
+
+          {/* Quick Import / Intake Jira Ticket */}
+          <div className="grid gap-2 rounded-lg border border-[#efede7] bg-[#faf9f6] p-3 sm:grid-cols-12">
+            <input
+              type="text"
+              value={jiraKey}
+              onChange={(e) => setJiraKey(e.target.value)}
+              placeholder="Jira Key (e.g. EXO-101)"
+              className="rounded-md border border-[#e5e3dc] bg-white px-2.5 py-1.5 font-mono-code text-xs text-[#111110] sm:col-span-2"
+            />
+            <input
+              type="text"
+              value={jiraTitle}
+              onChange={(e) => setJiraTitle(e.target.value)}
+              placeholder="Ticket summary / acceptance goal"
+              className="rounded-md border border-[#e5e3dc] bg-white px-2.5 py-1.5 text-xs text-[#111110] sm:col-span-4"
+            />
+            <select
+              aria-label="Target repo for Jira ticket"
+              value={jiraTargetRepo || selectedRepo || realRepos[0]?.name || ''}
+              onChange={(e) => setJiraTargetRepo(e.target.value)}
+              className="rounded-md border border-[#e5e3dc] bg-white px-2 py-1.5 text-xs text-[#111110] sm:col-span-3"
+            >
+              {realRepos.map((r) => (
+                <option key={r.id} value={r.name}>
+                  {r.name}
+                </option>
+              ))}
+            </select>
+            <input
+              type="text"
+              value={jiraTargetApp}
+              onChange={(e) => setJiraTargetApp(e.target.value)}
+              placeholder="app (optional)"
+              className="rounded-md border border-[#e5e3dc] bg-white px-2 py-1.5 font-mono-code text-xs text-[#111110] sm:col-span-3"
+            />
+            <div className="flex flex-wrap items-center justify-end gap-2 sm:col-span-12">
+              <button
+                type="button"
+                disabled={busy !== null || !jiraKey.trim() || !jiraTitle.trim()}
+                onClick={() =>
+                  runAction('jira-import', async () => {
+                    const r = await api.importJiraTicket({
+                      key: jiraKey.trim(),
+                      title: jiraTitle.trim(),
+                      repo_name: jiraTargetRepo || selectedRepo || realRepos[0]?.name,
+                      app_name: jiraTargetApp.trim(),
+                      move_ai_ready: false,
+                    });
+                    setJiraKey('');
+                    setJiraTitle('');
+                    return `Imported Jira ${r.ticket.key} into Decisions queue.`;
+                  })
+                }
+                className="inline-flex items-center gap-1 rounded-md border border-[#e5e3dc] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111110] hover:border-[#111110] disabled:opacity-50"
+              >
+                <Plus className="h-3 w-3" />
+                Import Ticket
+              </button>
+              <button
+                type="button"
+                disabled={busy !== null || !jiraKey.trim() || !jiraTitle.trim()}
+                onClick={() =>
+                  runAction('jira-import-air', async () => {
+                    const r = await api.importJiraTicket({
+                      key: jiraKey.trim(),
+                      title: jiraTitle.trim(),
+                      repo_name: jiraTargetRepo || selectedRepo || realRepos[0]?.name,
+                      app_name: jiraTargetApp.trim(),
+                      move_ai_ready: true,
+                    });
+                    setJiraKey('');
+                    setJiraTitle('');
+                    return `Imported Jira ${r.ticket.key} and moved -> ai-ready${r.job ? ` (job ${r.job.id})` : ''}.`;
+                  })
+                }
+                className="inline-flex items-center gap-1 rounded-md bg-[#0e6b44] px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50"
+              >
+                Import &amp; Move → ai-ready
+                <ArrowRight className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+
+          {/* Compact Jira Site Settings */}
+          <div className="flex flex-wrap items-center gap-2 border-t border-[#efede7] pt-2.5 text-xs">
+            <input
+              type="text"
+              value={jiraBaseURL}
+              onChange={(e) => setJiraBaseURL(e.target.value)}
+              placeholder="https://your-org.atlassian.net"
+              className="min-w-[200px] flex-1 rounded-md border border-[#e5e3dc] bg-[#faf9f6] px-2.5 py-1 text-xs text-[#111110]"
+            />
+            <input
+              type="text"
+              value={jiraProjects}
+              onChange={(e) => setJiraProjects(e.target.value)}
+              placeholder="Project keys (e.g. EXO, SUB)"
+              className="w-44 rounded-md border border-[#e5e3dc] bg-[#faf9f6] px-2.5 py-1 font-mono-code text-xs text-[#111110]"
+            />
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() =>
+                runAction('jira-cfg', async () => {
+                  const keys = jiraProjects
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean);
+                  await api.updateJiraConfig({
+                    base_url: jiraBaseURL.trim(),
+                    project_keys: keys,
+                    default_repo: jiraTargetRepo || realRepos[0]?.name || '',
+                    mirror_to_github: true,
+                  });
+                  return 'Saved Jira workflow configuration.';
+                })
+              }
+              className="rounded-md bg-[#111110] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#2a2a28] disabled:opacity-50"
+            >
+              Save Jira Config
+            </button>
+          </div>
+        </section>
+      )}
+
       {/* 4-Metric Pulse Strip */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <div className="rounded-xl border border-[#e5e3dc] bg-white p-4">
@@ -344,7 +548,7 @@ export function DecisionsView({ factory, orca, approvals, runs, projects, readOn
             {totalDecisions}
           </div>
           <div className="mt-0.5 text-[11px] text-[#57554e]">
-            {escalatedPRs.length} PR · {needsHumanIssues.length} ticket · {openIncidents.length} SRE
+            {escalatedPRs.length} PR · {needsHumanIssues.length} GH · {jiraNeedsHuman.length} Jira · {openIncidents.length} SRE
           </div>
         </div>
         <div className="rounded-xl border border-[#e5e3dc] bg-white p-4">
@@ -712,6 +916,118 @@ export function DecisionsView({ factory, orca, approvals, runs, projects, readOn
                 </div>
               );
             })}
+          </div>
+        </section>
+      )}
+
+      {/* 3b. Jira Tickets -> Move directly to ai-ready & mirror into GitHub PR workflow */}
+      {scopedJiraTickets.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="flex items-center gap-2 text-sm font-semibold text-[#111110]">
+              <Ticket className="h-4 w-4 text-[#0e6b44]" />
+              Jira Tickets → <code className="rounded bg-[#f4f3ee] px-1.5 py-0.5 text-xs">ai-ready</code> &amp; GitHub PR Pipeline ({scopedJiraTickets.length})
+            </h2>
+          </div>
+          <div className="divide-y divide-[#efede7] overflow-hidden rounded-xl border border-[#e5e3dc] bg-white">
+            {scopedJiraTickets.map((tk) => (
+              <div key={tk.key} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#8a877f]">
+                    <span className="rounded bg-[#eef4ff] px-1.5 py-0.5 font-mono-code text-[10px] font-semibold text-[#1d4ed8]">
+                      Jira {tk.key}
+                    </span>
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                        tk.workflow_state === 'delivered'
+                          ? 'bg-[#e7f4ee] text-[#0e6b44]'
+                          : tk.workflow_state === 'needs_human'
+                            ? 'bg-[#fef4e5] text-[#9a5504]'
+                            : 'bg-[#f4f3ee] text-[#111110]'
+                      }`}
+                    >
+                      {tk.workflow_state.replace(/_/g, ' ')}
+                    </span>
+                    {tk.repo_name && <span className="font-mono-code text-[11px]">{tk.repo_name}</span>}
+                    {tk.app_name && (
+                      <span className="rounded bg-[#fef4e5] px-1.5 py-0.5 font-mono-code text-[10px] font-medium text-[#9a5504]">
+                        apps/{tk.app_name}
+                      </span>
+                    )}
+                    {tk.github_issue_number ? (
+                      <a
+                        href={tk.github_issue_url || '#'}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-0.5 rounded bg-[#f4f3ee] px-1.5 py-0.5 font-mono-code text-[10px] text-[#111110] hover:underline"
+                      >
+                        GH #{tk.github_issue_number}
+                        <ExternalLink className="h-2.5 w-2.5" />
+                      </a>
+                    ) : null}
+                    {tk.pr_number ? (
+                      <a
+                        href={tk.pr_url || '#'}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-0.5 rounded bg-[#e7f4ee] px-1.5 py-0.5 font-mono-code text-[10px] font-semibold text-[#0e6b44] hover:underline"
+                      >
+                        PR #{tk.pr_number}
+                        <ExternalLink className="h-2.5 w-2.5" />
+                      </a>
+                    ) : null}
+                    {tk.html_url && (
+                      <a href={tk.html_url} target="_blank" rel="noreferrer" className="hover:text-[#111110]">
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    )}
+                  </div>
+                  <div className="mt-0.5 text-sm font-medium text-[#111110]">{tk.title}</div>
+                </div>
+
+                {!readOnly && (
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {tk.repo_name && (
+                      <button
+                        type="button"
+                        disabled={busy !== null}
+                        onClick={() =>
+                          void handoffToOrca(`orca-jira-${tk.key}`, {
+                            kind: tk.github_issue_number ? 'issue' : 'app',
+                            repo_name: tk.repo_name,
+                            app_name: tk.app_name || undefined,
+                            issue_number: tk.github_issue_number || undefined,
+                          })
+                        }
+                        className="rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-2.5 py-1.5 text-[11px] font-medium text-[#111110] hover:border-[#111110] disabled:opacity-50"
+                      >
+                        Orca
+                      </button>
+                    )}
+                    {tk.workflow_state === 'needs_human' && (
+                      <button
+                        type="button"
+                        disabled={busy !== null}
+                        onClick={() =>
+                          runAction(`jira-air-${tk.key}`, async () => {
+                            const r = await api.promoteJiraTicketAIReady(
+                              tk.key,
+                              tk.repo_name || selectedRepo || realRepos[0]?.name,
+                              tk.app_name,
+                            );
+                            return `Moved Jira ${r.ticket.key} -> ai-ready${r.ticket.github_issue_number ? ` (GitHub #${r.ticket.github_issue_number})` : ''} and queued job ${r.job.id}.`;
+                          })
+                        }
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[#0e6b44] px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50"
+                      >
+                        {busy === `jira-air-${tk.key}` ? 'Moving…' : 'Move → ai-ready'}
+                        <ArrowRight className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            ))}
           </div>
         </section>
       )}
