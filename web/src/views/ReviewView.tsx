@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../api';
+import { ActiveBuildCard } from '../components/ActiveBuildInspector';
 import { AutomationSessionList } from '../components/AutomationSessionList';
 import {
   dedupeAutomationSessions,
@@ -823,64 +824,32 @@ export function ReviewView({ factory, orca, approvals, projects, readOnly, onRef
                 <span>AI-Ready &amp; Active Builds ({activeWorkerJobs.length + aiReadyIssues.length})</span>
                 <span className="text-[10px] font-medium">Picked up automatically by df worker</span>
               </div>
-              <div className="divide-y divide-[#efede7]">
+              <div className="space-y-2 p-3">
                 {activeWorkerJobs.map((j) => (
-                  <div key={j.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                        <span className="rounded-full bg-[#e7f4ee] px-2 py-0.5 text-[10px] font-semibold uppercase text-[#0e6b44]">
-                          {j.status}
-                        </span>
-                        <span className="rounded bg-[#f4f3ee] px-1.5 py-0.5 text-[10px] font-semibold text-[#111110]">
-                          {productDisplayName(j.app_name, objectives, j.repo_name)}
-                        </span>
-                        {j.github_issue_number ? (
-                          <a
-                            href={`https://github.com/${j.repo_name}/issues/${j.github_issue_number}`}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-0.5 font-mono-code text-[11px] text-[#57554e] hover:text-[#111110]"
-                          >
-                            #{j.github_issue_number}
-                            <ExternalLink className="h-2.5 w-2.5" />
-                          </a>
-                        ) : null}
-                      </div>
-                      <div className="mt-1 text-sm font-medium text-[#111110]">{j.title}</div>
-                      {j.result_summary && <p className="mt-0.5 text-[11px] text-[#57554e]">{j.result_summary}</p>}
-                    </div>
-                    {!readOnly && j.status === 'failed' && (
-                      <button
-                        type="button"
-                        disabled={busy !== null}
-                        onClick={() =>
-                          void runAction(`req-${j.id}`, async () => {
-                            await api.requeueWorkerJob(j.id);
-                            return `Re-queued job ${j.id} for immediate worker pickup.`;
-                          })
-                        }
-                        className="shrink-0 whitespace-nowrap rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-2.5 py-1.5 text-[11px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110]"
-                      >
-                        Retry
-                      </button>
-                    )}
-                  </div>
+                  <ActiveBuildCard
+                    key={j.id}
+                    job={j}
+                    objectives={objectives}
+                    readOnly={readOnly}
+                    onRefresh={onRefresh}
+                    onNotice={setNotice}
+                  />
                 ))}
                 {aiReadyIssues
                   .filter((iss) => !activeWorkerJobs.some((j) => j.repo_name === iss.repo_name && j.github_issue_number === iss.github_number))
                   .map((iss) => (
-                    <div key={iss.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                    <div key={iss.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#e5e3dc] bg-[#faf9f6] px-3.5 py-2.5">
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5 text-xs">
                           <span className="rounded-full bg-[#e7f4ee] px-2 py-0.5 text-[10px] font-semibold text-[#0e6b44]">
                             ai-ready
                           </span>
-                          <span className="rounded bg-[#f4f3ee] px-1.5 py-0.5 text-[10px] font-semibold text-[#111110]">
+                          <span className="rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-[#111110] ring-1 ring-[#e5e3dc]">
                             {productDisplayName(inferIssueApp(iss), objectives, iss.repo_name)}
                           </span>
                           <span className="font-mono-code text-[11px] text-[#8a877f]">#{iss.github_number}</span>
                         </div>
-                        <div className="mt-1 text-sm font-medium text-[#111110]">{iss.title}</div>
+                        <div className="mt-1 text-xs font-semibold text-[#111110]">{iss.title}</div>
                       </div>
                     </div>
                   ))}

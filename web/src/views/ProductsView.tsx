@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../api';
+import { ActiveBuildCard } from '../components/ActiveBuildInspector';
 import {
   PILLAR_LABELS,
   formatMetricValue,
@@ -592,22 +593,16 @@ export function ProductsView({
               View Review &amp; Queue →
             </button>
           </div>
-          <div className="mt-2 space-y-1.5">
+          <div className="mt-2.5 space-y-2">
             {activeJobs.slice(0, 3).map((j) => (
-              <div key={j.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#b7e2cd] bg-white px-3 py-2 text-xs">
-                <div className="min-w-0 flex-1">
-                  <span className="mr-1.5 rounded bg-[#f4f3ee] px-1.5 py-0.5 text-[10px] font-semibold text-[#111110]">
-                    {productDisplayName(j.app_name, objectives, j.repo_name)}
-                  </span>
-                  <span className="font-semibold text-[#111110]">
-                    {j.github_issue_number ? `#${j.github_issue_number} · ` : ''}{j.title}
-                  </span>
-                  {j.result_summary && <span className="ml-2 text-[11px] text-[#57554e]">— {j.result_summary}</span>}
-                </div>
-                <span className="shrink-0 whitespace-nowrap rounded-full bg-[#e7f4ee] px-2 py-0.5 text-[10px] font-semibold uppercase text-[#0e6b44]">
-                  {j.status}
-                </span>
-              </div>
+              <ActiveBuildCard
+                key={j.id}
+                job={j}
+                objectives={objectives}
+                readOnly={readOnly}
+                onRefresh={onRefresh}
+                onNotice={setNotice}
+              />
             ))}
           </div>
         </section>

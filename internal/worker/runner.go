@@ -55,7 +55,26 @@ type Executor interface {
 // CLIExecutor invokes real subscription-authenticated `claude` / `agy` CLIs with API key scrubbing.
 type CLIExecutor struct{}
 
-func (CLIExecutor) Execute(ctx context.Context, workdir string, _ store.WorkerJob, runner, prompt string) (ExecResult, error) {
+func openWorkerJobLog(jobID string) *os.File {
+	if strings.TrimSpace(jobID) == "" || strings.ContainsAny(jobID, "/\\") {
+		return nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
+	}
+	logDir := filepath.Join(home, ".darkfactory", "worker-workspaces", "logs")
+	if err := os.MkdirAll(logDir, 0o750); err != nil {
+		return nil
+	}
+	f, err := os.OpenFile(filepath.Join(logDir, jobID+".log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+	if err != nil {
+		return nil
+	}
+	return f
+}
+
+func (CLIExecutor) Execute(ctx context.Context, workdir string, job store.WorkerJob, runner, prompt string) (ExecResult, error) {
 	probe := harness.ProbeHarnessAuth(ctx, runner, "")
 	if !probe.Installed || !probe.Authenticated || probe.BinaryPath == "" {
 		return ExecResult{}, fmt.Errorf("runner %s is not installed and authenticated (%s)", runner, probe.StatusDetail)
@@ -75,8 +94,17 @@ func (CLIExecutor) Execute(ctx context.Context, workdir string, _ store.WorkerJo
 	cmd := exec.CommandContext(cmdCtx, wrapped[0], wrapped[1:]...)
 	cmd.Dir = workdir
 	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	logFile := openWorkerJobLog(job.ID)
+	if logFile != nil {
+		defer logFile.Close()
+		fmt.Fprintf(logFile, "\n=== [%s] Running %s in %s ===\n", time.Now().UTC().Format("15:04:05"), runner, workdir)
+		mw := io.MultiWriter(&out, logFile)
+		cmd.Stdout = mw
+		cmd.Stderr = mw
+	} else {
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+	}
 	err := cmd.Run()
 	text := strings.TrimSpace(out.String())
 	if err != nil {
@@ -359,7 +387,7 @@ func (r *Runner) executeLeasedJob(ctx context.Context, job store.WorkerJob) {
 
 		// Run repo-specific verification checks inside the isolated worktree.
 		_ = r.reportJobRich(ctx, job.ID, "running", "", chosenRunner, branch, 0, "", fmt.Sprintf("Verifying build & tests in %s", branch), "", "")
-		verifyOut, verifyErr := runRepoVerification(ctx, wtPath, job.AppName)
+		verifyOut, verifyErr := runRepoVerification(ctx, wtPath, job.AppName, job.ID)
 		lastVerifyOut = verifyOut
 		if verifyErr == nil {
 			break
@@ -548,9 +576,28 @@ func cleanupWorktree(repoPath, wtPath string) {
 	_ = os.RemoveAll(wtPath)
 }
 
-func runRepoVerification(ctx context.Context, wtPath, appName string) (string, error) {
+func runRepoVerification(ctx context.Context, wtPath, appName, jobID string) (string, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
+
+	runCmd := func(dir, name string, args ...string) (string, error) {
+		cmd := exec.CommandContext(cmdCtx, name, args...)
+		cmd.Dir = dir
+		var buf bytes.Buffer
+		logFile := openWorkerJobLog(jobID)
+		if logFile != nil {
+			defer logFile.Close()
+			fmt.Fprintf(logFile, "\n=== [%s] Verifying (%s %s) ===\n", time.Now().UTC().Format("15:04:05"), name, strings.Join(args, " "))
+			mw := io.MultiWriter(&buf, logFile)
+			cmd.Stdout = mw
+			cmd.Stderr = mw
+		} else {
+			cmd.Stdout = &buf
+			cmd.Stderr = &buf
+		}
+		err := cmd.Run()
+		return buf.String(), err
+	}
 
 	// 1. Substrate / monorepo scoped check script if present.
 	if _, err := os.Stat(filepath.Join(wtPath, "scripts", "check-all.sh")); err == nil {
@@ -558,26 +605,17 @@ func runRepoVerification(ctx context.Context, wtPath, appName string) (string, e
 		if appName != "" {
 			args = []string{"scripts/check-all.sh", "--app", appName}
 		}
-		cmd := exec.CommandContext(cmdCtx, "bash", args...)
-		cmd.Dir = wtPath
-		out, err := cmd.CombinedOutput()
-		return string(out), err
+		return runCmd(wtPath, "bash", args...)
 	}
 	// 2. Go repo verification.
 	if _, err := os.Stat(filepath.Join(wtPath, "go.mod")); err == nil {
-		cmd := exec.CommandContext(cmdCtx, "go", "test", "./...")
-		cmd.Dir = wtPath
-		out, err := cmd.CombinedOutput()
-		return string(out), err
+		return runCmd(wtPath, "go", "test", "./...")
 	}
 	// 3. App-scoped package.json verification.
 	if appName != "" {
 		appDir := filepath.Join(wtPath, "apps", appName)
 		if _, err := os.Stat(filepath.Join(appDir, "package.json")); err == nil {
-			cmd := exec.CommandContext(cmdCtx, "npm", "test")
-			cmd.Dir = appDir
-			out, err := cmd.CombinedOutput()
-			return string(out), err
+			return runCmd(appDir, "npm", "test")
 		}
 	}
 	return "no repository test runner detected (clean pass)", nil

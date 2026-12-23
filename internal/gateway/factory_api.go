@@ -96,6 +96,7 @@ func (s *Server) registerFactoryRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/workers/jobs/lease", s.withWriteAuth(s.handleLeaseWorkerJob))
 	mux.HandleFunc("POST /api/v1/workers/jobs/{id}/complete", s.withWriteAuth(s.handleCompleteWorkerJob))
 	mux.HandleFunc("POST /api/v1/workers/jobs/{id}/requeue", s.withWriteAuth(s.handleRequeueWorkerJob))
+	s.registerWorkerLiveRoutes(mux)
 
 	// Unified Automation Context Sessions & Delivery Review Trail (Desktop + Mobile).
 	s.registerSessionRoutes(mux)

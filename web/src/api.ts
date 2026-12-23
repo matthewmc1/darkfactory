@@ -42,6 +42,7 @@ import type {
   TaskItem,
   TeardownResp,
   WorkerJob,
+  WorkerJobLiveResp,
 } from './types';
 
 function shareQuery(): string {
@@ -624,6 +625,15 @@ export const api = {
   requeueWorkerJob: (jobId: string) =>
     request<{ ok: boolean; job: WorkerJob; status: FactoryStatusResponse }>(
       `/api/v1/workers/jobs/${encodeURIComponent(jobId)}/requeue`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  getWorkerJobLive: (jobId: string, includeDiff = false) =>
+    request<WorkerJobLiveResp>(
+      `/api/v1/workers/jobs/${encodeURIComponent(jobId)}/live${includeDiff ? '?diff=1' : ''}`,
+    ),
+  cancelWorkerJob: (jobId: string) =>
+    request<{ ok: boolean; job: WorkerJob; status: FactoryStatusResponse }>(
+      `/api/v1/workers/jobs/${encodeURIComponent(jobId)}/cancel`,
       { method: 'POST', body: JSON.stringify({}) },
     ),
   simulateGCPIncident: (serviceName: string, title: string, severity = 'P1') =>

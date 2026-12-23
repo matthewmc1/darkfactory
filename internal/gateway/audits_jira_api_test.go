@@ -172,4 +172,20 @@ func TestPillarAuditsAndJiraWorkflowHTTPAPI(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatalf("POST /api/v1/factory/planner/dispatch => %d: %s", rr.Code, rr.Body.String())
 	}
+
+	// 6. Verify Live Build X-Ray inspection & cancel endpoints.
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req(http.MethodGet, "/api/v1/workers/jobs/"+leasedJob.ID+"/live", ""))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/workers/jobs/{id}/live => %d: %s", rr.Code, rr.Body.String())
+	}
+	var liveResp WorkerJobLiveResp
+	if err := json.Unmarshal(rr.Body.Bytes(), &liveResp); err != nil || liveResp.Stage != "queued" {
+		t.Fatalf("unexpected live build snapshot: %+v (err=%v)", liveResp, err)
+	}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req(http.MethodPost, "/api/v1/workers/jobs/"+leasedJob.ID+"/cancel", `{}`))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/workers/jobs/{id}/cancel => %d: %s", rr.Code, rr.Body.String())
+	}
 }

@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../api';
+import { ActiveBuildCard } from '../components/ActiveBuildInspector';
 import { AutomationSessionList } from '../components/AutomationSessionList';
 import { dedupeAutomationSessions, inferPRApp, isRealRun, productDisplayName } from '../lib/format';
 import type { FactoryProject, FactoryStatusResponse, PlannedTicketProposal, Run, ServiceStatus } from '../types';
@@ -50,6 +51,11 @@ export function AutopilotView({
   const jobs = factory?.jobs ?? [];
   const activeJobs = jobs.filter((j) => j.status === 'queued' || j.status === 'leased' || j.status === 'running');
   const realRuns = runs.filter(isRealRun);
+  const activeRuns = realRuns.filter(
+    (r) => r.state === 'working' || r.state === 'starting' || r.state === 'blocked_approval' || r.state === 'failing_over',
+  );
+  const pastRuns = realRuns.filter((r) => !activeRuns.some((a) => a.id === r.id));
+  const [showPastRuns, setShowPastRuns] = useState(false);
   const sessions = dedupeAutomationSessions(factory?.automation_sessions ?? []);
   const shippedPRs = (factory?.pr_reviews ?? []).filter(
     (p) => p.state === 'auto_merged' || p.state === 'approved_merged',
@@ -184,13 +190,18 @@ export function AutopilotView({
         </section>
       )}
 
-      {/* Active Builds & Interactive Agent Runs (Clean — zero org/ demo ghosts) */}
+      {/* Active Builds & Interactive Agent Runs (Full Live X-Ray Inspector!) */}
       <section className="rounded-2xl border border-[#e5e3dc] bg-white p-5">
-        <div className="flex items-center justify-between">
-          <h2 className="flex items-center gap-2 text-sm font-semibold text-[#111110]">
-            <Terminal className="h-4 w-4 text-[#111110]" />
-            Active Builds &amp; Queue ({activeJobs.length + realRuns.length})
-          </h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="flex items-center gap-2 text-sm font-semibold text-[#111110]">
+              <Terminal className="h-4 w-4 text-[#111110]" />
+              Active Builds &amp; Queue ({activeJobs.length + activeRuns.length})
+            </h2>
+            <p className="mt-0.5 text-[11px] text-[#57554e]">
+              Click any build for live X-ray visibility: pipeline stage, files being edited in the worktree, live diff, and streaming output.
+            </p>
+          </div>
           {workers.length > 0 && (
             <span className="inline-flex items-center gap-1.5 rounded-full bg-[#e7f4ee] px-2.5 py-0.5 text-[10px] font-semibold text-[#0e6b44]">
               <Cpu className="h-3 w-3" />
@@ -199,73 +210,75 @@ export function AutopilotView({
           )}
         </div>
 
-        {activeJobs.length === 0 && realRuns.length === 0 ? (
+        {activeJobs.length === 0 && activeRuns.length === 0 ? (
           <p className="mt-3 rounded-xl border border-dashed border-[#e5e3dc] bg-[#faf9f6] p-4 text-xs text-[#57554e]">
             The fleet is caught up. Approve any item in <strong>Review → Backlog &amp; Jira</strong> or click <strong>Build Now</strong> on a Product Challenge to kick off an autonomous build.
           </p>
         ) : (
-          <div className="mt-3 divide-y divide-[#efede7]">
+          <div className="mt-3 space-y-2.5">
             {activeJobs.map((j) => (
-              <div key={j.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="rounded bg-[#f4f3ee] px-1.5 py-0.5 text-[10px] font-semibold text-[#111110]">
-                      {productDisplayName(j.app_name, objectives, j.repo_name)}
-                    </span>
-                    {j.github_issue_number ? (
-                      <a
-                        href={`https://github.com/${j.repo_name}/issues/${j.github_issue_number}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="font-mono-code text-[11px] text-[#8a877f] hover:text-[#111110]"
-                      >
-                        #{j.github_issue_number}
-                      </a>
-                    ) : null}
-                    <span className="font-medium text-[#111110]">{j.title}</span>
-                  </div>
-                  {j.result_summary && <div className="mt-0.5 text-[11px] text-[#57554e]">{j.result_summary}</div>}
-                </div>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <span className="whitespace-nowrap rounded-full bg-[#e7f4ee] px-2.5 py-0.5 text-[10px] font-semibold text-[#0e6b44]">
-                    {j.status}
-                  </span>
-                  {!readOnly && j.status === 'failed' && (
-                    <button
-                      type="button"
-                      disabled={busy !== null}
-                      onClick={() =>
-                        void runAction(`rq-${j.id}`, async () => {
-                          await api.requeueWorkerJob(j.id);
-                          return `Re-queued job ${j.id} for immediate worker pickup.`;
-                        })
-                      }
-                      className="rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-2 py-0.5 text-[10px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110]"
-                    >
-                      Retry
-                    </button>
-                  )}
-                </div>
-              </div>
+              <ActiveBuildCard
+                key={j.id}
+                job={j}
+                objectives={objectives}
+                readOnly={readOnly}
+                onRefresh={onRefresh}
+                onNotice={setNotice}
+              />
             ))}
-            {realRuns.map((r) => (
+            {activeRuns.map((r) => (
               <button
                 key={r.id}
                 type="button"
                 onClick={() => onSelectRun(r.id)}
-                className="flex w-full items-center justify-between gap-3 py-2.5 text-left transition hover:bg-[#faf9f6]"
+                className="flex w-full items-center justify-between gap-3 rounded-xl border border-[#e5e3dc] bg-[#faf9f6]/60 px-3.5 py-3 text-left transition hover:border-[#111110] hover:bg-white"
               >
                 <div className="min-w-0 flex-1">
-                  <div className="truncate text-xs font-semibold text-[#111110]">{r.title}</div>
-                  <div className="text-[11px] text-[#8a877f]">
-                    {r.repo} · {r.active_runner}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[#e7f4ee] px-2 py-0.5 text-[10px] font-semibold text-[#0e6b44]">
+                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#0e6b44]" />
+                      {r.state}
+                    </span>
+                    <span className="font-mono-code text-[10px] text-[#8a877f]">{r.active_runner}</span>
                   </div>
+                  <div className="mt-1 truncate text-xs font-semibold text-[#111110]">{r.title}</div>
+                  <div className="text-[11px] text-[#8a877f]">{r.repo} · {r.branch}</div>
                 </div>
-                <span className="shrink-0 whitespace-nowrap rounded-full bg-[#f4f3ee] px-2.5 py-0.5 text-[10px] font-semibold text-[#57554e]">
-                  {r.state}
+                <span className="shrink-0 whitespace-nowrap rounded-lg border border-[#e5e3dc] bg-white px-2.5 py-1 text-[10px] font-medium text-[#111110]">
+                  Attach Terminal →
                 </span>
               </button>
             ))}
+          </div>
+        )}
+
+        {pastRuns.length > 0 && (
+          <div className="mt-3 border-t border-[#efede7] pt-3">
+            <button
+              type="button"
+              onClick={() => setShowPastRuns((v) => !v)}
+              className="flex w-full items-center justify-between text-left text-[11px] font-medium text-[#57554e] hover:text-[#111110]"
+            >
+              <span>Completed &amp; Past Interactive Sessions ({pastRuns.length})</span>
+              {showPastRuns ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+            </button>
+            {showPastRuns && (
+              <div className="mt-2 divide-y divide-[#efede7]">
+                {pastRuns.map((r) => (
+                  <button
+                    key={r.id}
+                    type="button"
+                    onClick={() => onSelectRun(r.id)}
+                    className="flex w-full items-center justify-between gap-2 py-2 text-left text-xs hover:bg-[#faf9f6]"
+                  >
+                    <span className="truncate font-medium text-[#111110]">{r.title}</span>
+                    <span className="shrink-0 rounded-full bg-[#f4f3ee] px-2 py-0.5 text-[10px] font-medium text-[#57554e]">
+                      {r.state}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </section>

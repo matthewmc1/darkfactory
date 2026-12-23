@@ -802,6 +802,26 @@ export interface WorkerJob {
   updated_at: string;
 }
 
+export interface WorkerChangedFile {
+  status: string;
+  path: string;
+}
+
+export interface WorkerJobLiveResp {
+  job: WorkerJob;
+  session?: AutomationSession;
+  stage: 'queued' | 'worktree' | 'coding' | 'verifying' | 'opening_pr' | 'completed' | 'failed' | 'cancelled' | string;
+  elapsed_sec: number;
+  worktree_path?: string;
+  branch?: string;
+  runner?: string;
+  changed_files: WorkerChangedFile[];
+  diff_stat?: string;
+  live_diff?: string;
+  live_log_tail?: string;
+  captured_at: string;
+}
+
 export interface PlannedTicketProposal {
   repo_name: string;
   app_name: string;

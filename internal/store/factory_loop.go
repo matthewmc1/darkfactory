@@ -959,6 +959,31 @@ func (s *Store) RequeueWorkerJob(ctx context.Context, jobID string) (WorkerJob, 
 	return scanWorkerJob(row)
 }
 
+func (s *Store) GetWorkerJob(ctx context.Context, jobID string) (WorkerJob, error) {
+	row := s.db.QueryRowContext(ctx, workerJobSelect+` WHERE id = ?`, strings.TrimSpace(jobID))
+	return scanWorkerJob(row)
+}
+
+func (s *Store) CancelWorkerJob(ctx context.Context, jobID, reason string) (WorkerJob, error) {
+	id := strings.TrimSpace(jobID)
+	if reason == "" {
+		reason = "Cancelled by operator"
+	}
+	now := NowUTC()
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE worker_jobs
+		SET status = 'cancelled',
+		    completed_at = ?,
+		    result_summary = ?,
+		    updated_at = ?
+		WHERE id = ?
+	`, now, reason, now, id)
+	if err != nil {
+		return WorkerJob{}, err
+	}
+	return s.GetWorkerJob(ctx, id)
+}
+
 func (s *Store) ListWorkerJobs(ctx context.Context, status string, limit int) ([]WorkerJob, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
