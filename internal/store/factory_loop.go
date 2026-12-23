@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -819,7 +820,18 @@ func (s *Store) LeaseNextWorkerJob(ctx context.Context, workerID string, capabil
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	rows, err := tx.QueryContext(ctx, workerJobSelect+` WHERE status = 'queued' ORDER BY created_at ASC LIMIT 20`)
+	// Prevent two worker slots from ever running the exact same GitHub issue concurrently.
+	rows, err := tx.QueryContext(ctx, workerJobSelect+`
+		WHERE status = 'queued'
+		  AND NOT (
+		    github_issue_number > 0 AND EXISTS (
+		      SELECT 1 FROM worker_jobs active
+		      WHERE active.repo_name = worker_jobs.repo_name
+		        AND active.github_issue_number = worker_jobs.github_issue_number
+		        AND active.status IN ('leased', 'running')
+		    )
+		  )
+		ORDER BY created_at ASC LIMIT 20`)
 	if err != nil {
 		return nil, err
 	}
@@ -917,9 +929,20 @@ func (s *Store) RequeueOrphanedWorkerJobs(ctx context.Context, workerID string) 
 }
 
 // RequeueWorkerJob manually resets a stuck or failed job back to `queued` for immediate pickup.
+// Refuses to requeue a job that is actively running and updated within the last 5 minutes to prevent branch collisions.
 func (s *Store) RequeueWorkerJob(ctx context.Context, jobID string) (WorkerJob, error) {
+	id := strings.TrimSpace(jobID)
+	cur, err := scanWorkerJob(s.db.QueryRowContext(ctx, workerJobSelect+` WHERE id = ?`, id))
+	if err != nil {
+		return WorkerJob{}, err
+	}
+	if cur.Status == "running" || cur.Status == "leased" {
+		if ts, pErr := time.Parse(time.RFC3339Nano, cur.UpdatedAt); pErr == nil && time.Since(ts) < 5*time.Minute {
+			return cur, fmt.Errorf("job %s is actively %s (updated %s ago); wait for it to finish before retrying", id, cur.Status, time.Since(ts).Round(time.Second))
+		}
+	}
 	now := NowUTC()
-	_, err := s.db.ExecContext(ctx, `
+	_, err = s.db.ExecContext(ctx, `
 		UPDATE worker_jobs
 		SET status = 'queued',
 		    worker_id = '',
@@ -928,11 +951,11 @@ func (s *Store) RequeueWorkerJob(ctx context.Context, jobID string) (WorkerJob, 
 		    result_summary = 'Re-queued for autonomous pickup',
 		    updated_at = ?
 		WHERE id = ?
-	`, now, strings.TrimSpace(jobID))
+	`, now, id)
 	if err != nil {
 		return WorkerJob{}, err
 	}
-	row := s.db.QueryRowContext(ctx, workerJobSelect+` WHERE id = ?`, strings.TrimSpace(jobID))
+	row := s.db.QueryRowContext(ctx, workerJobSelect+` WHERE id = ?`, id)
 	return scanWorkerJob(row)
 }
 

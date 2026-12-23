@@ -584,9 +584,9 @@ func runRepoVerification(ctx context.Context, wtPath, appName string) (string, e
 }
 
 func commitWorktreeChanges(ctx context.Context, wtPath string, job store.WorkerJob, runner string) (bool, error) {
-	statusOut, err := exec.CommandContext(ctx, "git", "-C", wtPath, "status", "--porcelain").Output()
+	statusOut, err := exec.CommandContext(ctx, "git", "-C", wtPath, "status", "--porcelain").CombinedOutput()
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("git status (%s): %w: %s", wtPath, err, strings.TrimSpace(string(statusOut)))
 	}
 	if strings.TrimSpace(string(statusOut)) == "" {
 		return false, nil
