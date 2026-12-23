@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 
-describe('darkfactory v0.10.0 consolidated 4-screen editorial PWA', () => {
+describe('darkfactory v0.11.0 consolidated 4-screen editorial PWA + Orca hybrid', () => {
   beforeEach(() => {
     vi.stubGlobal(
       'WebSocket',
@@ -30,6 +30,13 @@ describe('darkfactory v0.10.0 consolidated 4-screen editorial PWA', () => {
             disk_free_gb: 82,
             disk_warn_gb: 15,
             vapid_enabled: true,
+          });
+        }
+        if (url.includes('/api/v1/factory/prs/prr_1/diff')) {
+          return ok({
+            diff: 'diff --git a/infra/terraform/main.tf b/infra/terraform/main.tf\n@@ -1,2 +1,3 @@\n+resource "google_compute_firewall" "iap" {}\n',
+            truncated: false,
+            orca_worktree_url: 'orca://worktree/create?repo=matthewmc1%2Fdarkfactory&name=pr-42&branch=agent%2Ftf-fw',
           });
         }
         if (url.includes('/api/v1/factory/status')) {
@@ -286,11 +293,26 @@ describe('darkfactory v0.10.0 consolidated 4-screen editorial PWA', () => {
       expect(screen.getByText('Cloud Run 5xx Spike')).toBeInTheDocument();
     });
 
-    // 2. Apps & Goals screen shows AstraSign objective.yaml KPIs & connected repos.
+    // 1b. Inline PR diff preview & Orca ADE deep links on Decisions.
+    const prOrcaLink = screen.getByRole('link', { name: /Open in Orca/i });
+    expect(prOrcaLink.getAttribute('href')).toContain('orca://worktree/create?');
+    expect(prOrcaLink.getAttribute('href')).toContain('branch=agent%2Ftf-fw');
+
+    const issueOrcaLink = screen.getByRole('link', { name: /^Orca$/i });
+    expect(issueOrcaLink.getAttribute('href')).toContain('orca://orchestration/new?');
+
+    fireEvent.click(screen.getByRole('button', { name: /Inspect Diff/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/\+resource "google_compute_firewall" "iap" \{\}/)).toBeInTheDocument();
+    });
+
+    // 2. Apps & Goals screen shows AstraSign objective.yaml KPIs, connected repos & Open in Orca link.
     fireEvent.click(screen.getAllByRole('button', { name: /Apps & Goals/i })[0]!);
     await waitFor(() => {
       expect(screen.getByText('AstraSign')).toBeInTheDocument();
       expect(screen.getByText('24h Activation')).toBeInTheDocument();
+      const appOrcaLinks = screen.getAllByRole('link', { name: /Open in Orca/i });
+      expect(appOrcaLinks[0]?.getAttribute('href')).toContain('orca://orchestration/new?');
     });
 
     // 3. Live Fleet & SRE screen shows connected worker & PR ledger.

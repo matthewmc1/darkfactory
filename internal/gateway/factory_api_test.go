@@ -2,12 +2,14 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/matthewmc1/darkfactory/internal/auth"
@@ -16,6 +18,19 @@ import (
 	"github.com/matthewmc1/darkfactory/internal/store"
 	"github.com/matthewmc1/darkfactory/internal/tasks"
 )
+
+type stubDiffGitHub struct {
+	factory.GHCLIClient
+	diffs map[int]string
+}
+
+func (s *stubDiffGitHub) GetPRDiff(_ context.Context, _ string, number int) (string, error) {
+	return s.diffs[number], nil
+}
+
+func (s *stubDiffGitHub) CheckProjectV2Scope(_ context.Context) (bool, string) {
+	return false, "stub"
+}
 
 func TestFactoryStatusConfigSREWebhookAndWorkerQueueAPI(t *testing.T) {
 	st, err := store.Open(":memory:", "")
@@ -164,5 +179,108 @@ func TestFactoryStatusConfigSREWebhookAndWorkerQueueAPI(t *testing.T) {
 	sh.ServeHTTP(rr, req(http.MethodPatch, "/api/v1/factory/config", `{"auto_merge_enabled":false}`))
 	if rr.Code != http.StatusForbidden {
 		t.Fatalf("SRE principal MUST be forbidden from mutating Hub config, got %d", rr.Code)
+	}
+}
+
+func TestPRDiffEndpointAndOrcaDeepLink(t *testing.T) {
+	st, err := store.Open(":memory:", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := tasks.NewEngine(st, 0)
+	fEng := factory.NewEngine(st, eng, nil, 1001)
+	stubGH := &stubDiffGitHub{
+		diffs: map[int]string{
+			42: "diff --git a/main.go b/main.go\n@@ -1,2 +1,3 @@\n+fmt.Println(\"hello\")\n",
+			99: strings.Repeat("+line\n", 15000), // > 64 KiB to test truncation cap
+		},
+	}
+	fEng.GitHub = stubGH
+
+	if err := st.UpsertRepo(t.Context(), &store.RegisteredRepo{
+		Name:      "matthewmc1/darkfactory",
+		LocalPath: "/workspace/darkfactory",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	prNormal, err := st.UpsertPRReview(t.Context(), store.PRReview{
+		RepoName: "matthewmc1/darkfactory",
+		PRNumber: 42,
+		Title:    "Add Orca deep links",
+		Branch:   "feat/orca-links",
+		State:    "escalated_human",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prLarge, err := st.UpsertPRReview(t.Context(), store.PRReview{
+		RepoName: "matthewmc1/darkfactory",
+		PRNumber: 99,
+		Title:    "Huge generated diff",
+		Branch:   "feat/huge",
+		State:    "escalated_human",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{
+		Config:  config.DefaultHostConfig(),
+		Store:   st,
+		Tasks:   eng,
+		Factory: fEng,
+		Auth: &auth.DevLoopbackAuth{
+			Principal: auth.Principal{UID: 1001, Username: "eng1", TailscaleLogin: "eng1@example.invalid", Role: "admin"},
+			Store:     st,
+		},
+	}
+	h := srv.Handler()
+	doGet := func(path string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.RemoteAddr = "127.0.0.1:44123"
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, r)
+		return rr
+	}
+
+	// 1. Normal diff returns unified diff + local repo path inside orca://worktree/create link.
+	rr := doGet("/api/v1/factory/prs/" + prNormal.ID + "/diff")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET pr diff => %d: %s", rr.Code, rr.Body.String())
+	}
+	var resp struct {
+		Diff            string `json:"diff"`
+		Truncated       bool   `json:"truncated"`
+		OrcaWorktreeURL string `json:"orca_worktree_url"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Truncated || !strings.Contains(resp.Diff, `+fmt.Println("hello")`) {
+		t.Fatalf("unexpected diff payload: %+v", resp)
+	}
+	if !strings.HasPrefix(resp.OrcaWorktreeURL, "orca://worktree/create?") ||
+		!strings.Contains(resp.OrcaWorktreeURL, "branch=feat%2Forca-links") ||
+		!strings.Contains(resp.OrcaWorktreeURL, "repo=%2Fworkspace%2Fdarkfactory") {
+		t.Fatalf("unexpected orca_worktree_url: %q", resp.OrcaWorktreeURL)
+	}
+
+	// 2. Oversized diff is capped at 64 KiB and flagged truncated=true.
+	rr = doGet("/api/v1/factory/prs/" + prLarge.ID + "/diff")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET large pr diff => %d: %s", rr.Code, rr.Body.String())
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Truncated || !strings.Contains(resp.Diff, "diff truncated at 64 KiB") {
+		t.Fatalf("expected truncated diff notice, got truncated=%v len=%d", resp.Truncated, len(resp.Diff))
+	}
+
+	// 3. Unknown PR review ID returns 404.
+	rr = doGet("/api/v1/factory/prs/prr_nonexistent/diff")
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown pr review, got %d", rr.Code)
 	}
 }

@@ -60,12 +60,19 @@ func TestProbeHostTelemetryAndIntegrations(t *testing.T) {
 		t.Fatalf("expected >=4 integrations, got %d", len(igs))
 	}
 	foundAlerts := false
+	foundOrca := false
 	for _, ig := range igs {
 		if ig.ID == "alerts" && ig.Connected {
 			foundAlerts = true
 		}
+		if ig.ID == "orca" && ig.SetupCommand == "brew install --cask stablyai/orca/orca" {
+			foundOrca = true
+		}
 	}
 	if !foundAlerts {
 		t.Fatalf("expected alerts integration connected when ntfy_topic is set: %+v", igs)
+	}
+	if !foundOrca {
+		t.Fatalf("expected orca ADE integration probe with brew cask setup command: %+v", igs)
 	}
 }

@@ -2,6 +2,9 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Code2,
   ExternalLink,
   GitPullRequest,
   Play,
@@ -12,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../api';
+import { buildOrcaOrchestrationURL, buildOrcaWorktreeURL } from '../orca';
 import type { Approval, FactoryProject, FactoryStatusResponse, Run } from '../types';
 
 interface Props {
@@ -49,6 +53,30 @@ const sevPill = (sev: string) => {
 export function DecisionsView({ factory, approvals, runs, projects, readOnly, onRefresh, onSelectRun }: Props) {
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [expandedDiff, setExpandedDiff] = useState<Record<string, { diff: string; loading?: boolean; error?: string }>>({});
+
+  const repoPathMap = new Map(projects.map((p) => [p.name, p.local_path || p.name]));
+
+  const togglePRDiff = async (prId: string) => {
+    if (expandedDiff[prId]) {
+      setExpandedDiff((prev) => {
+        const next = { ...prev };
+        delete next[prId];
+        return next;
+      });
+      return;
+    }
+    setExpandedDiff((prev) => ({ ...prev, [prId]: { diff: '', loading: true } }));
+    try {
+      const res = await api.getPRDiff(prId);
+      setExpandedDiff((prev) => ({ ...prev, [prId]: { diff: res.diff || '(empty diff)' } }));
+    } catch (e) {
+      setExpandedDiff((prev) => ({
+        ...prev,
+        [prId]: { diff: '', error: e instanceof Error ? e.message : 'Failed to load diff' },
+      }));
+    }
+  };
 
   const realRepos = projects.filter((p) => p.name.includes('/') && !p.name.startsWith('org/'));
   const [tickRepo, setTickRepo] = useState<string>('');
@@ -230,6 +258,25 @@ export function DecisionsView({ factory, approvals, runs, projects, readOnly, on
                     {pr.review_summary && (
                       <p className="mt-1 text-xs text-[#57554e]">{pr.review_summary}</p>
                     )}
+                    <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void togglePRDiff(pr.id)}
+                        className="inline-flex items-center gap-1 rounded-md border border-[#e5e3dc] bg-[#faf9f6] px-2 py-1 text-[11px] font-medium text-[#111110] hover:border-[#111110]"
+                      >
+                        <Code2 className="h-3 w-3" />
+                        {expandedDiff[pr.id] ? 'Hide Diff' : 'Inspect Diff'}
+                        {expandedDiff[pr.id] ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                      </button>
+                      <a
+                        href={buildOrcaWorktreeURL(repoPathMap.get(pr.repo_name) || pr.repo_name, pr.branch, `pr-${pr.pr_number}`)}
+                        className="inline-flex items-center gap-1 rounded-md border border-[#e5e3dc] bg-white px-2 py-1 text-[11px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110]"
+                        title="Open this PR branch inside Orca Desktop & Mobile ADE"
+                      >
+                        Open in Orca
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    </div>
                   </div>
 
                   {!readOnly && (
@@ -265,6 +312,34 @@ export function DecisionsView({ factory, approvals, runs, projects, readOnly, on
                     </div>
                   )}
                 </div>
+                {expandedDiff[pr.id] && (
+                  <div className="mt-3 overflow-x-auto rounded-lg border border-[#e5e3dc] bg-[#161614] p-3 font-mono-code text-[11px] leading-relaxed text-[#f4f3ee]">
+                    {expandedDiff[pr.id]?.loading ? (
+                      <div className="text-[#a8a69e]">Fetching live unified diff from GitHub…</div>
+                    ) : expandedDiff[pr.id]?.error ? (
+                      <div className="text-[#fca5a5]">{expandedDiff[pr.id]?.error}</div>
+                    ) : (
+                      <pre className="whitespace-pre-wrap break-words">
+                        {(expandedDiff[pr.id]?.diff ?? '').split('\n').map((line, i) => (
+                          <div
+                            key={i}
+                            className={
+                              line.startsWith('+') && !line.startsWith('+++')
+                                ? 'bg-[#0e6b44]/25 text-[#86efac]'
+                                : line.startsWith('-') && !line.startsWith('---')
+                                  ? 'bg-[#b42318]/25 text-[#fca5a5]'
+                                  : line.startsWith('@@')
+                                    ? 'text-[#93c5fd]'
+                                    : ''
+                            }
+                          >
+                            {line}
+                          </div>
+                        ))}
+                      </pre>
+                    )}
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -367,20 +442,33 @@ export function DecisionsView({ factory, approvals, runs, projects, readOnly, on
                   <div className="mt-0.5 text-sm font-medium text-[#111110]">{iss.title}</div>
                 </div>
                 {!readOnly && iss.github_number > 0 && (
-                  <button
-                    type="button"
-                    disabled={busy !== null}
-                    onClick={() =>
-                      runAction(`air-${iss.id}`, async () => {
-                        const r = await api.approveIssueAIReady(iss.repo_name, iss.github_number);
-                        return `Promoted ${iss.repo_name}#${iss.github_number} -> ai-ready (job ${r.job.id}).`;
-                      })
-                    }
-                    className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[#0e6b44] px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50"
-                  >
-                    Approve → ai-ready
-                    <ArrowRight className="h-3.5 w-3.5" />
-                  </button>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <a
+                      href={buildOrcaOrchestrationURL({
+                        title: `#${iss.github_number} ${iss.title}`,
+                        repoPathOrName: repoPathMap.get(iss.repo_name) || iss.repo_name,
+                        prompt: iss.body_markdown || iss.title,
+                      })}
+                      className="rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-2.5 py-1.5 text-[11px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110]"
+                      title="Open interactively in Orca ADE + Mobile App"
+                    >
+                      Orca
+                    </a>
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() =>
+                        runAction(`air-${iss.id}`, async () => {
+                          const r = await api.approveIssueAIReady(iss.repo_name, iss.github_number);
+                          return `Promoted ${iss.repo_name}#${iss.github_number} -> ai-ready (job ${r.job.id}).`;
+                        })
+                      }
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[#0e6b44] px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50"
+                    >
+                      Approve → ai-ready
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 )}
               </div>
             ))}

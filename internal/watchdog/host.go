@@ -262,7 +262,31 @@ func ProbeIntegrations(ctx context.Context, listenAddr string, ntfyTopic, slackW
 		SetupCommand: "brew install jj",
 	})
 
-	// 5. Phone & Desktop Alerts (ntfy.sh / Slack / macOS)
+	// 5. Orca ADE & Native Mobile Companion (orca.dev)
+	orcaBin := harness.ResolveBinary("orca", "")
+	orcaAppInstalled := false
+	if runtime.GOOS == "darwin" {
+		if _, err := os.Stat("/Applications/Orca.app"); err == nil {
+			orcaAppInstalled = true
+		}
+	}
+	orcaInstalled := orcaAppInstalled || orcaBin != ""
+	orcaDetail := "Install Orca Desktop + iOS/Android companion (`brew install --cask stablyai/orca/orca`) for interactive diff editing, Monaco editor & mobile terminals paired with darkfactory."
+	if orcaInstalled {
+		orcaDetail = "Orca ADE detected — 1-click Open-in-Orca deep links (`orca://`) active for PRs, issues, and app objectives."
+	}
+	out = append(out, IntegrationStatus{
+		ID:           "orca",
+		Name:         "Orca ADE & Mobile Companion",
+		Category:     "ide",
+		Installed:    orcaInstalled,
+		Connected:    orcaInstalled,
+		BinaryPath:   firstNonEmpty(orcaBin, map[bool]string{true: "/Applications/Orca.app", false: ""}[orcaAppInstalled]),
+		StatusDetail: orcaDetail,
+		SetupCommand: "brew install --cask stablyai/orca/orca",
+	})
+
+	// 6. Phone & Desktop Alerts (ntfy.sh / Slack / macOS)
 	var activeCh []string
 	if strings.TrimSpace(ntfyTopic) != "" {
 		activeCh = append(activeCh, "ntfy.sh")
