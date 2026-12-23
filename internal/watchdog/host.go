@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/matthewmc1/darkfactory/internal/harness"
@@ -82,7 +83,9 @@ func probeBattery(ctx context.Context) (source string, onBattery bool, pct int, 
 	case "darwin":
 		tCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		out, err := exec.CommandContext(tCtx, "pmset", "-g", "batt").Output()
+		cmd := exec.CommandContext(tCtx, "pmset", "-g", "batt")
+		cmd.WaitDelay = 500 * time.Millisecond
+		out, err := cmd.Output()
 		if err != nil {
 			return source, false, -1, false
 		}
@@ -163,20 +166,27 @@ func ProbeIntegrations(ctx context.Context, listenAddr string, ntfyTopic, slackW
 		SetupCommand: "gh auth login",
 		StatusDetail: "Install gh (`brew install gh`) and sign in to sync issues, PRs, and CI status.",
 	}
+	// Probe gh CLI & Tailscale concurrently so slow/offline daemons never stack timeouts.
+	var wg sync.WaitGroup
 	if ghBin != "" {
-		tCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-		raw, err := exec.CommandContext(tCtx, ghBin, "auth", "status").CombinedOutput()
-		cancel()
-		text := string(raw)
-		if err == nil && strings.Contains(text, "Logged in to") {
-			ghStatus.Connected = true
-			ghStatus.Identity = parseGHAccount(text)
-			ghStatus.StatusDetail = fmt.Sprintf("Authenticated as %s — live issue sync and PR creation active.", ghStatus.Identity)
-		} else {
-			ghStatus.StatusDetail = "gh CLI installed but not authenticated. Run `gh auth login`."
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+			defer cancel()
+			cmd := exec.CommandContext(tCtx, ghBin, "auth", "status")
+			cmd.WaitDelay = 500 * time.Millisecond
+			raw, err := cmd.CombinedOutput()
+			text := string(raw)
+			if err == nil && strings.Contains(text, "Logged in to") {
+				ghStatus.Connected = true
+				ghStatus.Identity = parseGHAccount(text)
+				ghStatus.StatusDetail = fmt.Sprintf("Authenticated as %s — live issue sync and PR creation active.", ghStatus.Identity)
+			} else {
+				ghStatus.StatusDetail = "gh CLI installed but not authenticated. Run `gh auth login`."
+			}
+		}()
 	}
-	out = append(out, ghStatus)
 
 	// 2. Tailscale Remote & Phone Access
 	tsBin := harness.ResolveBinary("tailscale", "")
@@ -191,37 +201,44 @@ func ProbeIntegrations(ctx context.Context, listenAddr string, ntfyTopic, slackW
 		StatusDetail: "Install Tailscale to monitor and approve agent runs privately from your phone.",
 	}
 	if tsBin != "" {
-		tCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-		raw, err := exec.CommandContext(tCtx, tsBin, "status", "--json").Output()
-		cancel()
-		if err == nil {
-			var parsed struct {
-				BackendState string `json:"BackendState"`
-				Self         struct {
-					DNSName      string   `json:"DNSName"`
-					TailscaleIPs []string `json:"TailscaleIPs"`
-				} `json:"Self"`
-			}
-			if json.Unmarshal(raw, &parsed) == nil && parsed.BackendState == "Running" {
-				tsStatus.Connected = true
-				dns := strings.TrimSuffix(parsed.Self.DNSName, ".")
-				tsStatus.Identity = dns
-				if dns != "" {
-					tsStatus.Endpoint = "https://" + dns
-				} else if len(parsed.Self.TailscaleIPs) > 0 {
-					tsStatus.Endpoint = "http://" + parsed.Self.TailscaleIPs[0]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+			defer cancel()
+			cmd := exec.CommandContext(tCtx, tsBin, "status", "--json")
+			cmd.WaitDelay = 500 * time.Millisecond
+			raw, err := cmd.Output()
+			if err == nil {
+				var parsed struct {
+					BackendState string `json:"BackendState"`
+					Self         struct {
+						DNSName      string   `json:"DNSName"`
+						TailscaleIPs []string `json:"TailscaleIPs"`
+					} `json:"Self"`
 				}
-				tsStatus.StatusDetail = fmt.Sprintf("Connected to tailnet (%s). Run `%s` to expose darkfactory to your phone.", dns, serveCmd)
+				if json.Unmarshal(raw, &parsed) == nil && parsed.BackendState == "Running" {
+					tsStatus.Connected = true
+					dns := strings.TrimSuffix(parsed.Self.DNSName, ".")
+					tsStatus.Identity = dns
+					if dns != "" {
+						tsStatus.Endpoint = "https://" + dns
+					} else if len(parsed.Self.TailscaleIPs) > 0 {
+						tsStatus.Endpoint = "http://" + parsed.Self.TailscaleIPs[0]
+					}
+					tsStatus.StatusDetail = fmt.Sprintf("Connected to tailnet (%s). Run `%s` to expose darkfactory to your phone.", dns, serveCmd)
+				} else {
+					tsStatus.StatusDetail = "Tailscale CLI installed, daemon stopped or signed out. Start Tailscale app or run `tailscale up`."
+					tsStatus.SetupCommand = "tailscale up && " + serveCmd
+				}
 			} else {
-				tsStatus.StatusDetail = "Tailscale CLI installed, daemon stopped or signed out. Start Tailscale app or run `tailscale up`."
-				tsStatus.SetupCommand = "tailscale up && " + serveCmd
+				tsStatus.StatusDetail = "Tailscale CLI installed, local service not running. Open the Tailscale macOS app to connect."
+				tsStatus.SetupCommand = "open -a Tailscale && " + serveCmd
 			}
-		} else {
-			tsStatus.StatusDetail = "Tailscale CLI installed, local service not running. Open the Tailscale macOS app to connect."
-			tsStatus.SetupCommand = "open -a Tailscale && " + serveCmd
-		}
+		}()
 	}
-	out = append(out, tsStatus)
+	wg.Wait()
+	out = append(out, ghStatus, tsStatus)
 
 	// 3. Session Isolation (`tmux` & `herdr`)
 	tmuxBin := harness.ResolveBinary("tmux", "")

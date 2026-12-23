@@ -385,6 +385,7 @@ func runQuickCmd(parent context.Context, bin string, args ...string) string {
 	ctx, cancel := context.WithTimeout(parent, 2500*time.Millisecond)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.WaitDelay = 500 * time.Millisecond
 	out, _ := cmd.Output()
 	return strings.TrimSpace(string(out))
 }
