@@ -32,6 +32,7 @@ const kindLabel: Record<string, string> = {
   planner: 'Objective Plan',
   sre_triage: 'SRE Triage',
   orca_handoff: 'Orca Thread',
+  pillar_audit: 'Pillar Audit',
 };
 
 const deliveryStyle = (status: string) => {

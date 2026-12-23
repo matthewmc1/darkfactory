@@ -30,25 +30,31 @@ type FactoryPipelineFunnel struct {
 	OpenIncidents          int `json:"open_incidents"`
 	SessionsAwaitingReview int `json:"sessions_awaiting_review"`
 	SessionsDelivered      int `json:"sessions_delivered"`
+	JiraNeedsHuman         int `json:"jira_needs_human"`
+	JiraAIReady            int `json:"jira_ai_ready"`
 }
 
 // FactoryStatusResponse is the unified snapshot backing the Factory Loop, Objectives, SRE & Worker Fleet UI.
 type FactoryStatusResponse struct {
-	Config                  store.FactoryLoopConfig   `json:"config"`
-	Funnel                  FactoryPipelineFunnel     `json:"funnel"`
-	LastTick                *factory.LoopTickReport   `json:"last_tick,omitempty"`
-	GitHubWebhookConfigured bool                      `json:"github_webhook_configured"`
-	OrcaInstalled           bool                      `json:"orca_installed"`
-	ProjectV2Ready          bool                      `json:"project_v2_ready"`
-	ProjectV2Detail         string                    `json:"project_v2_detail"`
-	Objectives              []store.AppObjective      `json:"objectives"`
-	PRReviews               []store.PRReview          `json:"pr_reviews"`
-	NeedsHumanIssues        []store.ProjectIssue      `json:"needs_human_issues"`
-	AIReadyIssues           []store.ProjectIssue      `json:"ai_ready_issues"`
-	Incidents               []store.SREIncident       `json:"incidents"`
-	Workers                 []store.WorkerNode        `json:"workers"`
-	Jobs                    []store.WorkerJob         `json:"jobs"`
-	AutomationSessions      []store.AutomationSession `json:"automation_sessions"`
+	Config                  store.FactoryLoopConfig      `json:"config"`
+	Funnel                  FactoryPipelineFunnel        `json:"funnel"`
+	LastTick                *factory.LoopTickReport      `json:"last_tick,omitempty"`
+	GitHubWebhookConfigured bool                         `json:"github_webhook_configured"`
+	OrcaInstalled           bool                         `json:"orca_installed"`
+	ProjectV2Ready          bool                         `json:"project_v2_ready"`
+	ProjectV2Detail         string                       `json:"project_v2_detail"`
+	Objectives              []store.AppObjective         `json:"objectives"`
+	PRReviews               []store.PRReview             `json:"pr_reviews"`
+	NeedsHumanIssues        []store.ProjectIssue         `json:"needs_human_issues"`
+	AIReadyIssues           []store.ProjectIssue         `json:"ai_ready_issues"`
+	Incidents               []store.SREIncident          `json:"incidents"`
+	Workers                 []store.WorkerNode           `json:"workers"`
+	Jobs                    []store.WorkerJob            `json:"jobs"`
+	AutomationSessions      []store.AutomationSession    `json:"automation_sessions"`
+	Audits                  []store.WorkstreamAudit      `json:"audits"`
+	JiraTickets             []store.JiraTicket           `json:"jira_tickets"`
+	JiraConfig              store.JiraConfig             `json:"jira_config"`
+	JiraStatus              factory.JiraConnectionStatus `json:"jira_status"`
 }
 
 func (s *Server) factoryEngine(p auth.Principal) *factory.Engine {
@@ -91,6 +97,9 @@ func (s *Server) registerFactoryRoutes(mux *http.ServeMux) {
 
 	// Unified Automation Context Sessions & Delivery Review Trail (Desktop + Mobile).
 	s.registerSessionRoutes(mux)
+
+	// Periodic Pillar Audits (Perf / Security & Auth / Cost & Billing / Goals) & Jira Ticket Workflow.
+	s.registerAuditAndJiraRoutes(mux)
 }
 
 // withSREAuth allows SRE, engineer, and admin principals (blocking read-only share links).
@@ -114,6 +123,10 @@ func (s *Server) buildFactoryStatus(ctx context.Context, p auth.Principal) Facto
 	jobs, _ := s.Store.ListWorkerJobs(ctx, "", 80)
 	issues, _ := s.Store.ListProjectIssues(ctx, "")
 	sessions, _ := s.Store.ListAutomationSessions(ctx, "", "", "", "", 40)
+	audits, _ := s.Store.ListWorkstreamAudits(ctx, "")
+	jiraCfg, _ := s.Store.GetJiraConfig(ctx)
+	jiraTickets, _ := s.Store.ListJiraTickets(ctx, "", "", 80)
+	jiraStatus := s.jiraBridge().ConnectionStatus(ctx, jiraCfg)
 
 	if objs == nil {
 		objs = []store.AppObjective{}
@@ -132,6 +145,12 @@ func (s *Server) buildFactoryStatus(ctx context.Context, p auth.Principal) Facto
 	}
 	if sessions == nil {
 		sessions = []store.AutomationSession{}
+	}
+	if audits == nil {
+		audits = []store.WorkstreamAudit{}
+	}
+	if jiraTickets == nil {
+		jiraTickets = []store.JiraTicket{}
 	}
 
 	needsHuman := []store.ProjectIssue{}
@@ -198,6 +217,14 @@ func (s *Server) buildFactoryStatus(ctx context.Context, p auth.Principal) Facto
 			funnel.SessionsDelivered++
 		}
 	}
+	for _, jt := range jiraTickets {
+		switch jt.WorkflowState {
+		case "needs_human":
+			funnel.JiraNeedsHuman++
+		case "ai_ready", "in_progress", "in_review":
+			funnel.JiraAIReady++
+		}
+	}
 
 	projReady, projDetail := false, "GitHub CLI not checked"
 	if eng.GitHub != nil {
@@ -227,6 +254,10 @@ func (s *Server) buildFactoryStatus(ctx context.Context, p auth.Principal) Facto
 		Workers:                 workers,
 		Jobs:                    jobs,
 		AutomationSessions:      sessions,
+		Audits:                  audits,
+		JiraTickets:             jiraTickets,
+		JiraConfig:              jiraCfg,
+		JiraStatus:              jiraStatus,
 	}
 }
 

@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 
-describe('darkfactory v0.13.0 consolidated 4-screen editorial PWA + Context Sessions', () => {
+describe('darkfactory v0.14.0 consolidated 4-screen editorial PWA + Pillar Scorecards + Jira Workflow', () => {
   beforeEach(() => {
     vi.stubGlobal(
       'WebSocket',
@@ -30,6 +30,31 @@ describe('darkfactory v0.13.0 consolidated 4-screen editorial PWA + Context Sess
             disk_free_gb: 82,
             disk_warn_gb: 15,
             vapid_enabled: true,
+          });
+        }
+        if (url.includes('/api/v1/factory/jira/tickets/EXO-101/ai-ready')) {
+          return ok({
+            ok: true,
+            ticket: {
+              key: 'EXO-101',
+              project_key: 'EXO',
+              repo_name: 'matthewmc1/darkfactory',
+              app_name: 'constellation',
+              workstream: 'product',
+              title: 'Harden OAuth callback token validation',
+              body_markdown: 'Validate nonce and expiry.',
+              status: 'In Progress',
+              priority: 'High',
+              labels: ['ai-ready', 'jira', 'app:constellation'],
+              source: 'orca_jira',
+              workflow_state: 'ai_ready',
+              github_issue_number: 99,
+              github_issue_url: 'https://github.com/matthewmc1/darkfactory/issues/99',
+              worker_job_id: 'wjob_jira1',
+              updated_at: '2026-12-23T21:30:00Z',
+            },
+            job: { id: 'wjob_jira1', title: '[EXO-101] Harden OAuth callback token validation' },
+            session: { id: 'asess_jira1', title: '[EXO-101] Harden OAuth callback token validation' },
           });
         }
         if (url.includes('/api/v1/factory/sessions/asess_1/review')) {
@@ -246,6 +271,72 @@ describe('darkfactory v0.13.0 consolidated 4-screen editorial PWA + Context Sess
                 updated_at: '2026-12-23T20:02:00Z',
               },
             ],
+            audits: [
+              {
+                id: 'matthewmc1/darkfactory::constellation',
+                repo_name: 'matthewmc1/darkfactory',
+                app_name: 'constellation',
+                performance_score: 88,
+                performance_summary: 'p95 SLO <=400ms',
+                security_auth_score: 84,
+                security_auth_summary: 'AGENTS.md guardrails · auth layer present',
+                cost_billing_score: 92,
+                cost_billing_summary: 'BYOS API-key scrubbing on · cap $150/mo',
+                goal_alignment_score: 75,
+                goal_alignment_summary: 'd7_retention 12.0/15.0%',
+                overall_score: 85,
+                findings: [
+                  {
+                    id: 'security_auth-constellation-1',
+                    pillar: 'security_auth',
+                    severity: 'medium',
+                    title: 'Declare auth & billing sensitive paths in objective.yaml',
+                    detail: 'Configure extra_sensitive_paths for auth.',
+                    workstream: 'platform',
+                    recommended_ticket_title: '[constellation][security_auth] Declare auth sensitive paths',
+                    scope_paths: ['apps/constellation/**'],
+                  },
+                ],
+                audited_at: '2026-12-23T21:20:00Z',
+              },
+            ],
+            jira_tickets: [
+              {
+                key: 'EXO-101',
+                project_key: 'EXO',
+                repo_name: 'matthewmc1/darkfactory',
+                app_name: 'constellation',
+                workstream: 'product',
+                title: 'Harden OAuth callback token validation',
+                body_markdown: 'Validate nonce and expiry.',
+                status: 'To Do',
+                priority: 'High',
+                labels: ['needs-human', 'jira'],
+                source: 'orca_jira',
+                workflow_state: 'needs_human',
+                updated_at: '2026-12-23T21:20:00Z',
+              },
+            ],
+            jira_config: {
+              enabled: true,
+              mode: 'auto',
+              base_url: 'https://example.atlassian.net',
+              email: '',
+              project_keys: ['EXO'],
+              default_repo: 'matthewmc1/darkfactory',
+              jql_filter: 'statusCategory != Done',
+              ai_ready_label: 'ai-ready',
+              ai_ready_status: '',
+              mirror_to_github: true,
+              sync_interval_min: 15,
+              updated_at: '2026-12-23T21:20:00Z',
+            },
+            jira_status: {
+              connected: true,
+              mode: 'orca_jira',
+              site_url: 'https://example.atlassian.net',
+              detail: 'Connected via Orca Jira integration.',
+            },
           });
         }
         if (url.includes('/api/v1/ops/status')) {
@@ -362,11 +453,18 @@ describe('darkfactory v0.13.0 consolidated 4-screen editorial PWA + Context Sess
   it('renders the 4 consolidated screens: Decisions, Apps & Goals, Live Fleet & SRE, and Ops & Setup', async () => {
     render(<App />);
 
-    // 1. Default screen is Decisions (escalated PR, needs-human ticket, open SRE incident).
+    // 1. Default screen is Decisions (escalated PR, needs-human ticket, Jira ticket, open SRE incident).
     await waitFor(() => {
       expect(screen.getByText('Update Terraform firewall rules')).toBeInTheDocument();
       expect(screen.getByText('Approve AstraSign Plus billing copy')).toBeInTheDocument();
+      expect(screen.getByText('Harden OAuth callback token validation')).toBeInTheDocument();
       expect(screen.getByText('Cloud Run 5xx Spike')).toBeInTheDocument();
+    });
+
+    // 1a. Move Jira ticket directly to ai-ready from inside Decisions.
+    fireEvent.click(screen.getByRole('button', { name: /Move → ai-ready/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Moved Jira EXO-101 -> ai-ready/i)).toBeInTheDocument();
     });
 
     // 1b. Inline PR diff preview & live thread-continuing Orca handoff buttons on Decisions.
@@ -380,12 +478,18 @@ describe('darkfactory v0.13.0 consolidated 4-screen editorial PWA + Context Sess
       expect(screen.getByText(/\+resource "google_compute_firewall" "iap" \{\}/)).toBeInTheDocument();
     });
 
-    // 2. Apps & Goals screen groups per-app workspaces under repos with Orca workspace status.
+    // 2. Apps & Goals screen shows 4-pillar card scores (Perf / Sec & Auth / Cost & Billing / Goals) & Audit Gaps.
     fireEvent.click(screen.getAllByRole('button', { name: /Apps & Goals/i })[0]!);
     await waitFor(() => {
       expect(screen.getByText('AstraSign')).toBeInTheDocument();
       expect(screen.getByText('24h Activation')).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: /Sync Orca Workspaces/i })).toBeInTheDocument();
+      expect(screen.getByText('Score 85')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Run Pillar Audit/i })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Audit Gaps \(1\)/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Audit Gaps \(1\)/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Declare auth & billing sensitive paths in objective.yaml')).toBeInTheDocument();
     });
 
     // 3. Live Fleet & SRE screen shows connected worker, Automation Context Sessions & delivery review.

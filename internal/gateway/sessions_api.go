@@ -190,6 +190,15 @@ func (s *Server) recordWorkerJobSessionStart(ctx context.Context, job *store.Wor
 		StartedAt:         now,
 	}
 	_, _ = s.Store.UpsertAutomationSession(ctx, sess)
+
+	// Mark any linked Jira ticket as in_progress once a worker leases its job.
+	if key := factory.ExtractJiraKey(nonEmptyString(job.TaskID, job.Title)); key != "" {
+		if tk, tErr := s.Store.GetJiraTicket(ctx, key); tErr == nil && tk.WorkflowState != "delivered" {
+			tk.WorkflowState = "in_progress"
+			tk.WorkerJobID = job.ID
+			_, _ = s.Store.UpsertJiraTicket(ctx, tk)
+		}
+	}
 }
 
 // recordWorkerJobSessionProgress appends execution/verification/delivery output to a worker job's Context Session.
@@ -290,6 +299,29 @@ func (s *Server) recordWorkerJobSessionProgress(ctx context.Context, job store.W
 		})
 	}
 	_, _ = s.Store.UpsertAutomationSession(ctx, sess)
+
+	// Keep any linked Jira ticket synchronized with worker job progress & raised GitHub PR!
+	if key := factory.ExtractJiraKey(nonEmptyString(job.TaskID, job.Title)); key != "" {
+		if tk, tErr := s.Store.GetJiraTicket(ctx, key); tErr == nil {
+			if prNum > 0 {
+				tk.PRNumber = prNum
+			}
+			if prURL != "" {
+				tk.PRURL = prURL
+			}
+			switch status {
+			case "running":
+				if tk.WorkflowState != "delivered" {
+					tk.WorkflowState = "in_progress"
+				}
+			case "completed":
+				if tk.WorkflowState != "delivered" {
+					tk.WorkflowState = "in_review"
+				}
+			}
+			_, _ = s.Store.UpsertJiraTicket(ctx, tk)
+		}
+	}
 }
 
 func truncateSessionDetail(s string, max int) string {
