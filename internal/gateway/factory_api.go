@@ -78,6 +78,7 @@ func (s *Server) registerFactoryRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/factory/objectives/scan", s.withWriteAuth(s.handleScanObjectives))
 	mux.HandleFunc("POST /api/v1/factory/objectives/{id}/metrics", s.withSREAuth(s.handleIngestObjectiveMetrics))
 	mux.HandleFunc("POST /api/v1/factory/planner/run", s.withWriteAuth(s.handleRunPlanner))
+	mux.HandleFunc("POST /api/v1/factory/planner/dispatch", s.withWriteAuth(s.handleDispatchPlannerProposal))
 
 	// Stage 2 Real-Time GitHub App Webhook Receiver (authenticated strictly via HMAC-SHA256).
 	mux.HandleFunc("POST /api/v1/webhooks/github", s.handleGitHubWebhook)
@@ -94,6 +95,8 @@ func (s *Server) registerFactoryRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/workers/register", s.withWriteAuth(s.handleRegisterWorker))
 	mux.HandleFunc("POST /api/v1/workers/jobs/lease", s.withWriteAuth(s.handleLeaseWorkerJob))
 	mux.HandleFunc("POST /api/v1/workers/jobs/{id}/complete", s.withWriteAuth(s.handleCompleteWorkerJob))
+	mux.HandleFunc("POST /api/v1/workers/jobs/{id}/requeue", s.withWriteAuth(s.handleRequeueWorkerJob))
+	s.registerWorkerLiveRoutes(mux)
 
 	// Unified Automation Context Sessions & Delivery Review Trail (Desktop + Mobile).
 	s.registerSessionRoutes(mux)
@@ -535,11 +538,12 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRunPlanner(w http.ResponseWriter, r *http.Request, p auth.Principal) {
 	var body struct {
 		Repo         string `json:"repo"`
+		App          string `json:"app"`
 		CreateGitHub bool   `json:"create_github"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	eng := s.factoryEngine(p)
-	proposals, err := eng.RunPlanner(r.Context(), strings.TrimSpace(body.Repo), body.CreateGitHub)
+	proposals, err := eng.RunPlannerForApp(r.Context(), strings.TrimSpace(body.Repo), strings.TrimSpace(body.App), body.CreateGitHub)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -548,6 +552,30 @@ func (s *Server) handleRunPlanner(w http.ResponseWriter, r *http.Request, p auth
 		"ok":        true,
 		"proposals": proposals,
 		"status":    s.buildFactoryStatus(r.Context(), p),
+	})
+}
+
+func (s *Server) handleDispatchPlannerProposal(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	var body struct {
+		Proposal factory.PlannedTicketProposal `json:"proposal"`
+		AIReady  bool                          `json:"ai_ready"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	actor := nonEmptyString(p.TailscaleLogin, p.Username, "operator")
+	prop, job, sess, err := s.factoryEngine(p).DispatchProposal(r.Context(), body.Proposal, body.AIReady, actor)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"proposal": prop,
+		"job":      job,
+		"session":  sess,
+		"status":   s.buildFactoryStatus(r.Context(), p),
 	})
 }
 
@@ -649,7 +677,10 @@ func (s *Server) handleListWorkers(w http.ResponseWriter, r *http.Request, _ aut
 }
 
 func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
-	var body store.WorkerNode
+	var body struct {
+		store.WorkerNode
+		ReclaimOrphans bool `json:"reclaim_orphans"`
+	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
@@ -663,12 +694,41 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request, _ 
 	if body.Arch == "" {
 		body.Arch = runtime.GOARCH
 	}
-	saved, err := s.Store.UpsertWorkerNode(r.Context(), body)
+	saved, err := s.Store.UpsertWorkerNode(r.Context(), body.WorkerNode)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "worker": saved})
+	requeued := 0
+	if body.ReclaimOrphans && saved.ActiveSlots == 0 {
+		if n, rErr := s.Store.RequeueOrphanedWorkerJobs(r.Context(), saved.ID); rErr == nil && n > 0 {
+			requeued = n
+			_, _ = s.Store.RecordWatchdogEvent(r.Context(), store.WatchdogEvent{
+				Kind:     "worker_orphan_requeued",
+				Severity: "info",
+				Summary:  "Re-queued " + strconv.Itoa(n) + " orphaned job(s) after worker " + saved.ID + " restarted",
+			})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "worker": saved, "requeued_orphans": requeued})
+}
+
+func (s *Server) handleRequeueWorkerJob(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing job id"})
+		return
+	}
+	job, err := s.Store.RequeueWorkerJob(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"job":    job,
+		"status": s.buildFactoryStatus(r.Context(), p),
+	})
 }
 
 func (s *Server) handleLeaseWorkerJob(w http.ResponseWriter, r *http.Request, _ auth.Principal) {

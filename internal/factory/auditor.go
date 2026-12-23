@@ -48,11 +48,18 @@ func (e *Engine) RunPillarAudits(ctx context.Context, repoFilter string, createB
 		objsByRepo[o.RepoName] = append(objsByRepo[o.RepoName], o)
 	}
 
-	// Check subscription-first cost hygiene across enabled LLM harnesses.
-	allSubsProtected := true
+	// Only check API-key scrubbing on installed primary subscription harnesses (Claude / AGY),
+	// and apply this check strictly to the darkfactory control-plane repo — NEVER to external product repos!
+	primarySubsProtected := true
 	for _, l := range licenses {
-		if l.Enabled && l.LicenseMode == "subscription_oauth" && !l.StripAPIKeys {
-			allSubsProtected = false
+		if !l.Enabled || l.LicenseMode != "subscription_oauth" {
+			continue
+		}
+		if l.RunnerID != "claude-max" && l.RunnerID != "gemini-ultra" {
+			continue
+		}
+		if !l.StripAPIKeys {
+			primarySubsProtected = false
 		}
 	}
 
@@ -77,7 +84,7 @@ func (e *Engine) RunPillarAudits(ctx context.Context, repoFilter string, createB
 
 		var appAudits []store.WorkstreamAudit
 		for _, obj := range repoObjs {
-			a := evaluateScopeAudit(repo, &obj, allPRs, allIncidents, allIssues, allSubsProtected, now)
+			a := evaluateScopeAudit(repo, &obj, allPRs, allIncidents, allIssues, primarySubsProtected, now)
 			if createBacklogTickets {
 				a = e.maybeCreateAuditTickets(ctx, repo, a, existingTitles, &rep, &sessionArtifacts)
 			}
@@ -91,7 +98,7 @@ func (e *Engine) RunPillarAudits(ctx context.Context, repoFilter string, createB
 		}
 
 		// Compute or evaluate Repo-level rollup scorecard (app_name = "").
-		repoAudit := evaluateScopeAudit(repo, nil, allPRs, allIncidents, allIssues, allSubsProtected, now)
+		repoAudit := evaluateScopeAudit(repo, nil, allPRs, allIncidents, allIssues, primarySubsProtected, now)
 		if len(appAudits) > 0 {
 			var sumPerf, sumSec, sumCost, sumGoal int
 			for _, aa := range appAudits {
@@ -117,37 +124,59 @@ func (e *Engine) RunPillarAudits(ctx context.Context, repoFilter string, createB
 		}
 	}
 
-	// Record a reviewable Automation Context Session for every periodic or manual pillar audit pass!
+	// Record or update today's rolling Automation Context Session so repeated runs don't spam duplicate cards!
 	if len(rep.Audits) > 0 {
 		targetRepo := repoFilter
 		if targetRepo == "" {
 			targetRepo = rep.Audits[0].RepoName
 		}
-		summary := fmt.Sprintf("Scored %d repo/app workspace(s) across Performance, Security & Auth, Cost & Billing, and Goals", len(rep.Audits))
+		summary := fmt.Sprintf("Scored %d product & repo workspace(s) across Performance, Security, Cost, and Goals", len(rep.Audits))
 		if len(rep.TicketsCreated) > 0 {
 			summary += fmt.Sprintf(" · opened %d backlog ticket(s)", len(rep.TicketsCreated))
 		}
+		dayKey := now
+		if len(dayKey) >= 10 {
+			dayKey = dayKey[:10]
+		}
+		rollingID := "asess_audit_" + dayKey
+		if repoFilter != "" {
+			rollingID += "_" + strings.ReplaceAll(strings.ToLower(repoFilter), "/", "_")
+		}
+		var transcript []store.AutomationSessionEntry
+		startedAt := now
+		if existing, gErr := e.Store.GetAutomationSession(ctx, rollingID); gErr == nil {
+			transcript = existing.Transcript
+			if len(transcript) >= 5 {
+				transcript = transcript[len(transcript)-4:]
+			}
+			if existing.StartedAt != "" {
+				startedAt = existing.StartedAt
+			}
+			for _, art := range existing.DeliveryArtifacts {
+				sessionArtifacts = store.AppendSessionArtifact(sessionArtifacts, art)
+			}
+		}
+		transcript = append(transcript, store.AutomationSessionEntry{
+			TS:      now,
+			Stage:   "adversarial_review",
+			Actor:   "darkfactory-auditor",
+			Summary: summary,
+			Detail:  strings.Join(sessionLines, "\n"),
+		})
 		sess, err := e.Store.UpsertAutomationSession(ctx, store.AutomationSession{
-			Kind:          "pillar_audit",
-			RepoName:      targetRepo,
-			Title:         "Periodic Perf · Security/Auth · Cost/Billing Audit",
-			TriggerSource: "pillar_audit",
-			Runner:        "darkfactory-auditor",
-			ContextPrompt: "Periodic multi-pillar review evaluating Performance, Security & Auth, Cost & Billing, and Goal-Gap backlog opportunities across all connected repos and app workspaces.",
-			Transcript: []store.AutomationSessionEntry{
-				{
-					TS:      now,
-					Stage:   "adversarial_review",
-					Actor:   "darkfactory-auditor",
-					Summary: summary,
-					Detail:  strings.Join(sessionLines, "\n"),
-				},
-			},
+			ID:                rollingID,
+			Kind:              "pillar_audit",
+			RepoName:          targetRepo,
+			Title:             "Portfolio Health Audit · Perf · Security · Cost · Goals",
+			TriggerSource:     "pillar_audit",
+			Runner:            "darkfactory-auditor",
+			ContextPrompt:     "Periodic 4-pillar product review evaluating Performance, Security & Auth, Cost & Billing, and Goal-Gap opportunities across connected products.",
+			Transcript:        transcript,
 			DeliveryStatus:    "awaiting_review",
 			DeliverySummary:   summary,
 			DeliveryArtifacts: sessionArtifacts,
 			ReviewState:       "pending",
-			StartedAt:         now,
+			StartedAt:         startedAt,
 			CompletedAt:       now,
 		})
 		if err == nil {
@@ -421,11 +450,14 @@ func evaluateScopeAudit(
 		})
 	}
 
-	// Count open incidents, failing/open security PRs, and open tickets scoped to this repo/app.
+	// Count open incidents, failing/open security PRs, open drift/SRE report signals, and open tickets scoped to this repo/app.
 	openIncidents := 0
 	openDepOrSecPRs := 0
 	failingPRs := 0
 	openTickets := 0
+	openDriftIssues := 0
+	ciCostAlert := ""
+	iamMonitorGap := false
 	for _, inc := range allIncidents {
 		if inc.Status != "resolved" && inc.RepoName == repo.Name && (appName == "" || inc.AppName == appName) {
 			openIncidents++
@@ -443,14 +475,30 @@ func evaluateScopeAudit(
 		}
 	}
 	for _, iss := range allIssues {
-		if iss.State == "open" && iss.RepoName == repo.Name {
-			if appName == "" || hasLabel(iss.Labels, "app:"+appName) || strings.HasPrefix(strings.ToLower(iss.Title), "["+strings.ToLower(appName)+"]") {
-				openTickets++
+		if iss.State != "open" || iss.RepoName != repo.Name {
+			continue
+		}
+		if appName == "" || hasLabel(iss.Labels, "app:"+appName) || strings.HasPrefix(strings.ToLower(iss.Title), "["+strings.ToLower(appName)+"]") {
+			openTickets++
+		}
+		if appName == "" {
+			lowT := strings.ToLower(iss.Title)
+			if strings.Contains(lowT, "terraform drift") {
+				openDriftIssues++
+			}
+			if hasLabel(iss.Labels, "sre-report") || strings.Contains(lowT, "sre report") {
+				lowBody := strings.ToLower(iss.BodyMarkdown)
+				if strings.Contains(lowBody, "github actions minutes | attention") || strings.Contains(lowBody, "attention above 500") {
+					ciCostAlert = fmt.Sprintf("Open SRE report #%d flags GitHub Actions runner minutes above weekly budget — optimize pr-checks matrix & caching.", iss.GitHubNumber)
+				}
+				if strings.Contains(lowBody, "monitoring | limited") {
+					iamMonitorGap = true
+				}
 			}
 		}
 	}
 
-	// 1. PERFORMANCE PILLAR (0-100)
+	// 1. PERFORMANCE PILLAR (0-100) — grounded in real SLOs, telemetry, perf/reliability KPIs, tests & CI
 	perf := 82
 	var perfReasons []string
 	if obj != nil {
@@ -464,10 +512,33 @@ func evaluateScopeAudit(
 		}
 		if obj.Observability.HealthURL != "" {
 			perf += 4
+			perfReasons = append(perfReasons, "live health probe")
 		} else {
 			perf -= 6
 			addFinding("performance", "low", "sre", "Add live health_url telemetry probe",
 				"No health_url configured in objective.yaml; add a health endpoint for continuous latency & availability tracking.")
+		}
+		// Inspect real Performance / Reliability KPIs declared for this specific product.
+		for _, k := range obj.KPIs {
+			if k.Target <= 0 {
+				continue
+			}
+			lowLabel := strings.ToLower(k.Label + " " + k.ID)
+			isPerfOrRel := k.Workstream == "sre" || strings.Contains(lowLabel, "error") || strings.Contains(lowLabel, "bundle") || strings.Contains(lowLabel, "latency") || strings.Contains(lowLabel, "otel") || strings.Contains(lowLabel, "telemetry") || strings.Contains(lowLabel, "streak")
+			if !isPerfOrRel {
+				continue
+			}
+			if k.Direction == "lower_is_better" && k.Current > k.Target {
+				perf -= 12
+				addFinding("performance", "high", "sre",
+					fmt.Sprintf("Reduce %s (%s -> %s)", k.Label, formatAuditMetricVal(k.Current, k.Unit), formatAuditMetricVal(k.Target, k.Unit)),
+					fmt.Sprintf("Current %s exceeds product target (%s > %s).", k.Label, formatAuditMetricVal(k.Current, k.Unit), formatAuditMetricVal(k.Target, k.Unit)))
+			} else if k.Direction != "lower_is_better" && k.Current < k.Target*0.5 {
+				perf -= 8
+				addFinding("performance", "medium", nonEmpty(k.Workstream, "sre"),
+					fmt.Sprintf("Deliver %s (%s -> %s)", k.Label, formatAuditMetricVal(k.Current, k.Unit), formatAuditMetricVal(k.Target, k.Unit)),
+					fmt.Sprintf("Reliability/observability KPI is at %s vs target %s.", formatAuditMetricVal(k.Current, k.Unit), formatAuditMetricVal(k.Target, k.Unit)))
+			}
 		}
 	}
 	if hasTestsInDir(scopeRoot) {
@@ -490,7 +561,7 @@ func evaluateScopeAudit(
 	}
 	perf = clampScore(perf)
 
-	// 2. SECURITY & AUTH PILLAR (0-100)
+	// 2. SECURITY & AUTH PILLAR (0-100) — grounded in sensitive-path locks, auth/consent files, drift & dependency PRs
 	sec := 78
 	var secReasons []string
 	if repo.LocalPath != "" {
@@ -515,7 +586,7 @@ func evaluateScopeAudit(
 		}
 		if hasAuthSurface(scopeRoot, repo.LocalPath) {
 			sec += 4
-			secReasons = append(secReasons, "auth layer present")
+			secReasons = append(secReasons, "auth & policy guards")
 		}
 	}
 	if obj != nil && len(obj.RiskOverrides.ExtraSensitivePaths) > 0 {
@@ -526,23 +597,47 @@ func evaluateScopeAudit(
 		addFinding("security_auth", "medium", "platform", "Declare auth & billing sensitive paths in objective.yaml",
 			"Configure risk_overrides.extra_sensitive_paths so auth, IAM, and payment edits always enforce human review.")
 	}
+	if obj != nil {
+		for _, k := range obj.KPIs {
+			lowLabel := strings.ToLower(k.Label + " " + k.ID)
+			if (strings.Contains(lowLabel, "auth") || strings.Contains(lowLabel, "consent")) && k.Target > 0 && k.Current < k.Target*0.75 {
+				sec -= 10
+				addFinding("security_auth", "medium", nonEmpty(k.Workstream, "platform"),
+					fmt.Sprintf("Complete %s (%s -> %s)", k.Label, formatAuditMetricVal(k.Current, k.Unit), formatAuditMetricVal(k.Target, k.Unit)),
+					fmt.Sprintf("Auth/consent parity is at %s vs target %s.", formatAuditMetricVal(k.Current, k.Unit), formatAuditMetricVal(k.Target, k.Unit)))
+			}
+		}
+	}
 	if openDepOrSecPRs > 0 {
 		sec -= min(openDepOrSecPRs*8, 24)
 		addFinding("security_auth", "medium", "platform", fmt.Sprintf("Review & merge %d pending dependency/high-risk PR(s)", openDepOrSecPRs),
 			"Pending dependency updates or high-risk PRs are open; run security/auth verification and land or close them.")
 	}
+	if openDriftIssues > 0 {
+		sec -= min(openDriftIssues*6, 14)
+		addFinding("security_auth", "high", "platform", fmt.Sprintf("Reconcile %d open Terraform drift issue(s)", openDriftIssues),
+			"Unreconciled qa/prod Terraform drift breaks infrastructure-as-code auditability; inspect pending plans and reconcile.")
+	}
+	if iamMonitorGap {
+		sec -= 6
+		addFinding("security_auth", "low", "sre", "Grant read-only qa/prod monitoring viewer IAM role for SRE reports",
+			"SRE report monitoring for qa/prod is currently LIMITED; bind a least-privilege roles/monitoring.viewer reader identity.")
+	}
 	sec = clampScore(sec)
 
-	// 3. COST & BILLING PILLAR (0-100)
-	cost := 80
+	// 3. COST & BILLING PILLAR (0-100) — grounded in real spend caps, billing/revenue telemetry & CI cost alerts
+	cost := 82
 	var costReasons []string
-	if allSubsProtected {
-		cost += 8
-		costReasons = append(costReasons, "BYOS API-key scrubbing on")
-	} else {
-		cost -= 15
-		addFinding("cost_billing", "high", "platform", "Enable API-key scrubbing on subscription agent harnesses",
-			"An enabled subscription harness has strip_api_keys disabled, risking accidental pay-as-you-go API charges.")
+	isDarkfactoryRepo := strings.HasSuffix(strings.ToLower(repo.Name), "/darkfactory")
+	if isDarkfactoryRepo {
+		if allSubsProtected {
+			cost += 8
+			costReasons = append(costReasons, "Claude/AGY subscription guard on")
+		} else {
+			cost -= 15
+			addFinding("cost_billing", "high", "platform", "Enable API-key scrubbing on Claude/AGY subscription harnesses",
+				"A primary subscription harness has strip_api_keys disabled, risking accidental pay-as-you-go API charges.")
+		}
 	}
 	if obj != nil {
 		if obj.SLO.MonthlySpendCapUSD > 0 {
@@ -553,10 +648,30 @@ func evaluateScopeAudit(
 			addFinding("cost_billing", "medium", "platform", "Set monthly_spend_cap_usd budget guardrail",
 				"Add slo_guardrails.monthly_spend_cap_usd in objective.yaml to bound cloud & LLM spend per app.")
 		}
+		// Inspect real Billing / Monetization / Warehouse Cost KPIs declared in this product's objective.yaml!
+		for _, k := range obj.KPIs {
+			if k.Target <= 0 || k.Current >= k.Target {
+				continue
+			}
+			lowLabel := strings.ToLower(k.Label + " " + k.ID)
+			if strings.Contains(lowLabel, "billing") || strings.Contains(lowLabel, "trial") || strings.Contains(lowLabel, "usage") || strings.Contains(lowLabel, "revenue") || strings.Contains(lowLabel, "spend") {
+				gapRatio := (k.Target - k.Current) / k.Target
+				if gapRatio >= 0.4 {
+					cost -= 12
+					addFinding("cost_billing", "medium", nonEmpty(k.Workstream, "growth"),
+						fmt.Sprintf("Close %s (%s -> %s)", k.Label, formatAuditMetricVal(k.Current, k.Unit), formatAuditMetricVal(k.Target, k.Unit)),
+						fmt.Sprintf("Product billing/revenue KPI is at %s vs target %s.", formatAuditMetricVal(k.Current, k.Unit), formatAuditMetricVal(k.Target, k.Unit)))
+				}
+			}
+		}
 	}
 	if repo.LocalPath != "" && hasTerraformOrInfra(repo.LocalPath) {
-		cost += 2
-		costReasons = append(costReasons, "IaC tracked")
+		cost += 4
+		costReasons = append(costReasons, "IaC cost-tracked")
+	}
+	if ciCostAlert != "" {
+		cost -= 16
+		addFinding("cost_billing", "high", "platform", "Reduce GitHub Actions CI minutes (exceeded 500 min/7d budget)", ciCostAlert)
 	}
 	cost = clampScore(cost)
 
@@ -565,13 +680,16 @@ func evaluateScopeAudit(
 	var goalReasons []string
 	if obj != nil {
 		goal = clampScore(100 - obj.GapScore)
+		metricLabel := humanizeAuditMetric(nonEmpty(obj.NorthStarMetric, "North Star"))
+		curFmt := formatAuditMetricVal(obj.NorthStarCurrent, obj.NorthStarUnit)
+		tgtFmt := formatAuditMetricVal(obj.NorthStarTarget, obj.NorthStarUnit)
 		if obj.NorthStarMetric != "" {
-			goalReasons = append(goalReasons, fmt.Sprintf("%s %.1f/%.1f%s", obj.NorthStarMetric, obj.NorthStarCurrent, obj.NorthStarTarget, obj.NorthStarUnit))
+			goalReasons = append(goalReasons, fmt.Sprintf("%s %s / %s", metricLabel, curFmt, tgtFmt))
 		}
 		if obj.GapScore >= 40 {
 			addFinding("backlog_gap", "high", "growth",
-				fmt.Sprintf("Close %s goal gap (%.1f -> %.1f%s)", nonEmpty(obj.NorthStarMetric, "North Star"), obj.NorthStarCurrent, obj.NorthStarTarget, obj.NorthStarUnit),
-				fmt.Sprintf("App KPI GapScore is %d/100; prioritize high-leverage backlog tasks to move %s toward target.", obj.GapScore, obj.NorthStarMetric))
+				fmt.Sprintf("Close %s goal gap (%s -> %s)", metricLabel, curFmt, tgtFmt),
+				fmt.Sprintf("Move %s from %s toward %s (%d%% achieved).", metricLabel, curFmt, tgtFmt, clampScore(100-obj.GapScore)))
 		}
 	} else {
 		if openTickets > 0 {
@@ -687,4 +805,43 @@ func pathsTouchApp(paths []string, appName string) bool {
 		}
 	}
 	return false
+}
+
+func humanizeAuditMetric(raw string) string {
+	clean := strings.TrimSpace(raw)
+	clean = strings.TrimSuffix(clean, "_pct")
+	clean = strings.TrimSuffix(clean, "_usd")
+	clean = strings.TrimSuffix(clean, "_ms")
+	if clean == "" {
+		return "North Star"
+	}
+	acronyms := map[string]bool{
+		"d1": true, "d7": true, "d30": true, "pr": true, "prs": true, "kpi": true, "slo": true, "api": true, "ai": true,
+	}
+	parts := strings.FieldsFunc(clean, func(r rune) bool { return r == '_' || r == '-' || r == ' ' })
+	for i, w := range parts {
+		low := strings.ToLower(w)
+		if acronyms[low] {
+			parts[i] = strings.ToUpper(low)
+		} else if len(low) > 0 {
+			parts[i] = strings.ToUpper(low[:1]) + low[1:]
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func formatAuditMetricVal(v float64, unit string) string {
+	num := fmt.Sprintf("%.1f", v)
+	num = strings.TrimSuffix(num, ".0")
+	u := strings.TrimSpace(unit)
+	switch u {
+	case "":
+		return num
+	case "$", "£", "€":
+		return u + num
+	case "%", "ms", "s", "x":
+		return num + u
+	default:
+		return num + " " + u
+	}
 }

@@ -55,7 +55,26 @@ type Executor interface {
 // CLIExecutor invokes real subscription-authenticated `claude` / `agy` CLIs with API key scrubbing.
 type CLIExecutor struct{}
 
-func (CLIExecutor) Execute(ctx context.Context, workdir string, _ store.WorkerJob, runner, prompt string) (ExecResult, error) {
+func openWorkerJobLog(jobID string) *os.File {
+	if strings.TrimSpace(jobID) == "" || strings.ContainsAny(jobID, "/\\") {
+		return nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
+	}
+	logDir := filepath.Join(home, ".darkfactory", "worker-workspaces", "logs")
+	if err := os.MkdirAll(logDir, 0o750); err != nil {
+		return nil
+	}
+	f, err := os.OpenFile(filepath.Join(logDir, jobID+".log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+	if err != nil {
+		return nil
+	}
+	return f
+}
+
+func (CLIExecutor) Execute(ctx context.Context, workdir string, job store.WorkerJob, runner, prompt string) (ExecResult, error) {
 	probe := harness.ProbeHarnessAuth(ctx, runner, "")
 	if !probe.Installed || !probe.Authenticated || probe.BinaryPath == "" {
 		return ExecResult{}, fmt.Errorf("runner %s is not installed and authenticated (%s)", runner, probe.StatusDetail)
@@ -74,9 +93,19 @@ func (CLIExecutor) Execute(ctx context.Context, workdir string, _ store.WorkerJo
 	defer cancel()
 	cmd := exec.CommandContext(cmdCtx, wrapped[0], wrapped[1:]...)
 	cmd.Dir = workdir
+	cmd.Env = enrichedWorkerEnv()
 	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	logFile := openWorkerJobLog(job.ID)
+	if logFile != nil {
+		defer logFile.Close()
+		fmt.Fprintf(logFile, "\n=== [%s] Running %s in %s ===\n", time.Now().UTC().Format("15:04:05"), runner, workdir)
+		mw := io.MultiWriter(&out, logFile)
+		cmd.Stdout = mw
+		cmd.Stderr = mw
+	} else {
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+	}
 	err := cmd.Run()
 	text := strings.TrimSpace(out.String())
 	if err != nil {
@@ -97,6 +126,7 @@ type Runner struct {
 	KeepAwake *watchdog.KeepAwakeManager
 
 	activeSlots atomic.Int32
+	runningJobs sync.Map
 	wg          sync.WaitGroup
 }
 
@@ -174,17 +204,27 @@ func (r *Runner) DetectCapabilities(ctx context.Context) []string {
 
 // RegisterOrHeartbeat publishes this worker's capabilities and live slot load to the Hub.
 func (r *Runner) RegisterOrHeartbeat(ctx context.Context) error {
+	return r.register(ctx, false)
+}
+
+func (r *Runner) register(ctx context.Context, reclaimOrphans bool) error {
 	host, _ := os.Hostname()
 	caps := r.DetectCapabilities(ctx)
-	payload := store.WorkerNode{
-		ID:           r.Cfg.WorkerID,
-		Hostname:     host,
-		OS:           runtime.GOOS,
-		Arch:         runtime.GOARCH,
-		Capabilities: caps,
-		MaxSlots:     r.Cfg.MaxSlots,
-		ActiveSlots:  int(r.activeSlots.Load()),
-		Status:       "online",
+	payload := struct {
+		store.WorkerNode
+		ReclaimOrphans bool `json:"reclaim_orphans,omitempty"`
+	}{
+		WorkerNode: store.WorkerNode{
+			ID:           r.Cfg.WorkerID,
+			Hostname:     host,
+			OS:           runtime.GOOS,
+			Arch:         runtime.GOARCH,
+			Capabilities: caps,
+			MaxSlots:     r.Cfg.MaxSlots,
+			ActiveSlots:  int(r.activeSlots.Load()),
+			Status:       "online",
+		},
+		ReclaimOrphans: reclaimOrphans,
 	}
 	return r.postJSON(ctx, "/api/v1/workers/register", payload, nil)
 }
@@ -195,7 +235,9 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err := os.MkdirAll(r.Cfg.WorkspacesDir, 0o750); err != nil {
 		return err
 	}
-	if err := r.RegisterOrHeartbeat(ctx); err != nil {
+	// On startup, instruct Hub to immediately re-queue any orphaned leased/running jobs
+	// from an earlier instance of this worker so restarts never leave tasks stuck for 45m.
+	if err := r.register(ctx, true); err != nil {
 		r.logf("initial hub registration failed (will retry): %v", err)
 	} else {
 		r.logf("connected to hub %s (id=%s, max_slots=%d, dry_run=%v)", r.Cfg.HubURL, r.Cfg.WorkerID, r.Cfg.MaxSlots, r.Cfg.DryRun)
@@ -234,11 +276,16 @@ func (r *Runner) PollOnce(ctx context.Context) (bool, error) {
 	if err != nil || job == nil {
 		return false, err
 	}
+	if _, dup := r.runningJobs.LoadOrStore(job.ID, true); dup {
+		r.logf("skipping duplicate lease for already-running job %s", job.ID)
+		return false, nil
+	}
 	r.activeSlots.Add(1)
 	r.KeepAwake.Sync(r.Cfg.KeepAwakeMode, int(r.activeSlots.Load()), 420)
 	r.wg.Add(1)
 	go func(j store.WorkerJob) {
 		defer r.wg.Done()
+		defer r.runningJobs.Delete(j.ID)
 		defer func() {
 			r.activeSlots.Add(-1)
 			r.KeepAwake.Sync(r.Cfg.KeepAwakeMode, int(r.activeSlots.Load()), 420)
@@ -327,6 +374,9 @@ func (r *Runner) executeLeasedJob(ctx context.Context, job store.WorkerJob) {
 	for attempt := 0; attempt <= r.Cfg.MaxVerifyRetries; attempt++ {
 		if attempt > 0 {
 			r.logf("job %s verification retry %d/%d", job.ID, attempt, r.Cfg.MaxVerifyRetries)
+			_ = r.reportJobRich(ctx, job.ID, "running", "", chosenRunner, branch, 0, "", fmt.Sprintf("Retry %d/%d with %s on %s", attempt, r.Cfg.MaxVerifyRetries, chosenRunner, branch), "", "")
+		} else {
+			_ = r.reportJobRich(ctx, job.ID, "running", "", chosenRunner, branch, 0, "", fmt.Sprintf("Running %s inside isolated worktree (%s)", chosenRunner, branch), "", "")
 		}
 		res, execErr := r.Executor.Execute(ctx, wtPath, job, chosenRunner, prompt)
 		if execErr != nil {
@@ -337,7 +387,8 @@ func (r *Runner) executeLeasedJob(ctx context.Context, job store.WorkerJob) {
 		lastExecOut = res.Output
 
 		// Run repo-specific verification checks inside the isolated worktree.
-		verifyOut, verifyErr := runRepoVerification(ctx, wtPath, job.AppName)
+		_ = r.reportJobRich(ctx, job.ID, "running", "", chosenRunner, branch, 0, "", fmt.Sprintf("Verifying build & tests in %s", branch), "", "")
+		verifyOut, verifyErr := runRepoVerification(ctx, wtPath, job.AppName, job.ID)
 		lastVerifyOut = verifyOut
 		if verifyErr == nil {
 			break
@@ -369,6 +420,7 @@ func (r *Runner) executeLeasedJob(ctx context.Context, job store.WorkerJob) {
 	}
 
 	// Push branch & open real GitHub PR, then immediately invoke Hub cross-harness adversarial review!
+	_ = r.reportJobRich(ctx, job.ID, "running", "", chosenRunner, branch, 0, "", fmt.Sprintf("Pushing %s and opening GitHub PR", branch), "", "")
 	if err := pushBranch(ctx, wtPath, branch); err != nil {
 		r.failJob(ctx, job, fmt.Sprintf("git push %s failed: %v", branch, err))
 		return
@@ -487,6 +539,25 @@ func createIsolatedWorktree(ctx context.Context, repoPath, wtPath, branch, baseB
 	if err := os.MkdirAll(filepath.Dir(wtPath), 0o750); err != nil {
 		return err
 	}
+	// Prune dead worktree admin records and release any stale worker worktree still holding `branch`
+	// (e.g. after an earlier worker restart or crash) so retries never fail with "already used by worktree".
+	_ = exec.CommandContext(ctx, "git", "-C", repoPath, "worktree", "prune").Run()
+	if listOut, err := exec.CommandContext(ctx, "git", "-C", repoPath, "worktree", "list", "--porcelain").Output(); err == nil {
+		var curPath string
+		targetRef := "refs/heads/" + branch
+		for _, line := range strings.Split(string(listOut), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "worktree ") {
+				curPath = strings.TrimSpace(strings.TrimPrefix(line, "worktree "))
+			} else if strings.HasPrefix(line, "branch ") && strings.TrimSpace(strings.TrimPrefix(line, "branch ")) == targetRef {
+				if curPath != "" && curPath != repoPath && strings.Contains(curPath, "worker-workspaces") {
+					_ = exec.CommandContext(ctx, "git", "-C", repoPath, "worktree", "remove", "--force", curPath).Run()
+					_ = os.RemoveAll(curPath)
+				}
+			}
+		}
+	}
+
 	startPoint := baseBranch
 	if err := exec.CommandContext(ctx, "git", "-C", repoPath, "rev-parse", "--verify", "origin/"+baseBranch).Run(); err == nil {
 		startPoint = "origin/" + baseBranch
@@ -506,9 +577,68 @@ func cleanupWorktree(repoPath, wtPath string) {
 	_ = os.RemoveAll(wtPath)
 }
 
-func runRepoVerification(ctx context.Context, wtPath, appName string) (string, error) {
+func enrichedWorkerEnv() []string {
+	home, _ := os.UserHomeDir()
+	extra := []string{"/opt/homebrew/bin", "/usr/local/bin"}
+	if home != "" {
+		extra = append(extra,
+			filepath.Join(home, ".local", "bin"),
+			filepath.Join(home, ".cargo", "bin"),
+			filepath.Join(home, "go", "bin"),
+		)
+	}
+	curPath := os.Getenv("PATH")
+	seen := map[string]bool{}
+	var parts []string
+	for _, p := range append(extra, strings.Split(curPath, string(os.PathListSeparator))...) {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		parts = append(parts, p)
+	}
+	newPath := strings.Join(parts, string(os.PathListSeparator))
+	env := os.Environ()
+	out := make([]string, 0, len(env)+1)
+	replaced := false
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "PATH=") {
+			out = append(out, "PATH="+newPath)
+			replaced = true
+			continue
+		}
+		out = append(out, kv)
+	}
+	if !replaced {
+		out = append(out, "PATH="+newPath)
+	}
+	return out
+}
+
+func runRepoVerification(ctx context.Context, wtPath, appName, jobID string) (string, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
+
+	runCmd := func(dir, name string, args ...string) (string, error) {
+		cmd := exec.CommandContext(cmdCtx, name, args...)
+		cmd.Dir = dir
+		cmd.Env = enrichedWorkerEnv()
+		var buf bytes.Buffer
+		logFile := openWorkerJobLog(jobID)
+		if logFile != nil {
+			defer logFile.Close()
+			fmt.Fprintf(logFile, "\n=== [%s] Verifying (%s %s) ===\n", time.Now().UTC().Format("15:04:05"), name, strings.Join(args, " "))
+			mw := io.MultiWriter(&buf, logFile)
+			cmd.Stdout = mw
+			cmd.Stderr = mw
+		} else {
+			cmd.Stdout = &buf
+			cmd.Stderr = &buf
+		}
+		err := cmd.Run()
+		return buf.String(), err
+	}
 
 	// 1. Substrate / monorepo scoped check script if present.
 	if _, err := os.Stat(filepath.Join(wtPath, "scripts", "check-all.sh")); err == nil {
@@ -516,33 +646,26 @@ func runRepoVerification(ctx context.Context, wtPath, appName string) (string, e
 		if appName != "" {
 			args = []string{"scripts/check-all.sh", "--app", appName}
 		}
-		out, err := exec.CommandContext(cmdCtx, "bash", args...).CombinedOutput()
-		return string(out), err
+		return runCmd(wtPath, "bash", args...)
 	}
 	// 2. Go repo verification.
 	if _, err := os.Stat(filepath.Join(wtPath, "go.mod")); err == nil {
-		cmd := exec.CommandContext(cmdCtx, "go", "test", "./...")
-		cmd.Dir = wtPath
-		out, err := cmd.CombinedOutput()
-		return string(out), err
+		return runCmd(wtPath, "go", "test", "./...")
 	}
 	// 3. App-scoped package.json verification.
 	if appName != "" {
 		appDir := filepath.Join(wtPath, "apps", appName)
 		if _, err := os.Stat(filepath.Join(appDir, "package.json")); err == nil {
-			cmd := exec.CommandContext(cmdCtx, "npm", "test")
-			cmd.Dir = appDir
-			out, err := cmd.CombinedOutput()
-			return string(out), err
+			return runCmd(appDir, "npm", "test")
 		}
 	}
 	return "no repository test runner detected (clean pass)", nil
 }
 
 func commitWorktreeChanges(ctx context.Context, wtPath string, job store.WorkerJob, runner string) (bool, error) {
-	statusOut, err := exec.CommandContext(ctx, "git", "-C", wtPath, "status", "--porcelain").Output()
+	statusOut, err := exec.CommandContext(ctx, "git", "-C", wtPath, "status", "--porcelain").CombinedOutput()
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("git status (%s): %w: %s", wtPath, err, strings.TrimSpace(string(statusOut)))
 	}
 	if strings.TrimSpace(string(statusOut)) == "" {
 		return false, nil
@@ -558,12 +681,17 @@ func commitWorktreeChanges(ctx context.Context, wtPath string, job store.WorkerJ
 	if job.GitHubIssueNumber > 0 {
 		msg += fmt.Sprintf("\n\nCloses #%d\nBuilt-By: darkfactory (%s)", job.GitHubIssueNumber, runner)
 	}
-	if _, err := exec.CommandContext(ctx, "git", "-C", wtPath, "commit", "-m", msg).CombinedOutput(); err != nil {
+	if firstOut, err := exec.CommandContext(ctx, "git", "-C", wtPath, "-c", "commit.gpgsign=false", "commit", "-m", msg).CombinedOutput(); err != nil {
 		out, err2 := exec.CommandContext(ctx, "git", "-C", wtPath,
 			"-c", "user.name=darkfactory", "-c", "user.email=darkfactory@local.invalid",
+			"-c", "commit.gpgsign=false",
 			"commit", "-m", msg).CombinedOutput()
 		if err2 != nil {
-			return false, fmt.Errorf("git commit: %w: %s", err2, strings.TrimSpace(string(out)))
+			detail := strings.TrimSpace(string(out))
+			if detail == "" {
+				detail = strings.TrimSpace(string(firstOut))
+			}
+			return false, fmt.Errorf("git commit: %w: %s", err2, detail)
 		}
 	}
 	return true, nil
@@ -593,10 +721,9 @@ func openGitHubPR(ctx context.Context, wtPath string, job store.WorkerJob, branc
 	}
 	body += "\n> Submitted automatically by `df worker`. Cross-harness adversarial risk review runs next."
 
-	args := []string{"pr", "create", "--repo", job.RepoName, "--base", baseBranch, "--head", branch, "--title", job.Title, "--body", body, "--label", "ai-review"}
-	if job.Workstream != "" {
-		args = append(args, "--label", "workstream:"+job.Workstream)
-	}
+	// Create PR without requiring pre-existing labels so PR opening never fails on missing labels;
+	// apply workflow labels best-effort right after creation.
+	args := []string{"pr", "create", "--repo", job.RepoName, "--base", baseBranch, "--head", branch, "--title", job.Title, "--body", body}
 	cmd := exec.CommandContext(ctx, ghBin, args...)
 	cmd.Dir = wtPath
 	out, err := cmd.CombinedOutput()
@@ -608,6 +735,12 @@ func openGitHubPR(ctx context.Context, wtPath string, job store.WorkerJob, branc
 	if m := prURLNumRe.FindStringSubmatch(prURL); len(m) == 2 {
 		prNum, _ = strconv.Atoi(m[1])
 	}
+	if prNum > 0 {
+		_ = exec.CommandContext(ctx, ghBin, "pr", "edit", strconv.Itoa(prNum), "--repo", job.RepoName, "--add-label", "ai-review").Run()
+		if job.Workstream != "" {
+			_ = exec.CommandContext(ctx, ghBin, "pr", "edit", strconv.Itoa(prNum), "--repo", job.RepoName, "--add-label", "workstream:"+job.Workstream).Run()
+		}
+	}
 	return prNum, prURL, nil
 }
 
@@ -616,14 +749,19 @@ func editGHLabels(ctx context.Context, repo string, issueNum int, add, remove []
 	if ghBin == "" {
 		return nil
 	}
-	args := []string{"issue", "edit", strconv.Itoa(issueNum), "--repo", repo}
-	for _, l := range add {
-		args = append(args, "--add-label", l)
-	}
+	// Apply removals and additions separately so a missing label on GitHub never blocks removing `ai-ready`.
+	var lastErr error
 	for _, l := range remove {
-		args = append(args, "--remove-label", l)
+		if err := exec.CommandContext(ctx, ghBin, "issue", "edit", strconv.Itoa(issueNum), "--repo", repo, "--remove-label", l).Run(); err != nil {
+			lastErr = err
+		}
 	}
-	return exec.CommandContext(ctx, ghBin, args...).Run()
+	for _, l := range add {
+		if err := exec.CommandContext(ctx, ghBin, "issue", "edit", strconv.Itoa(issueNum), "--repo", repo, "--add-label", l).Run(); err != nil {
+			lastErr = err
+		}
+	}
+	return lastErr
 }
 
 func buildWorkerPrompt(job store.WorkerJob, branch string) string {

@@ -1136,20 +1136,37 @@ func (e *Engine) ApproveAndMergePR(ctx context.Context, prReviewID, actorLogin s
 
 // RunPlanner scans per-app objective functions and pitches structured `needs-human` tickets for KPI gaps.
 func (e *Engine) RunPlanner(ctx context.Context, repoFilter string, createOnGitHub bool) ([]PlannedTicketProposal, error) {
+	return e.RunPlannerForApp(ctx, repoFilter, "", createOnGitHub)
+}
+
+// RunPlannerForApp scans per-app objective functions (optionally scoped to one app) and emits
+// well-defined architectural task breakdowns aligned to `.darkfactory/portfolio.yaml`'s mission.
+func (e *Engine) RunPlannerForApp(ctx context.Context, repoFilter, appFilter string, createOnGitHub bool) ([]PlannedTicketProposal, error) {
 	objs, err := e.ScanAllObjectives(ctx, repoFilter)
 	if err != nil {
 		return nil, err
 	}
 	cfg, _ := e.Store.GetFactoryLoopConfig(ctx)
+	portfolioGoals := map[string]string{}
+	if repos, rErr := e.Store.ListRepos(ctx); rErr == nil {
+		for _, r := range repos {
+			if pm, ok := LoadPortfolioManifest(r.LocalPath); ok && pm.PortfolioGoal != "" {
+				portfolioGoals[r.Name] = pm.PortfolioGoal
+			}
+		}
+	}
 	var all []PlannedTicketProposal
 
 	for _, obj := range objs {
+		if appFilter != "" && !strings.EqualFold(obj.AppName, appFilter) {
+			continue
+		}
 		existingIssues, _ := e.Store.ListProjectIssues(ctx, obj.RepoName)
 		titles := make([]string, 0, len(existingIssues))
 		for _, iss := range existingIssues {
 			titles = append(titles, iss.Title)
 		}
-		proposals := GenerateObjectiveProposals(obj, titles)
+		proposals := GenerateObjectiveProposals(obj, titles, portfolioGoals[obj.RepoName])
 		for i := range proposals {
 			p := &proposals[i]
 			if createOnGitHub && strings.Contains(obj.RepoName, "/") && !strings.HasPrefix(obj.RepoName, "org/") {
@@ -1190,6 +1207,136 @@ func (e *Engine) RunPlanner(ctx context.Context, repoFilter string, createOnGitH
 		}
 	}
 	return all, nil
+}
+
+// DispatchProposal creates a GitHub issue for one architectural goal-breakdown proposal and,
+// when `aiReady` is true, immediately queues a scoped WorkerJob + reviewable Automation Context Session.
+func (e *Engine) DispatchProposal(ctx context.Context, p PlannedTicketProposal, aiReady bool, actor string) (PlannedTicketProposal, *store.WorkerJob, *store.AutomationSession, error) {
+	if e.Store == nil {
+		return p, nil, nil, fmt.Errorf("store unavailable")
+	}
+	p.RepoName = strings.TrimSpace(p.RepoName)
+	p.Title = strings.TrimSpace(p.Title)
+	if p.RepoName == "" || p.Title == "" {
+		return p, nil, nil, fmt.Errorf("repo_name and title are required")
+	}
+	labels := make([]string, 0, len(p.Labels)+2)
+	for _, l := range p.Labels {
+		low := strings.ToLower(strings.TrimSpace(l))
+		if low == LabelNeedsHuman || low == LabelAIReady {
+			continue
+		}
+		labels = append(labels, l)
+	}
+	if aiReady {
+		labels = append(labels, LabelAIReady)
+	} else {
+		labels = append(labels, LabelNeedsHuman)
+	}
+	if p.AppName != "" && !hasLabel(labels, "app:"+p.AppName) {
+		labels = append(labels, "app:"+p.AppName)
+	}
+	if p.Workstream != "" && !hasLabel(labels, "workstream:"+p.Workstream) {
+		labels = append(labels, "workstream:"+p.Workstream)
+	}
+
+	if strings.Contains(p.RepoName, "/") && !strings.HasPrefix(p.RepoName, "org/") {
+		num, url, err := e.gh().CreateIssue(ctx, p.RepoName, p.Title, p.BodyMarkdown, labels)
+		if err != nil {
+			return p, nil, nil, err
+		}
+		p.GitHubNumber = num
+		p.GitHubURL = url
+		p.Created = true
+		p.Labels = labels
+		repoID := ""
+		if reg, rErr := e.Store.GetRepoByName(ctx, p.RepoName); rErr == nil {
+			repoID = reg.ID
+		}
+		_ = e.Store.UpsertProjectIssue(ctx, &store.ProjectIssue{
+			RepoID:       repoID,
+			RepoName:     p.RepoName,
+			Source:       "github",
+			GitHubNumber: num,
+			Title:        p.Title,
+			BodyMarkdown: p.BodyMarkdown,
+			HTMLURL:      url,
+			State:        "open",
+			Priority:     1,
+			Labels:       labels,
+		})
+	}
+	if !aiReady {
+		return p, nil, nil, nil
+	}
+
+	scopePaths := p.ScopePaths
+	if len(scopePaths) == 0 {
+		if p.AppName != "" {
+			scopePaths = []string{fmt.Sprintf("%s:apps/%s/**", p.RepoName, p.AppName)}
+		} else {
+			scopePaths = []string{p.RepoName + ":**"}
+		}
+	}
+	objSnap := ""
+	prompt := p.BodyMarkdown
+	if p.AppName != "" {
+		if obj, oErr := e.Store.GetAppObjective(ctx, p.RepoName, p.AppName); oErr == nil {
+			objSnap = FormatObjectiveContext(obj)
+			prompt = objSnap + "\n---\n" + p.BodyMarkdown
+		}
+	}
+	job, err := e.Store.EnqueueWorkerJob(ctx, store.WorkerJob{
+		RepoName:          p.RepoName,
+		TaskID:            fmt.Sprintf("GH-%d", p.GitHubNumber),
+		GitHubIssueNumber: p.GitHubNumber,
+		AppName:           p.AppName,
+		Workstream:        nonEmpty(p.Workstream, "product"),
+		Title:             p.Title,
+		Prompt:            prompt,
+		ScopePaths:        scopePaths,
+		Status:            "queued",
+	})
+	if err != nil {
+		return p, nil, nil, err
+	}
+	now := store.NowUTC()
+	var artifacts []store.DeliveryArtifact
+	if p.GitHubURL != "" {
+		artifacts = store.AppendSessionArtifact(artifacts, store.DeliveryArtifact{
+			Kind:  "issue",
+			Label: fmt.Sprintf("%s#%d", p.RepoName, p.GitHubNumber),
+			URL:   p.GitHubURL,
+			Ref:   p.AppName,
+		})
+	}
+	sess, _ := e.Store.UpsertAutomationSession(ctx, store.AutomationSession{
+		Kind:              "worker_job",
+		RepoName:          p.RepoName,
+		AppName:           p.AppName,
+		Title:             p.Title,
+		TriggerSource:     "planner",
+		JobID:             job.ID,
+		IssueNumber:       p.GitHubNumber,
+		IssueURL:          p.GitHubURL,
+		ContextPrompt:     prompt,
+		ObjectiveSnapshot: objSnap,
+		Transcript: []store.AutomationSessionEntry{
+			{
+				TS:      now,
+				Stage:   "context_seeded",
+				Actor:   nonEmpty(actor, "operator"),
+				Summary: fmt.Sprintf("Approved goal breakdown -> ai-ready (job %s)", job.ID),
+				Detail:  p.ExpectedImpact,
+			},
+		},
+		DeliveryStatus:    "in_progress",
+		DeliverySummary:   fmt.Sprintf("Queued goal-breakdown build (%s) for %s.", job.ID, nonEmpty(p.AppName, p.RepoName)),
+		DeliveryArtifacts: artifacts,
+		ReviewState:       "pending",
+		StartedAt:         now,
+	})
+	return p, &job, &sess, nil
 }
 
 func (e *Engine) ensurePRApprovalRun(ctx context.Context, repoName string, pr GitHubPR, builderRunner string) string {

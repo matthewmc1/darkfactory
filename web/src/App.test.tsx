@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 
-describe('darkfactory v0.14.0 consolidated 4-screen editorial PWA + Pillar Scorecards + Jira Workflow', () => {
+describe('darkfactory v0.15.0 Product-Builder Autonomous Studio (4 screens)', () => {
   beforeEach(() => {
     vi.stubGlobal(
       'WebSocket',
@@ -49,7 +49,6 @@ describe('darkfactory v0.14.0 consolidated 4-screen editorial PWA + Pillar Score
               source: 'orca_jira',
               workflow_state: 'ai_ready',
               github_issue_number: 99,
-              github_issue_url: 'https://github.com/matthewmc1/darkfactory/issues/99',
               worker_job_id: 'wjob_jira1',
               updated_at: '2026-12-23T21:30:00Z',
             },
@@ -109,9 +108,9 @@ describe('darkfactory v0.14.0 consolidated 4-screen editorial PWA + Pillar Score
         }
         if (url.includes('/api/v1/factory/prs/prr_1/diff')) {
           return ok({
-            diff: 'diff --git a/infra/terraform/main.tf b/infra/terraform/main.tf\n@@ -1,2 +1,3 @@\n+resource "google_compute_firewall" "iap" {}\n',
+            diff: 'diff --git a/apps/constellation/src/Banner.tsx b/apps/constellation/src/Banner.tsx\n+export const Banner = () => null;\n',
             truncated: false,
-            orca_worktree_url: 'orca://worktree/create?repo=matthewmc1%2Fdarkfactory&name=pr-42&branch=agent%2Ftf-fw',
+            orca_worktree_url: 'orca://worktree/create?repo=matthewmc1%2Fdarkfactory&name=pr-42',
           });
         }
         if (url.includes('/api/v1/factory/status')) {
@@ -127,7 +126,7 @@ describe('darkfactory v0.14.0 consolidated 4-screen editorial PWA + Pillar Score
               planner_enabled: true,
               planner_interval_min: 60,
               extra_sensitive_paths: [],
-              updated_at: '2026-12-17T20:00:00Z',
+              updated_at: '2026-12-23T21:00:00Z',
             },
             funnel: {
               needs_human_issues: 1,
@@ -135,13 +134,13 @@ describe('darkfactory v0.14.0 consolidated 4-screen editorial PWA + Pillar Score
               queued_jobs: 1,
               active_jobs: 1,
               pending_pr_reviews: 0,
-              escalated_prs: 1,
+              escalated_prs: 2,
               auto_merged_today: 3,
               auto_merged_total: 12,
-              open_incidents: 1,
+              open_incidents: 0,
             },
             project_v2_ready: false,
-            project_v2_detail: 'Needs `gh auth refresh -s project`',
+            project_v2_detail: 'stub',
             objectives: [
               {
                 id: 'obj_1',
@@ -165,7 +164,7 @@ describe('darkfactory v0.14.0 consolidated 4-screen editorial PWA + Pillar Score
                 risk_overrides: {},
                 observability: { gcp_service: 'web', otel_service_name: 'apps-constellation' },
                 gap_score: 25,
-                updated_at: '2026-12-17T20:00:00Z',
+                updated_at: '2026-12-23T21:00:00Z',
               },
             ],
             pr_reviews: [
@@ -174,28 +173,57 @@ describe('darkfactory v0.14.0 consolidated 4-screen editorial PWA + Pillar Score
                 repo_name: 'matthewmc1/darkfactory',
                 pr_number: 42,
                 pr_url: 'https://github.com/matthewmc1/darkfactory/pull/42',
-                title: 'Update Terraform firewall rules',
-                branch: 'agent/tf-fw',
+                title: 'Add nightly streak celebration banner',
+                branch: 'agent/streak-banner',
                 head_sha: 'abc1234',
-                workstream: 'platform',
+                app_name: 'constellation',
+                workstream: 'product',
                 builder_runner: 'claude-max',
                 reviewer_runner: 'gemini-ultra',
-                files_changed: 1,
-                lines_changed: 18,
-                touched_paths: ['infra/terraform/main.tf'],
-                static_risk_floor: 'high',
-                static_reasons: ['touches Terraform (.tf/.tfvars) infrastructure'],
+                files_changed: 2,
+                lines_changed: 44,
+                touched_paths: ['apps/constellation/src/Banner.tsx'],
+                static_risk_floor: 'medium',
+                static_reasons: [],
                 ai_risk_level: 'low',
                 ai_verdict: 'approve',
-                effective_risk: 'high',
-                objective_score: 90,
+                effective_risk: 'medium',
+                objective_score: 92,
                 findings: [],
-                review_summary: 'Escalated by static floor.',
+                review_summary: 'Adds a celebratory banner after completing 3 nightly puzzles.',
                 ci_status: 'passing',
                 ci_retry_count: 0,
                 state: 'escalated_human',
-                created_at: '2026-12-17T20:00:00Z',
-                updated_at: '2026-12-17T20:00:00Z',
+                created_at: '2026-12-23T21:00:00Z',
+                updated_at: '2026-12-23T21:00:00Z',
+              },
+              {
+                id: 'prr_dep',
+                repo_name: 'matthewmc1/darkfactory',
+                pr_number: 503,
+                pr_url: 'https://github.com/matthewmc1/darkfactory/pull/503',
+                title: 'Build(deps): Bump requirements group',
+                branch: 'dependabot/pip/all',
+                head_sha: 'def5678',
+                workstream: 'platform',
+                builder_runner: 'dependabot',
+                reviewer_runner: 'claude-max',
+                files_changed: 1,
+                lines_changed: 12,
+                touched_paths: ['requirements.txt'],
+                static_risk_floor: 'medium',
+                static_reasons: [],
+                ai_risk_level: 'medium',
+                ai_verdict: 'approve',
+                effective_risk: 'medium',
+                objective_score: 70,
+                findings: [],
+                review_summary: 'Dependency update.',
+                ci_status: 'passing',
+                ci_retry_count: 0,
+                state: 'escalated_human',
+                created_at: '2026-12-23T21:00:00Z',
+                updated_at: '2026-12-23T21:00:00Z',
               },
             ],
             needs_human_issues: [
@@ -208,40 +236,25 @@ describe('darkfactory v0.14.0 consolidated 4-screen editorial PWA + Pillar Score
                 body_markdown: 'Review pricing table.',
                 state: 'open',
                 priority: 1,
-                labels: ['needs-human', 'workstream:growth'],
+                labels: ['needs-human', 'app:constellation'],
                 source: 'github',
-                updated_at: '2026-12-17T20:00:00Z',
+                updated_at: '2026-12-23T21:00:00Z',
               },
             ],
             ai_ready_issues: [],
-            incidents: [
-              {
-                id: 'inc_1',
-                repo_name: 'matthewmc1/darkfactory',
-                app_name: 'constellation',
-                service_name: 'web',
-                source: 'gcp_monitoring',
-                severity: 'P1',
-                title: 'Cloud Run 5xx Spike',
-                summary: '502 spike on /api',
-                status: 'triaging',
-                triage_notes: 'Correlated to recent commit.',
-                created_at: '2026-12-17T20:00:00Z',
-                updated_at: '2026-12-17T20:00:00Z',
-              },
-            ],
+            incidents: [],
             workers: [
               {
                 id: 'mac-mini',
-                hostname: 'mac-studio-worker',
+                hostname: 'mac-studio-worker.local',
                 os: 'darwin',
                 arch: 'arm64',
                 capabilities: ['claude-max', 'gemini-ultra', 'tmux'],
                 max_slots: 3,
                 active_slots: 1,
                 status: 'online',
-                last_heartbeat_at: '2026-12-17T20:00:00Z',
-                registered_at: '2026-12-17T20:00:00Z',
+                last_heartbeat_at: '2026-12-23T21:00:00Z',
+                registered_at: '2026-12-23T21:00:00Z',
               },
             ],
             jobs: [],
@@ -261,7 +274,6 @@ describe('darkfactory v0.14.0 consolidated 4-screen editorial PWA + Pillar Score
                 context_prompt: 'Implement streak banner inside apps/constellation',
                 transcript: [
                   { ts: '2026-12-23T20:01:00Z', stage: 'execution', actor: 'claude-max', summary: 'Edited StreakBanner.tsx' },
-                  { ts: '2026-12-23T20:02:00Z', stage: 'delivery', actor: 'df-worker', summary: 'Opened PR #42 and passed vitest' },
                 ],
                 delivery_status: 'awaiting_review',
                 delivery_summary: 'Opened PR #42; awaiting human review',
@@ -279,21 +291,21 @@ describe('darkfactory v0.14.0 consolidated 4-screen editorial PWA + Pillar Score
                 performance_score: 88,
                 performance_summary: 'p95 SLO <=400ms',
                 security_auth_score: 84,
-                security_auth_summary: 'AGENTS.md guardrails · auth layer present',
+                security_auth_summary: 'AGENTS.md guardrails',
                 cost_billing_score: 92,
-                cost_billing_summary: 'BYOS API-key scrubbing on · cap $150/mo',
+                cost_billing_summary: 'BYOS API-key scrubbing on',
                 goal_alignment_score: 75,
-                goal_alignment_summary: 'd7_retention 12.0/15.0%',
+                goal_alignment_summary: 'D7 Retention 12% / 15%',
                 overall_score: 85,
                 findings: [
                   {
                     id: 'security_auth-constellation-1',
                     pillar: 'security_auth',
                     severity: 'medium',
-                    title: 'Declare auth & billing sensitive paths in objective.yaml',
-                    detail: 'Configure extra_sensitive_paths for auth.',
+                    title: 'Declare auth & billing sensitive paths',
+                    detail: 'Protect auth and billing paths.',
                     workstream: 'platform',
-                    recommended_ticket_title: '[constellation][security_auth] Declare auth sensitive paths',
+                    recommended_ticket_title: '[constellation] Declare auth sensitive paths',
                     scope_paths: ['apps/constellation/**'],
                   },
                 ],
@@ -349,13 +361,13 @@ describe('darkfactory v0.14.0 consolidated 4-screen editorial PWA + Pillar Score
               auto_failover_on_quota: true,
               auto_failover_on_stall: true,
               battery_warn_pct: 30,
-              autopilot_enabled: false,
+              autopilot_enabled: true,
               autopilot_max_parallel: 2,
               ntfy_topic: '',
               slack_webhook_url: '',
               macos_notify_enabled: true,
               github_sync_interval_min: 5,
-              updated_at: '2026-12-17T20:00:00Z',
+              updated_at: '2026-12-23T21:00:00Z',
             },
             host: {
               hostname: 'mac-studio-worker',
@@ -369,7 +381,7 @@ describe('darkfactory v0.14.0 consolidated 4-screen editorial PWA + Pillar Score
               disk_warn_gb: 15,
               disk_low: false,
               worktree_count: 1,
-              captured_at: '2026-12-17T20:00:00Z',
+              captured_at: '2026-12-23T21:00:00Z',
             },
             keep_awake: { supported: true, tool: 'caffeinate', active: true, mode: 'auto', reason: 'protecting active agent' },
             active_runs: 1,
@@ -380,14 +392,14 @@ describe('darkfactory v0.14.0 consolidated 4-screen editorial PWA + Pillar Score
                 runner_id: 'claude-max',
                 display_name: 'Claude Code (Pro Max)',
                 license_mode: 'subscription_oauth',
-                plan_label: 'Claude Pro / Max Subscription',
+                plan_label: 'Claude Pro / Max',
                 model_override: 'opus',
                 priority: 1,
                 enabled: true,
                 strip_api_keys: true,
                 auto_failover_target: 'gemini-ultra',
                 custom_binary: '',
-                updated_at: '2026-12-17T20:00:00Z',
+                updated_at: '2026-12-23T21:00:00Z',
                 probe: {
                   runner_id: 'claude-max',
                   binary: 'claude',
@@ -397,14 +409,16 @@ describe('darkfactory v0.14.0 consolidated 4-screen editorial PWA + Pillar Score
                   status: 'ready',
                   status_detail: 'Signed in.',
                   conflicting_api_key_envs: [],
-                  checked_at: '2026-12-17T20:00:00Z',
+                  checked_at: '2026-12-23T21:00:00Z',
                 },
               },
             ],
             integrations: [],
             events: [],
-            readiness_score: 90,
-            readiness_items: [],
+            readiness_score: 93,
+            readiness_items: [
+              { id: 'primary_license', label: 'Licensed Agent CLI Authenticated', ok: true, detail: 'Ready.' },
+            ],
           });
         }
         if (url.includes('/api/v1/projects')) {
@@ -442,7 +456,6 @@ describe('darkfactory v0.14.0 consolidated 4-screen editorial PWA + Pillar Score
         }
         if (url.includes('/api/v1/runs')) return ok({ runs: [] });
         if (url.includes('/api/v1/approvals')) return ok({ approvals: [] });
-        if (url.includes('/api/v1/scope-locks')) return ok({ locks: [] });
         if (url.includes('/api/v1/services')) return ok({ services: [] });
         if (url.includes('/api/v1/harnesses')) return ok({ harnesses: [], mux: [], vcs: [] });
         return ok({});
@@ -450,70 +463,60 @@ describe('darkfactory v0.14.0 consolidated 4-screen editorial PWA + Pillar Score
     );
   });
 
-  it('renders the 4 consolidated screens: Decisions, Apps & Goals, Live Fleet & SRE, and Ops & Setup', async () => {
+  it('opens on Products Studio, drills into Product Detail, separates Maintenance PRs in Review, moves Jira -> ai-ready, and navigates Autopilot & Settings', async () => {
     render(<App />);
 
-    // 1. Default screen is Decisions (escalated PR, needs-human ticket, Jira ticket, open SRE incident).
+    // 1. Default screen is Products Studio with humanized metric labels & Fleet Challenges.
     await waitFor(() => {
-      expect(screen.getByText('Update Terraform firewall rules')).toBeInTheDocument();
-      expect(screen.getByText('Approve AstraSign Plus billing copy')).toBeInTheDocument();
-      expect(screen.getByText('Harden OAuth callback token validation')).toBeInTheDocument();
-      expect(screen.getByText('Cloud Run 5xx Spike')).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: 'Products' })).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: 'AstraSign' })).toBeInTheDocument();
+      expect(screen.getByText('D7 Retention')).toBeInTheDocument();
+      expect(screen.getByText('Top Fleet Challenges & Opportunities (1)')).toBeInTheDocument();
     });
 
-    // 1a. Move Jira ticket directly to ai-ready from inside Decisions.
+    // 1b. Click Open Studio -> full Product Detail Studio view.
+    fireEvent.click(screen.getByRole('button', { name: /Open Studio/i }));
+    await waitFor(() => {
+      expect(screen.getByText('North Star & Product Goals')).toBeInTheDocument();
+      expect(screen.getByText('24h Activation')).toBeInTheDocument();
+      expect(screen.getByText('4-Pillar Product Health')).toBeInTheDocument();
+    });
+
+    // 2. Navigate to Review: Product Feature PR on top, Dependabot separated cleanly into Maintenance group.
+    fireEvent.click(screen.getAllByRole('button', { name: /Review/i })[0]!);
+    await waitFor(() => {
+      expect(screen.getByText('Add nightly streak celebration banner')).toBeInTheDocument();
+      expect(screen.getByText(/Maintenance & Dependency Updates \(1\)/i)).toBeInTheDocument();
+    });
+
+    // 2b. Switch to Backlog & Jira tab and move Jira EXO-101 -> ai-ready.
+    fireEvent.click(screen.getByRole('button', { name: /Backlog & Jira/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Harden OAuth callback token validation')).toBeInTheDocument();
+      expect(screen.getByText('Approve AstraSign Plus billing copy')).toBeInTheDocument();
+    });
     fireEvent.click(screen.getByRole('button', { name: /Move → ai-ready/i }));
     await waitFor(() => {
       expect(screen.getByText(/Moved Jira EXO-101 -> ai-ready/i)).toBeInTheDocument();
     });
 
-    // 1b. Inline PR diff preview & live thread-continuing Orca handoff buttons on Decisions.
-    fireEvent.click(screen.getByRole('button', { name: /Open in Orca/i }));
+    // 3. Navigate to Autopilot: sees worker capacity, automation context session & clean Production Health.
+    fireEvent.click(screen.getAllByRole('button', { name: /Autopilot/i })[0]!);
     await waitFor(() => {
-      expect(screen.getByText(/Continued existing Orca thread/i)).toBeInTheDocument();
-    });
-
-    fireEvent.click(screen.getByRole('button', { name: /Inspect Diff/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/\+resource "google_compute_firewall" "iap" \{\}/)).toBeInTheDocument();
-    });
-
-    // 2. Apps & Goals screen shows 4-pillar card scores (Perf / Sec & Auth / Cost & Billing / Goals) & Audit Gaps.
-    fireEvent.click(screen.getAllByRole('button', { name: /Apps & Goals/i })[0]!);
-    await waitFor(() => {
-      expect(screen.getByText('AstraSign')).toBeInTheDocument();
-      expect(screen.getByText('24h Activation')).toBeInTheDocument();
-      expect(screen.getByText('Score 85')).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: /Run Pillar Audit/i })).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: /Audit Gaps \(1\)/i })).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByRole('button', { name: /Audit Gaps \(1\)/i }));
-    await waitFor(() => {
-      expect(screen.getByText('Declare auth & billing sensitive paths in objective.yaml')).toBeInTheDocument();
-    });
-
-    // 3. Live Fleet & SRE screen shows connected worker, Automation Context Sessions & delivery review.
-    fireEvent.click(screen.getAllByRole('button', { name: /Live Fleet & SRE/i })[0]!);
-    await waitFor(() => {
-      expect(screen.getByText('mac-studio-worker')).toBeInTheDocument();
-      expect(screen.getByText('SRE Observability & Incident Log')).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: 'Autopilot' })).toBeInTheDocument();
+      expect(screen.getByText(/mac-studio-worker/i)).toBeInTheDocument();
       expect(screen.getByText('Add nightly streak banner')).toBeInTheDocument();
     });
-    fireEvent.click(screen.getByText('Add nightly streak banner'));
-    await waitFor(() => {
-      expect(screen.getByText('Edited StreakBanner.tsx')).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: /Approve & Mark Delivered/i })).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByRole('button', { name: /Approve & Mark Delivered/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/Marked "Add nightly streak banner" reviewed & delivered/i)).toBeInTheDocument();
-    });
 
-    // 4. Ops & Setup screen shows Claude Pro Max license, Anti-Sleep Shield & Autonomous Loop setup.
-    fireEvent.click(screen.getAllByRole('button', { name: /Ops & Setup/i })[0]!);
+    // 4. Navigate to Settings: tabbed Engine Room (Autopilot & Loop -> AI Licenses).
+    fireEvent.click(screen.getAllByRole('button', { name: /Settings/i })[0]!);
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Settings' })).toBeInTheDocument();
+      expect(screen.getByText('Readiness 93%')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /AI Licenses/i }));
     await waitFor(() => {
       expect(screen.getByText('Claude Code (Pro Max)')).toBeInTheDocument();
-      expect(screen.getByText('Autonomous GitHub Loop & Worker Setup')).toBeInTheDocument();
     });
   });
 });

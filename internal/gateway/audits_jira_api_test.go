@@ -144,4 +144,48 @@ func TestPillarAuditsAndJiraWorkflowHTTPAPI(t *testing.T) {
 	if promoResp.Status.Funnel.JiraAIReady != 1 {
 		t.Fatalf("expected funnel jira_ai_ready=1, got %+v", promoResp.Status.Funnel)
 	}
+
+	// 4. Verify worker restart orphan recovery (reclaim_orphans) & manual job requeue!
+	leasedJob, err := st.LeaseNextWorkerJob(ctx, "darwin-test-worker", nil)
+	if err != nil || leasedJob == nil {
+		t.Fatalf("expected queued job to lease, got job=%v err=%v", leasedJob, err)
+	}
+	if _, err := st.CompleteWorkerJob(ctx, leasedJob.ID, "running", "", 0, "", "Preparing worktree"); err != nil {
+		t.Fatal(err)
+	}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req(http.MethodPost, "/api/v1/workers/register", `{"id":"darwin-test-worker","hostname":"test.local","active_slots":0,"reclaim_orphans":true}`))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/workers/register => %d: %s", rr.Code, rr.Body.String())
+	}
+	var regResp struct {
+		RequeuedOrphans int `json:"requeued_orphans"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &regResp)
+	if regResp.RequeuedOrphans != 1 {
+		t.Fatalf("expected 1 orphaned running job to be re-queued on worker restart, got %d", regResp.RequeuedOrphans)
+	}
+
+	// 5. Verify per-product Goal Breakdown + single-proposal dispatch to ai-ready.
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req(http.MethodPost, "/api/v1/factory/planner/dispatch", `{"proposal":{"repo_name":"acme/app","app_name":"web","workstream":"growth","title":"[web][growth] Close activation gap","body_markdown":"Plan details","expected_impact":"Move activation 20% -> 50%"},"ai_ready":true}`))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/factory/planner/dispatch => %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 6. Verify Live Build X-Ray inspection & cancel endpoints.
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req(http.MethodGet, "/api/v1/workers/jobs/"+leasedJob.ID+"/live", ""))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/workers/jobs/{id}/live => %d: %s", rr.Code, rr.Body.String())
+	}
+	var liveResp WorkerJobLiveResp
+	if err := json.Unmarshal(rr.Body.Bytes(), &liveResp); err != nil || liveResp.Stage != "queued" {
+		t.Fatalf("unexpected live build snapshot: %+v (err=%v)", liveResp, err)
+	}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req(http.MethodPost, "/api/v1/workers/jobs/"+leasedJob.ID+"/cancel", `{}`))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/workers/jobs/{id}/cancel => %d: %s", rr.Code, rr.Body.String())
+	}
 }
