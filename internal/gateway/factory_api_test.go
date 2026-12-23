@@ -391,4 +391,53 @@ func TestOrcaStatusSyncAndHandoffAPI(t *testing.T) {
 	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"continued_thread"`) {
 		t.Fatalf("POST /api/v1/orca/handoff => %d: %s", rr.Code, rr.Body.String())
 	}
+
+	// Verify handoff automatically recorded an AutomationSession linked to the Orca workspace/session!
+	rr = doReq(http.MethodGet, "/api/v1/factory/sessions?repo=acme/monorepo&app=constellation", "")
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"orca_handoff"`) || !strings.Contains(rr.Body.String(), `"orca_session_id:s1"`) {
+		t.Fatalf("expected Orca handoff context session recorded, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// Verify full Worker Job -> Context Session -> Delivery Review flow (mobile + desktop).
+	job, err := st.EnqueueWorkerJob(t.Context(), store.WorkerJob{
+		RepoName:          "acme/monorepo",
+		AppName:           "constellation",
+		GitHubIssueNumber: 77,
+		Title:             "Add streak reminder banner",
+		Prompt:            "Implement nightly streak banner inside apps/constellation",
+		PreferredRunner:   "claude-max",
+		ScopePaths:        []string{"apps/constellation/**"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr = doReq(http.MethodPost, "/api/v1/workers/jobs/lease", `{"worker_id":"mac-1","capabilities":["claude-max"]}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("lease => %d: %s", rr.Code, rr.Body.String())
+	}
+	rr = doReq(http.MethodPost, "/api/v1/workers/jobs/"+job.ID+"/complete", `{"status":"completed","runner":"claude-max","branch":"agent/gh-77-banner","pr_number":88,"pr_url":"https://github.com/acme/monorepo/pull/88","result_summary":"Opened PR #88","execution_output":"Edited StreakBanner.tsx","verify_output":"vitest: 12 passed"}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("complete => %d: %s", rr.Code, rr.Body.String())
+	}
+
+	rr = doReq(http.MethodGet, "/api/v1/factory/sessions?delivery_status=awaiting_review", "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("list sessions => %d: %s", rr.Code, rr.Body.String())
+	}
+	var listResp struct {
+		Sessions []store.AutomationSession `json:"sessions"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &listResp); err != nil || len(listResp.Sessions) == 0 {
+		t.Fatalf("expected awaiting_review worker context session, got %s", rr.Body.String())
+	}
+	wsess := listResp.Sessions[0]
+	if wsess.JobID != job.ID || wsess.PRNumber != 88 || len(wsess.Transcript) < 3 {
+		t.Fatalf("unexpected worker session transcript/delivery: %+v", wsess)
+	}
+
+	// Mobile/desktop reviewer reviews and marks the automation session delivered.
+	rr = doReq(http.MethodPost, "/api/v1/factory/sessions/"+wsess.ID+"/review", `{"decision":"delivered","note":"Reviewed diff and tests on mobile"}`)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"delivery_status":"delivered"`) || !strings.Contains(rr.Body.String(), `"review_state":"approved"`) {
+		t.Fatalf("review session => %d: %s", rr.Code, rr.Body.String())
+	}
 }

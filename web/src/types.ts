@@ -647,6 +647,8 @@ export interface FactoryPipelineFunnel {
   auto_merged_today: number;
   auto_merged_total: number;
   open_incidents: number;
+  sessions_awaiting_review?: number;
+  sessions_delivered?: number;
 }
 
 export interface AppKPI {
@@ -871,6 +873,54 @@ export interface OrcaSyncResult {
   errors: string[];
 }
 
+export interface AutomationSessionEntry {
+  ts: string;
+  stage: 'context_seeded' | 'execution' | 'verification' | 'adversarial_review' | 'orca_handoff' | 'delivery' | 'human_review' | 'error' | string;
+  actor: string;
+  summary: string;
+  detail?: string;
+}
+
+export interface DeliveryArtifact {
+  kind: 'pr' | 'issue' | 'orca_workspace' | 'branch' | 'commit' | 'incident' | string;
+  label: string;
+  url?: string;
+  ref?: string;
+}
+
+export interface AutomationSession {
+  id: string;
+  kind: 'worker_job' | 'pr_review' | 'planner' | 'sre_triage' | 'orca_handoff' | string;
+  repo_name: string;
+  app_name?: string;
+  title: string;
+  trigger_source: string;
+  runner?: string;
+  worker_id?: string;
+  job_id?: string;
+  pr_review_id?: string;
+  pr_number?: number;
+  pr_url?: string;
+  issue_number?: number;
+  issue_url?: string;
+  branch?: string;
+  orca_workspace_id?: string;
+  orca_session_id?: string;
+  context_prompt?: string;
+  objective_snapshot?: string;
+  transcript: AutomationSessionEntry[];
+  delivery_status: 'in_progress' | 'awaiting_review' | 'changes_requested' | 'delivered' | 'failed' | string;
+  delivery_summary?: string;
+  delivery_artifacts: DeliveryArtifact[];
+  review_state: 'pending' | 'approved' | 'changes_requested' | 'auto_delivered' | string;
+  reviewed_by?: string;
+  review_note?: string;
+  reviewed_at?: string;
+  started_at: string;
+  completed_at?: string;
+  updated_at: string;
+}
+
 export interface FactoryStatusResponse {
   config: FactoryLoopConfig;
   funnel: FactoryPipelineFunnel;
@@ -896,4 +946,5 @@ export interface FactoryStatusResponse {
   incidents: SREIncident[];
   workers: WorkerNode[];
   jobs: WorkerJob[];
+  automation_sessions?: AutomationSession[];
 }

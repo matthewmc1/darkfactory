@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../api';
+import { AutomationSessionList } from '../components/AutomationSessionList';
 import type { FactoryStatusResponse, Run, ScopeLock, ServiceStatus } from '../types';
 
 interface Props {
@@ -177,6 +178,14 @@ export function FleetSREView({
           )}
         </section>
       </div>
+
+      {/* Unified Automation Context Sessions & Delivery Trail (Mobile + Desktop) */}
+      <AutomationSessionList
+        sessions={factory?.automation_sessions ?? []}
+        readOnly={readOnly}
+        onRefresh={onRefresh}
+        onNotice={setNotice}
+      />
 
       {/* Real GitHub PR Ledger */}
       <section className="rounded-xl border border-[#e5e3dc] bg-white p-5">

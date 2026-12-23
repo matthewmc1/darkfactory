@@ -25,27 +25,30 @@ type FactoryPipelineFunnel struct {
 	ActiveJobs       int `json:"active_jobs"`
 	PendingPRReviews int `json:"pending_pr_reviews"`
 	EscalatedPRs     int `json:"escalated_prs"`
-	AutoMergedToday  int `json:"auto_merged_today"`
-	AutoMergedTotal  int `json:"auto_merged_total"`
-	OpenIncidents    int `json:"open_incidents"`
+	AutoMergedToday        int `json:"auto_merged_today"`
+	AutoMergedTotal        int `json:"auto_merged_total"`
+	OpenIncidents          int `json:"open_incidents"`
+	SessionsAwaitingReview int `json:"sessions_awaiting_review"`
+	SessionsDelivered      int `json:"sessions_delivered"`
 }
 
 // FactoryStatusResponse is the unified snapshot backing the Factory Loop, Objectives, SRE & Worker Fleet UI.
 type FactoryStatusResponse struct {
-	Config                  store.FactoryLoopConfig `json:"config"`
-	Funnel                  FactoryPipelineFunnel   `json:"funnel"`
-	LastTick                *factory.LoopTickReport `json:"last_tick,omitempty"`
-	GitHubWebhookConfigured bool                    `json:"github_webhook_configured"`
-	OrcaInstalled           bool                    `json:"orca_installed"`
-	ProjectV2Ready          bool                    `json:"project_v2_ready"`
-	ProjectV2Detail         string                  `json:"project_v2_detail"`
-	Objectives              []store.AppObjective    `json:"objectives"`
-	PRReviews               []store.PRReview        `json:"pr_reviews"`
-	NeedsHumanIssues        []store.ProjectIssue    `json:"needs_human_issues"`
-	AIReadyIssues           []store.ProjectIssue    `json:"ai_ready_issues"`
-	Incidents               []store.SREIncident     `json:"incidents"`
-	Workers                 []store.WorkerNode      `json:"workers"`
-	Jobs                    []store.WorkerJob       `json:"jobs"`
+	Config                  store.FactoryLoopConfig   `json:"config"`
+	Funnel                  FactoryPipelineFunnel     `json:"funnel"`
+	LastTick                *factory.LoopTickReport   `json:"last_tick,omitempty"`
+	GitHubWebhookConfigured bool                      `json:"github_webhook_configured"`
+	OrcaInstalled           bool                      `json:"orca_installed"`
+	ProjectV2Ready          bool                      `json:"project_v2_ready"`
+	ProjectV2Detail         string                    `json:"project_v2_detail"`
+	Objectives              []store.AppObjective      `json:"objectives"`
+	PRReviews               []store.PRReview          `json:"pr_reviews"`
+	NeedsHumanIssues        []store.ProjectIssue      `json:"needs_human_issues"`
+	AIReadyIssues           []store.ProjectIssue      `json:"ai_ready_issues"`
+	Incidents               []store.SREIncident       `json:"incidents"`
+	Workers                 []store.WorkerNode        `json:"workers"`
+	Jobs                    []store.WorkerJob         `json:"jobs"`
+	AutomationSessions      []store.AutomationSession `json:"automation_sessions"`
 }
 
 func (s *Server) factoryEngine(p auth.Principal) *factory.Engine {
@@ -85,6 +88,9 @@ func (s *Server) registerFactoryRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/workers/register", s.withWriteAuth(s.handleRegisterWorker))
 	mux.HandleFunc("POST /api/v1/workers/jobs/lease", s.withWriteAuth(s.handleLeaseWorkerJob))
 	mux.HandleFunc("POST /api/v1/workers/jobs/{id}/complete", s.withWriteAuth(s.handleCompleteWorkerJob))
+
+	// Unified Automation Context Sessions & Delivery Review Trail (Desktop + Mobile).
+	s.registerSessionRoutes(mux)
 }
 
 // withSREAuth allows SRE, engineer, and admin principals (blocking read-only share links).
@@ -107,6 +113,7 @@ func (s *Server) buildFactoryStatus(ctx context.Context, p auth.Principal) Facto
 	workers, _ := s.Store.ListWorkerNodes(ctx)
 	jobs, _ := s.Store.ListWorkerJobs(ctx, "", 80)
 	issues, _ := s.Store.ListProjectIssues(ctx, "")
+	sessions, _ := s.Store.ListAutomationSessions(ctx, "", "", "", "", 40)
 
 	if objs == nil {
 		objs = []store.AppObjective{}
@@ -122,6 +129,9 @@ func (s *Server) buildFactoryStatus(ctx context.Context, p auth.Principal) Facto
 	}
 	if jobs == nil {
 		jobs = []store.WorkerJob{}
+	}
+	if sessions == nil {
+		sessions = []store.AutomationSession{}
 	}
 
 	needsHuman := []store.ProjectIssue{}
@@ -180,6 +190,14 @@ func (s *Server) buildFactoryStatus(ctx context.Context, p auth.Principal) Facto
 			funnel.OpenIncidents++
 		}
 	}
+	for _, sess := range sessions {
+		switch sess.DeliveryStatus {
+		case "awaiting_review":
+			funnel.SessionsAwaitingReview++
+		case "delivered":
+			funnel.SessionsDelivered++
+		}
+	}
 
 	projReady, projDetail := false, "GitHub CLI not checked"
 	if eng.GitHub != nil {
@@ -208,6 +226,7 @@ func (s *Server) buildFactoryStatus(ctx context.Context, p auth.Principal) Facto
 		Incidents:               incidents,
 		Workers:                 workers,
 		Jobs:                    jobs,
+		AutomationSessions:      sessions,
 	}
 }
 
@@ -635,17 +654,24 @@ func (s *Server) handleLeaseWorkerJob(w http.ResponseWriter, r *http.Request, _ 
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	if job != nil {
+		s.recordWorkerJobSessionStart(r.Context(), job, strings.TrimSpace(body.WorkerID))
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job": job})
 }
 
 func (s *Server) handleCompleteWorkerJob(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	var body struct {
-		Status        string `json:"status"`
-		RunID         string `json:"run_id"`
-		PRNumber      int    `json:"pr_number"`
-		PRURL         string `json:"pr_url"`
-		ResultSummary string `json:"result_summary"`
+		Status          string `json:"status"`
+		RunID           string `json:"run_id"`
+		Runner          string `json:"runner"`
+		Branch          string `json:"branch"`
+		PRNumber        int    `json:"pr_number"`
+		PRURL           string `json:"pr_url"`
+		ResultSummary   string `json:"result_summary"`
+		ExecutionOutput string `json:"execution_output"`
+		VerifyOutput    string `json:"verify_output"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -656,5 +682,17 @@ func (s *Server) handleCompleteWorkerJob(w http.ResponseWriter, r *http.Request,
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	s.recordWorkerJobSessionProgress(
+		r.Context(),
+		updated,
+		body.Status,
+		body.Runner,
+		body.Branch,
+		body.ExecutionOutput,
+		body.VerifyOutput,
+		body.ResultSummary,
+		body.PRNumber,
+		body.PRURL,
+	)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job": updated})
 }
