@@ -2,7 +2,9 @@ package broker
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/coder/websocket"
@@ -317,6 +320,7 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 	guardHookPath, _ := harness.WriteWorktreeGuardHooks(worktreePath, b.DFBinary, b.PublicBaseURL, run.ID)
 
 	// Scrub sensitive host credentials, SSH agent sockets, and privileged docker.sock.
+	// Inject ExtendedPATH BEFORE scrubbing so pipeline setup commands and child shells inherit Homebrew/local binaries.
 	rootlessDocker := sandbox.DetectRootlessDockerHost(b.OwnerUID)
 	isolatedInject := map[string]string{
 		"DARKFACTORY_RUN_ID":   run.ID,
@@ -330,6 +334,9 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 	}
 	if rootlessDocker != "" {
 		isolatedInject["DOCKER_HOST"] = rootlessDocker
+	}
+	if p := harness.ExtendedPATH(); p != "" {
+		isolatedInject["PATH"] = p
 	}
 	cleanEnv, scrubbedKeys := sandbox.ScrubEnv(os.Environ(), isolatedInject)
 
@@ -388,11 +395,33 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 		ShareNetwork:       !req.IsolateNetwork,
 		EnforceLinux:       b.EnforceBwrap,
 	}
+	// Helper to cleanly fail a run and release its claimed task even if the caller's HTTP/tick ctx already expired.
+	failRunAndRelease := func(reason string, cause error) (store.Run, error) {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		run.State = "failed"
+		_ = b.Store.UpdateRun(cleanCtx, run, "state_changed")
+		_ = appendTimelineTurn(run.WorktreePath, run.ID, harness.SemanticTurn{
+			TS:       store.NowUTC(),
+			Role:     "system",
+			Runner:   run.ActiveRunner,
+			ToolName: "startup_error",
+			Summary:  fmt.Sprintf("Run startup failed (%s): %v", reason, cause),
+		})
+		if req.TaskID != "" && b.TaskEngine != nil {
+			_, _ = b.TaskEngine.ReleaseTask(cleanCtx, tasks.Caller{
+				UID:    b.OwnerUID,
+				Login:  b.OwnerLogin,
+				RunID:  run.ID,
+				Runner: run.ActiveRunner,
+			}, req.TaskID, fmt.Sprintf("startup failed (%s): %v", reason, cause), true)
+		}
+		return store.Run{}, cause
+	}
+
 	bin, args, sandboxed, wrapErr := sandbox.WrapCommand(bwrapCfg, launchCmd)
 	if wrapErr != nil {
-		run.State = "failed"
-		_ = b.Store.UpdateRun(ctx, run, "state_changed")
-		return store.Run{}, wrapErr
+		return failRunAndRelease("sandbox_wrap", wrapErr)
 	}
 	finalCmd := append([]string{bin}, args...)
 
@@ -430,12 +459,18 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 	_ = sandbox.WriteIsolationManifest(worktreePath, run.ID, manifest)
 
 	// Run optional pipeline setup commands inside the isolated worktree with scrubbed env.
+	// Uses a detached setup context so short supervisor-tick or HTTP request deadlines never SIGKILL `npm ci` mid-flight.
 	if resolvedRepoPath != "" && len(pCfg.Worktree.SetupCommands) > 0 && !req.SimulateOnly {
-		b.runSetupCommands(ctx, run, bwrapCfg, cleanEnv, pCfg.Worktree.SetupCommands)
+		b.runSetupCommands(context.WithoutCancel(ctx), run, resolvedRepoPath, bwrapCfg, cleanEnv, pCfg.Worktree.SetupCommands)
 	}
 
+	// Create session and persist `working` state using a detached 30s context so a finished setup step
+	// is never stranded in `starting` if the original HTTP/tick context elapsed during setup.
+	sessCtx, cancelSess := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancelSess()
+
 	if be, err := b.selectBackend(preferredBackend); err == nil {
-		handle, err := be.CreateSession(ctx, mux.CreateSessionReq{
+		handle, err := be.CreateSession(sessCtx, mux.CreateSessionReq{
 			Name:    run.ID,
 			Workdir: worktreePath,
 			Command: finalCmd,
@@ -449,9 +484,7 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 				run.BackendSessionID = run.ID
 				run.State = "working"
 			} else {
-				run.State = "failed"
-				_ = b.Store.UpdateRun(ctx, run, "state_changed")
-				return store.Run{}, err
+				return failRunAndRelease("create_session", err)
 			}
 		} else {
 			run.Backend = handle.Backend
@@ -465,8 +498,8 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 		run.State = "working"
 	}
 
-	if err := b.Store.UpdateRun(ctx, run, "state_changed"); err != nil {
-		return store.Run{}, err
+	if err := b.Store.UpdateRun(sessCtx, run, "state_changed"); err != nil {
+		return failRunAndRelease("persist_working_state", err)
 	}
 	_ = appendTimelineTurn(run.WorktreePath, run.ID, harness.SemanticTurn{
 		TS:      store.NowUTC(),
@@ -477,7 +510,7 @@ func (b *LocalBroker) SpawnRun(ctx context.Context, req SpawnRunReq) (store.Run,
 	return *run, nil
 }
 
-func (b *LocalBroker) runSetupCommands(ctx context.Context, run *store.Run, bwrapCfg sandbox.BwrapConfig, cleanEnv map[string]string, cmds []string) {
+func (b *LocalBroker) runSetupCommands(ctx context.Context, run *store.Run, baseRepoPath string, bwrapCfg sandbox.BwrapConfig, cleanEnv map[string]string, cmds []string) {
 	envSlice := make([]string, 0, len(cleanEnv))
 	for k, v := range cleanEnv {
 		envSlice = append(envSlice, k+"="+v)
@@ -487,7 +520,22 @@ func (b *LocalBroker) runSetupCommands(ctx context.Context, run *store.Run, bwra
 		if rawCmd == "" {
 			continue
 		}
-		sCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		// Fast-path: for `npm ci` / `npm --prefix <dir> ci`, copy-on-write clone `node_modules` from the base checkout
+		// when package-lock.json hashes match identically (~150ms vs 30-90s network/disk install per worktree).
+		if clonedMsg, cloned := tryFastCloneNodeModules(ctx, baseRepoPath, run.WorktreePath, rawCmd); cloned {
+			exitCode := 0
+			_ = appendTimelineTurn(run.WorktreePath, run.ID, harness.SemanticTurn{
+				TS:       store.NowUTC(),
+				Role:     "tool",
+				Runner:   run.ActiveRunner,
+				ToolName: "pipeline_setup",
+				Summary:  fmt.Sprintf("setup ok (%s): %s", clonedMsg, rawCmd),
+				ExitCode: &exitCode,
+			})
+			continue
+		}
+
+		sCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 		bin, args, _, err := sandbox.WrapCommand(bwrapCfg, []string{"/bin/sh", "-c", rawCmd})
 		if err != nil {
 			cancel()
@@ -496,13 +544,25 @@ func (b *LocalBroker) runSetupCommands(ctx context.Context, run *store.Run, bwra
 		c := exec.CommandContext(sCtx, bin, args...)
 		c.Dir = run.WorktreePath
 		c.Env = envSlice
+		c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		c.Cancel = func() error {
+			if c.Process != nil {
+				_ = syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
+			}
+			return nil
+		}
+		c.WaitDelay = 2 * time.Second
 		out, runErr := c.CombinedOutput()
 		cancel()
 		exitCode := 0
 		summary := fmt.Sprintf("setup ok: %s", rawCmd)
 		if runErr != nil {
 			exitCode = 1
-			summary = fmt.Sprintf("setup warning (%v): %s — %s", runErr, rawCmd, strings.TrimSpace(string(out)))
+			detail := strings.TrimSpace(string(out))
+			if len(detail) > 600 {
+				detail = detail[len(detail)-600:]
+			}
+			summary = fmt.Sprintf("setup warning (%v): %s — %s", runErr, rawCmd, detail)
 		}
 		_ = appendTimelineTurn(run.WorktreePath, run.ID, harness.SemanticTurn{
 			TS:       store.NowUTC(),
@@ -513,6 +573,78 @@ func (b *LocalBroker) runSetupCommands(ctx context.Context, run *store.Run, bwra
 			ExitCode: &exitCode,
 		})
 	}
+}
+
+// tryFastCloneNodeModules detects `npm ci` or `npm --prefix <dir> ci` commands and performs an APFS/reflink
+// copy-on-write clone of `node_modules` from the base checkout when `package-lock.json` is byte-identical.
+func tryFastCloneNodeModules(ctx context.Context, baseRepoPath, worktreePath, rawCmd string) (string, bool) {
+	if baseRepoPath == "" || worktreePath == "" {
+		return "", false
+	}
+	subDir, ok := parseNpmCISubdir(rawCmd)
+	if !ok {
+		return "", false
+	}
+	srcDir := filepath.Join(baseRepoPath, subDir)
+	dstDir := filepath.Join(worktreePath, subDir)
+	srcNM := filepath.Join(srcDir, "node_modules")
+	dstNM := filepath.Join(dstDir, "node_modules")
+	if info, err := os.Stat(srcNM); err != nil || !info.IsDir() {
+		return "", false
+	}
+	if _, err := os.Stat(dstNM); err == nil {
+		return "node_modules already present", true
+	}
+	if !filesSHA256Equal(filepath.Join(srcDir, "package-lock.json"), filepath.Join(dstDir, "package-lock.json")) {
+		return "", false
+	}
+	cCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	var cmd *exec.Cmd
+	if runtime.GOOS == "darwin" {
+		cmd = exec.CommandContext(cCtx, "/bin/cp", "-cR", srcNM, dstNM)
+	} else {
+		cmd = exec.CommandContext(cCtx, "cp", "-a", "--reflink=auto", srcNM, dstNM)
+	}
+	if err := cmd.Run(); err != nil {
+		_ = os.RemoveAll(dstNM)
+		return "", false
+	}
+	return "CoW cloned node_modules (matching package-lock.json)", true
+}
+
+func parseNpmCISubdir(rawCmd string) (string, bool) {
+	fields := strings.Fields(strings.TrimSpace(rawCmd))
+	if len(fields) == 2 && fields[0] == "npm" && fields[1] == "ci" {
+		return "", true
+	}
+	if len(fields) == 4 && fields[0] == "npm" && fields[1] == "--prefix" && fields[3] == "ci" {
+		dir := filepath.Clean(fields[2])
+		if dir == "." || strings.HasPrefix(dir, "..") || filepath.IsAbs(dir) {
+			return "", false
+		}
+		return dir, true
+	}
+	return "", false
+}
+
+func filesSHA256Equal(a, b string) bool {
+	ha, okA := fileSHA256(a)
+	hb, okB := fileSHA256(b)
+	return okA && okB && bytes.Equal(ha, hb)
+}
+
+func fileSHA256(path string) ([]byte, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return nil, false
+	}
+	return h.Sum(nil), true
 }
 
 func (b *LocalBroker) SendInput(ctx context.Context, runID, text string) error {
