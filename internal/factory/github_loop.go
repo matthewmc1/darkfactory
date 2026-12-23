@@ -377,6 +377,103 @@ func (c *GHCLIClient) CheckProjectV2Scope(ctx context.Context) (bool, string) {
 	return ready, detail
 }
 
+// PRStateChecker is optionally implemented by GitHubClient backends to distinguish merged vs closed PRs
+// when reconciling stored PR reviews that are no longer open on GitHub.
+type PRStateChecker interface {
+	GetPRState(ctx context.Context, repo string, number int) (state string, merged bool, err error)
+}
+
+// ThreadCommentFetcher is optionally implemented by GitHubClient backends to fetch recent PR/issue comments
+// so Orca handoffs continue the live GitHub conversation thread.
+type ThreadCommentFetcher interface {
+	GetThreadComments(ctx context.Context, repo, kind string, number int, limit int) ([]string, error)
+}
+
+func (c *GHCLIClient) GetPRState(ctx context.Context, repo string, number int) (string, bool, error) {
+	out, err := c.runGH(ctx, "pr", "view", strconv.Itoa(number), "--repo", repo, "--json", "state,mergedAt")
+	if err != nil {
+		return "", false, err
+	}
+	var parsed struct {
+		State    string `json:"state"`
+		MergedAt string `json:"mergedAt"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		return "", false, err
+	}
+	st := strings.ToUpper(strings.TrimSpace(parsed.State))
+	merged := st == "MERGED" || strings.TrimSpace(parsed.MergedAt) != ""
+	return st, merged, nil
+}
+
+func (c *GHCLIClient) GetThreadComments(ctx context.Context, repo, kind string, number int, limit int) ([]string, error) {
+	if limit <= 0 {
+		limit = 8
+	}
+	sub := "issue"
+	fields := "comments"
+	if kind == "pr" {
+		sub = "pr"
+		fields = "comments,reviews"
+	}
+	out, err := c.runGH(ctx, sub, "view", strconv.Itoa(number), "--repo", repo, "--json", fields)
+	if err != nil {
+		return nil, err
+	}
+	var parsed struct {
+		Comments []struct {
+			Author struct {
+				Login string `json:"login"`
+			} `json:"author"`
+			Body      string `json:"body"`
+			CreatedAt string `json:"createdAt"`
+		} `json:"comments"`
+		Reviews []struct {
+			Author struct {
+				Login string `json:"login"`
+			} `json:"author"`
+			State string `json:"state"`
+			Body  string `json:"body"`
+		} `json:"reviews"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		return nil, err
+	}
+	var lines []string
+	for _, cm := range parsed.Comments {
+		body := strings.TrimSpace(cm.Body)
+		if body == "" {
+			continue
+		}
+		if len(body) > 500 {
+			body = body[:500] + "..."
+		}
+		author := cm.Author.Login
+		if author == "" {
+			author = "user"
+		}
+		lines = append(lines, fmt.Sprintf("@%s: %s", author, body))
+	}
+	for _, rv := range parsed.Reviews {
+		body := strings.TrimSpace(rv.Body)
+		if body == "" {
+			continue
+		}
+		if len(body) > 500 {
+			body = body[:500] + "..."
+		}
+		author := rv.Author.Login
+		if author == "" {
+			author = "reviewer"
+		}
+		lines = append(lines, fmt.Sprintf("@%s [%s]: %s", author, rv.State, body))
+	}
+	if len(lines) > limit {
+		lines = lines[len(lines)-limit:]
+	}
+	return lines, nil
+}
+
 func (c *GHCLIClient) MirrorToProjectV2(ctx context.Context, owner string, projectNumber int, contentURL string) error {
 	if strings.TrimSpace(owner) == "" || projectNumber <= 0 || strings.TrimSpace(contentURL) == "" {
 		return nil
@@ -408,6 +505,8 @@ type LoopTickReport struct {
 	PRsReviewed       []string `json:"prs_reviewed"`
 	PRsAutoMerged     []string `json:"prs_auto_merged"`
 	PRsEscalated      []string `json:"prs_escalated"`
+	PRsReconciled     []string `json:"prs_reconciled"`
+	IssuesReconciled  int      `json:"issues_reconciled"`
 	Errors            []string `json:"errors"`
 }
 
@@ -471,6 +570,7 @@ func (e *Engine) Tick(ctx context.Context, repoFilter string) LoopTickReport {
 		PRsReviewed:   []string{},
 		PRsAutoMerged: []string{},
 		PRsEscalated:  []string{},
+		PRsReconciled: []string{},
 		Errors:        []string{},
 	}
 	if e.Store == nil {
@@ -511,25 +611,30 @@ func (e *Engine) Tick(ctx context.Context, repoFilter string) LoopTickReport {
 			e.syncRepoIssues(ctx, cfg, repo, issues, &rep)
 		}
 
-		// 2. Poll open GitHub PRs, run static floor + cross-harness adversarial review, auto-merge low risk or escalate medium/high.
+		// 2. Poll open GitHub PRs, reconcile merged/closed PRs so Decisions always matches GitHub,
+		// then run static floor + cross-harness adversarial review, auto-merge low risk or escalate medium/high.
 		prs, err := e.gh().ListOpenPRs(ctx, repo.Name)
 		if err != nil {
 			rep.Errors = append(rep.Errors, fmt.Sprintf("%s prs: %v", repo.Name, err))
 		} else {
-			// Cap fresh LLM adversarial reviews per background pass so a backlog of open PRs
-			// doesn't spawn a burst of heavy agent CLIs simultaneously on the host.
-			const maxFreshReviewsPerTick = 2
+			e.reconcileClosedPRs(ctx, repo, prs, &rep)
+			// Per-repo cap on fresh LLM adversarial reviews per tick so one active repo never starves others.
+			const maxFreshReviewsPerRepo = 2
+			repoFreshReviews := 0
 			for _, pr := range prs {
 				if pr.Draft {
 					continue
 				}
-				if len(rep.PRsReviewed) >= maxFreshReviewsPerTick {
-					// Still skip unreviewed PRs until next pass, while continuing to evaluate already-reviewed ones.
-					if existing, err := e.Store.GetPRReviewByNumber(ctx, repo.Name, pr.Number); err != nil || existing.HeadSHA != pr.HeadSHA || existing.AIVerdict == "" || existing.AIVerdict == "pending" {
-						continue
-					}
+				existing, existingErr := e.Store.GetPRReviewByNumber(ctx, repo.Name, pr.Number)
+				needFresh := prNeedsFreshReview(existing, existingErr == nil, pr.HeadSHA)
+				if needFresh && repoFreshReviews >= maxFreshReviewsPerRepo {
+					continue
 				}
+				beforeReviewed := len(rep.PRsReviewed)
 				e.processOpenPR(ctx, cfg, repo, pr, &rep)
+				if len(rep.PRsReviewed) > beforeReviewed {
+					repoFreshReviews++
+				}
 			}
 		}
 	}
@@ -537,7 +642,74 @@ func (e *Engine) Tick(ctx context.Context, repoFilter string) LoopTickReport {
 	return rep
 }
 
+func prNeedsFreshReview(existing store.PRReview, hasExisting bool, headSHA string) bool {
+	return !hasExisting || existing.HeadSHA != headSHA || existing.AIVerdict == "" || existing.AIVerdict == "pending"
+}
+
+// reconcileClosedPRs updates stored open PR reviews that are no longer open on GitHub
+// (merged or closed externally) so the Decisions inbox strictly mirrors GitHub state.
+func (e *Engine) reconcileClosedPRs(ctx context.Context, repo store.RegisteredRepo, openPRs []GitHubPR, rep *LoopTickReport) {
+	openSet := make(map[int]bool, len(openPRs))
+	for _, pr := range openPRs {
+		openSet[pr.Number] = true
+	}
+	stored, err := e.Store.ListPRReviews(ctx, repo.Name, "", 200)
+	if err != nil {
+		return
+	}
+	checker, hasChecker := e.gh().(PRStateChecker)
+	for _, pr := range stored {
+		if pr.State != "pending_review" && pr.State != "escalated_human" {
+			continue
+		}
+		if openSet[pr.PRNumber] {
+			continue
+		}
+		nextState := "closed"
+		approvalDecision := "denied"
+		if hasChecker {
+			if ghState, merged, err := checker.GetPRState(ctx, repo.Name, pr.PRNumber); err == nil {
+				if ghState == "OPEN" {
+					// Still open on GitHub (e.g. beyond ListOpenPRs page limit); leave untouched.
+					continue
+				}
+				if merged {
+					nextState = "approved_merged"
+					approvalDecision = "approved"
+					if pr.MergedAt == "" {
+						pr.MergedAt = store.NowUTC()
+					}
+				}
+			}
+		}
+		pr.State = nextState
+		if _, err := e.Store.UpsertPRReview(ctx, pr); err == nil {
+			if pr.ApprovalID != "" {
+				_, _ = e.Store.ResolveApproval(ctx, pr.ApprovalID, e.OwnerUID, approvalDecision, "Reconciled from GitHub PR state ("+nextState+")")
+			}
+			rep.PRsReconciled = append(rep.PRsReconciled, fmt.Sprintf("%s#%d->%s", repo.Name, pr.PRNumber, nextState))
+		}
+	}
+}
+
 func (e *Engine) syncRepoIssues(ctx context.Context, cfg store.FactoryLoopConfig, repo store.RegisteredRepo, issues []GitHubIssue, rep *LoopTickReport) {
+	openSet := make(map[int]bool, len(issues))
+	for _, iss := range issues {
+		openSet[iss.Number] = true
+	}
+	// Mark previously open GitHub issues that were closed on GitHub as closed locally.
+	if storedIssues, err := e.Store.ListProjectIssues(ctx, repo.Name); err == nil {
+		for i := range storedIssues {
+			stIss := storedIssues[i]
+			if stIss.Source == "github" && stIss.GitHubNumber > 0 && stIss.State == "open" && !openSet[stIss.GitHubNumber] {
+				stIss.State = "closed"
+				if e.Store.UpsertProjectIssue(ctx, &stIss) == nil {
+					rep.IssuesReconciled++
+				}
+			}
+		}
+	}
+
 	existingJobs, _ := e.Store.ListWorkerJobs(ctx, "", 200)
 	activeJobByIssue := map[string]bool{}
 	for _, j := range existingJobs {
@@ -704,7 +876,7 @@ func (e *Engine) processOpenPR(ctx context.Context, cfg store.FactoryLoopConfig,
 	}
 
 	// Run fresh cross-harness adversarial review when new PR or HeadSHA updated or still pending.
-	needReview := hasExisting != nil || existing.HeadSHA != pr.HeadSHA || record.AIVerdict == "" || record.AIVerdict == "pending"
+	needReview := prNeedsFreshReview(existing, hasExisting == nil, pr.HeadSHA)
 	if needReview {
 		diffText, _ := e.gh().GetPRDiff(ctx, repo.Name, pr.Number)
 		res, err := e.reviewer().ReviewPR(ctx, AdversarialReviewRequest{

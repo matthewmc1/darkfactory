@@ -6,7 +6,9 @@ import {
   ChevronUp,
   Code2,
   ExternalLink,
+  FolderGit2,
   GitPullRequest,
+  Layers,
   Play,
   RefreshCw,
   ShieldAlert,
@@ -15,11 +17,19 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../api';
-import { buildOrcaOrchestrationURL, buildOrcaWorktreeURL } from '../orca';
-import type { Approval, FactoryProject, FactoryStatusResponse, Run } from '../types';
+import type {
+  Approval,
+  FactoryProject,
+  FactoryStatusResponse,
+  OrcaRuntimeStatus,
+  PRReview,
+  ProjectIssue,
+  Run,
+} from '../types';
 
 interface Props {
   factory: FactoryStatusResponse | null;
+  orca?: OrcaRuntimeStatus | null;
   approvals: Approval[];
   runs: Run[];
   projects: FactoryProject[];
@@ -50,12 +60,40 @@ const sevPill = (sev: string) => {
   }
 };
 
-export function DecisionsView({ factory, approvals, runs, projects, readOnly, onRefresh, onSelectRun }: Props) {
+function inferPRApp(pr: PRReview): string {
+  if (pr.app_name) return pr.app_name;
+  const apps = new Set<string>();
+  for (const p of pr.touched_paths ?? []) {
+    const clean = p.replace(/^\.\//, '');
+    if (clean.startsWith('apps/')) {
+      const seg = clean.slice('apps/'.length).split('/')[0];
+      if (seg) apps.add(seg);
+    }
+  }
+  return apps.size === 1 ? [...apps][0]! : '';
+}
+
+function inferIssueApp(iss: ProjectIssue): string {
+  for (const l of iss.labels ?? []) {
+    const low = l.toLowerCase().trim();
+    if (low.startsWith('app:')) return low.slice(4).trim();
+  }
+  const m = iss.title.match(/^\[([a-z0-9_-]+)\]/i);
+  if (m?.[1]) {
+    const cand = m[1].toLowerCase();
+    if (!['sre', 'growth', 'platform', 'product'].includes(cand)) return cand;
+  }
+  return '';
+}
+
+export function DecisionsView({ factory, orca, approvals, runs, projects, readOnly, onRefresh, onSelectRun }: Props) {
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [expandedDiff, setExpandedDiff] = useState<Record<string, { diff: string; loading?: boolean; error?: string }>>({});
+  const [selectedRepo, setSelectedRepo] = useState<string>('');
+  const [selectedApp, setSelectedApp] = useState<string>('');
 
-  const repoPathMap = new Map(projects.map((p) => [p.name, p.local_path || p.name]));
+  const realRepos = projects.filter((p) => p.name.includes('/') && !p.name.startsWith('org/'));
 
   const togglePRDiff = async (prId: string) => {
     if (expandedDiff[prId]) {
@@ -78,10 +116,6 @@ export function DecisionsView({ factory, approvals, runs, projects, readOnly, on
     }
   };
 
-  const realRepos = projects.filter((p) => p.name.includes('/') && !p.name.startsWith('org/'));
-  const [tickRepo, setTickRepo] = useState<string>('');
-  const activeRepo = tickRepo || realRepos[0]?.name || '';
-
   const runAction = async (key: string, fn: () => Promise<string>) => {
     setBusy(key);
     setNotice(null);
@@ -96,14 +130,73 @@ export function DecisionsView({ factory, approvals, runs, projects, readOnly, on
     }
   };
 
-  const escalatedPRs = (factory?.pr_reviews ?? []).filter(
+  const handoffToOrca = (
+    key: string,
+    payload: {
+      kind: 'pr' | 'issue' | 'app';
+      id?: string;
+      repo_name?: string;
+      app_name?: string;
+      pr_number?: number;
+      issue_number?: number;
+    },
+  ) =>
+    runAction(key, async () => {
+      const res = await api.orcaHandoff(payload);
+      if (!res.ok && res.fallback_deeplink) {
+        window.location.href = res.fallback_deeplink;
+      }
+      return res.message || `Opened in Orca (${res.action}).`;
+    });
+
+  // Unfiltered totals per repo for crisp selector pills
+  const allEscalatedPRs = (factory?.pr_reviews ?? []).filter(
     (pr) => pr.state === 'escalated_human' || pr.state === 'pending_review',
   );
-  const needsHumanIssues = factory?.needs_human_issues ?? [];
-  const openIncidents = (factory?.incidents ?? []).filter((i) => i.status !== 'resolved');
+  const allNeedsHuman = factory?.needs_human_issues ?? [];
+  const allOpenIncidents = (factory?.incidents ?? []).filter((i) => i.status !== 'resolved');
+
+  const countForRepo = (repoName: string) =>
+    allEscalatedPRs.filter((p) => p.repo_name === repoName).length +
+    allNeedsHuman.filter((i) => i.repo_name === repoName).length +
+    allOpenIncidents.filter((i) => i.repo_name === repoName).length;
+
+  // App Workspaces discovered for the selected repo (or all repos)
+  const appsInScope = Array.from(
+    new Set([
+      ...(factory?.objectives ?? [])
+        .filter((o) => !selectedRepo || o.repo_name === selectedRepo)
+        .map((o) => o.app_name),
+      ...allEscalatedPRs
+        .filter((p) => !selectedRepo || p.repo_name === selectedRepo)
+        .map(inferPRApp)
+        .filter(Boolean),
+      ...allNeedsHuman
+        .filter((i) => !selectedRepo || i.repo_name === selectedRepo)
+        .map(inferIssueApp)
+        .filter(Boolean),
+    ]),
+  ).sort();
+
+  const matchesScope = (repoName: string, appName: string) => {
+    if (selectedRepo && repoName !== selectedRepo) return false;
+    if (selectedApp === '__root__') return appName === '';
+    if (selectedApp && appName !== selectedApp) return false;
+    return true;
+  };
+
+  const escalatedPRs = allEscalatedPRs.filter((pr) => matchesScope(pr.repo_name, inferPRApp(pr)));
+  const needsHumanIssues = allNeedsHuman.filter((iss) => matchesScope(iss.repo_name, inferIssueApp(iss)));
+  const openIncidents = allOpenIncidents.filter((inc) => matchesScope(inc.repo_name, inc.app_name));
   const pendingGuardApprovals = approvals.filter((a) => a.status === 'pending' && a.kind !== 'pr_merge');
   const activeAgents = runs.filter((r) => r.state === 'working' || r.state === 'starting').length + (factory?.funnel.active_jobs ?? 0);
   const totalDecisions = escalatedPRs.length + needsHumanIssues.length + openIncidents.length + pendingGuardApprovals.length;
+
+  const orcaWorkspaces = orca?.workspaces ?? [];
+  const hasOrcaPRWorkspace = (prNumber: number) =>
+    orcaWorkspaces.some((w) => !w.is_archived && w.linked_pr === prNumber);
+  const hasOrcaIssueWorkspace = (issueNumber: number) =>
+    orcaWorkspaces.some((w) => !w.is_archived && w.linked_issue === issueNumber);
 
   return (
     <div className="mx-auto max-w-5xl space-y-6 pb-16">
@@ -111,50 +204,124 @@ export function DecisionsView({ factory, approvals, runs, projects, readOnly, on
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#e5e3dc] pb-5">
         <div>
           <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#8a877f]">
-            Human-in-the-Loop Action Queue
+            Human-in-the-Loop Action Queue · Synced With GitHub & Orca
           </p>
           <h1 className="mt-1 text-2xl font-semibold tracking-tight text-[#111110]">Decisions</h1>
           <p className="mt-1 text-sm text-[#57554e]">
-            Approve <code className="rounded bg-[#f4f3ee] px-1 py-0.5 text-xs">needs-human</code> tickets into{' '}
-            <code className="rounded bg-[#f4f3ee] px-1 py-0.5 text-xs">ai-ready</code>, review medium/high-risk PRs, and triage live SRE alerts.
+            Focus tasks by repository and app workspace, approve <code className="rounded bg-[#f4f3ee] px-1 py-0.5 text-xs">needs-human</code> tickets into{' '}
+            <code className="rounded bg-[#f4f3ee] px-1 py-0.5 text-xs">ai-ready</code>, or continue any PR/ticket thread directly in Orca.
           </p>
         </div>
 
         {!readOnly && (
           <div className="flex flex-wrap items-center gap-2">
-            {realRepos.length > 0 && (
-              <select
-                aria-label="Loop repository filter"
-                value={activeRepo}
-                onChange={(e) => setTickRepo(e.target.value)}
-                className="rounded-lg border border-[#e5e3dc] bg-white px-2.5 py-2 text-xs font-medium text-[#111110]"
-              >
-                <option value="">All Repos</option>
-                {realRepos.map((r) => (
-                  <option key={r.id} value={r.name}>
-                    {r.name}
-                  </option>
-                ))}
-              </select>
-            )}
             <button
               type="button"
               disabled={busy !== null}
               onClick={() =>
                 runAction('tick', async () => {
-                  const res = await api.triggerFactoryTick(activeRepo);
+                  const res = await api.triggerFactoryTick(selectedRepo);
                   const r = res.report;
-                  return `Loop tick complete · ${r.ai_ready_queued.length} queued · ${r.prs_auto_merged.length} auto-merged · ${r.prs_escalated.length} escalated.`;
+                  const recCount = (r.prs_reconciled?.length ?? 0) + (r.issues_reconciled ?? 0);
+                  return `GitHub sync complete · ${recCount} closed/merged reconciled · ${r.ai_ready_queued.length} queued · ${r.prs_auto_merged.length} auto-merged · ${r.prs_escalated.length} escalated.`;
                 })
               }
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#111110] px-3.5 py-2 text-xs font-medium text-[#faf9f6] transition hover:bg-[#2a2a28] disabled:opacity-50"
             >
               <Play className="h-3.5 w-3.5 text-[#d9481e]" />
-              {busy === 'tick' ? 'Checking GitHub…' : 'Run Loop Tick'}
+              {busy === 'tick' ? 'Syncing GitHub…' : selectedRepo ? `Sync ${selectedRepo.split('/')[1]}` : 'Sync GitHub & Loop'}
             </button>
           </div>
         )}
       </div>
+
+      {/* Repo & Per-App Workspace Focus Bar */}
+      {realRepos.length > 0 && (
+        <div className="space-y-2 rounded-xl border border-[#e5e3dc] bg-white p-3.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="mr-1 inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-[#8a877f]">
+              <FolderGit2 className="h-3.5 w-3.5" />
+              Repo
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedRepo('');
+                setSelectedApp('');
+              }}
+              className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                selectedRepo === ''
+                  ? 'bg-[#111110] text-white'
+                  : 'bg-[#f4f3ee] text-[#57554e] hover:text-[#111110]'
+              }`}
+            >
+              All Repos ({allEscalatedPRs.length + allNeedsHuman.length + allOpenIncidents.length})
+            </button>
+            {realRepos.map((r) => (
+              <button
+                key={r.id}
+                type="button"
+                onClick={() => {
+                  setSelectedRepo(r.name);
+                  setSelectedApp('');
+                }}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                  selectedRepo === r.name
+                    ? 'bg-[#111110] text-white'
+                    : 'bg-[#f4f3ee] text-[#57554e] hover:text-[#111110]'
+                }`}
+              >
+                {r.name} ({countForRepo(r.name)})
+              </button>
+            ))}
+          </div>
+
+          {appsInScope.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 border-t border-[#efede7] pt-2">
+              <span className="mr-1 inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-[#8a877f]">
+                <Layers className="h-3.5 w-3.5" />
+                App Workspace
+              </span>
+              <button
+                type="button"
+                onClick={() => setSelectedApp('')}
+                className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                  selectedApp === ''
+                    ? 'bg-[#d9481e] text-white'
+                    : 'border border-[#e5e3dc] bg-[#faf9f6] text-[#57554e] hover:text-[#111110]'
+                }`}
+              >
+                All Apps
+              </button>
+              {appsInScope.map((app) => (
+                <button
+                  key={app}
+                  type="button"
+                  onClick={() => setSelectedApp(app)}
+                  className={`rounded-md px-2 py-0.5 font-mono-code text-[11px] font-medium transition ${
+                    selectedApp === app
+                      ? 'bg-[#d9481e] text-white'
+                      : 'border border-[#e5e3dc] bg-[#faf9f6] text-[#57554e] hover:text-[#111110]'
+                  }`}
+                >
+                  apps/{app}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => setSelectedApp('__root__')}
+                className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                  selectedApp === '__root__'
+                    ? 'bg-[#d9481e] text-white'
+                    : 'border border-[#e5e3dc] bg-[#faf9f6] text-[#57554e] hover:text-[#111110]'
+                }`}
+              >
+                Repo-wide
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {notice && (
         <div className="flex items-center justify-between rounded-xl border border-[#e5e3dc] bg-white px-4 py-2.5 text-xs text-[#111110]">
@@ -182,6 +349,15 @@ export function DecisionsView({ factory, approvals, runs, projects, readOnly, on
           <div className="mt-0.5 text-[11px] text-[#57554e]">{factory?.funnel.queued_jobs ?? 0} queued jobs</div>
         </div>
         <div className="rounded-xl border border-[#e5e3dc] bg-white p-4">
+          <div className="text-[11px] font-medium text-[#8a877f]">Orca Workspaces</div>
+          <div className="mt-1 text-2xl font-semibold tabular-nums text-[#0e6b44]">
+            {orcaWorkspaces.filter((w) => !w.is_main_worktree && !w.is_archived).length}
+          </div>
+          <div className="mt-0.5 text-[11px] text-[#57554e]">
+            {orca?.runtime_ready ? 'Orca runtime connected' : 'Click Open in Orca to spin up'}
+          </div>
+        </div>
+        <div className="rounded-xl border border-[#e5e3dc] bg-white p-4">
           <div className="text-[11px] font-medium text-[#8a877f]">Auto-Merged Today</div>
           <div className="mt-1 text-2xl font-semibold tabular-nums text-[#0e6b44]">
             {factory?.funnel.auto_merged_today ?? 0}
@@ -190,22 +366,15 @@ export function DecisionsView({ factory, approvals, runs, projects, readOnly, on
             cap {factory?.config.daily_auto_merge_cap ?? 8}/day · low risk only
           </div>
         </div>
-        <div className="rounded-xl border border-[#e5e3dc] bg-white p-4">
-          <div className="text-[11px] font-medium text-[#8a877f]">Open SRE Incidents</div>
-          <div className={`mt-1 text-2xl font-semibold tabular-nums ${openIncidents.length > 0 ? 'text-[#d9481e]' : 'text-[#0e6b44]'}`}>
-            {openIncidents.length}
-          </div>
-          <div className="mt-0.5 text-[11px] text-[#57554e]">GCP / OTel / SLO alerts</div>
-        </div>
       </div>
 
       {/* Empty Calm State */}
       {totalDecisions === 0 && (
         <div className="rounded-2xl border border-[#e5e3dc] bg-white p-10 text-center">
           <ShieldCheck className="mx-auto h-8 w-8 text-[#0e6b44]" />
-          <h2 className="mt-3 text-base font-semibold text-[#111110]">Inbox clear — factory running autonomously</h2>
+          <h2 className="mt-3 text-base font-semibold text-[#111110]">Inbox clear for this scope</h2>
           <p className="mx-auto mt-1 max-w-md text-xs text-[#57554e]">
-            No medium/high-risk PRs, <code className="rounded bg-[#f4f3ee] px-1">needs-human</code> tickets, or SRE incidents need your attention right now.
+            No open PRs, <code className="rounded bg-[#f4f3ee] px-1">needs-human</code> tickets, or SRE incidents need your attention in this workspace.
           </p>
         </div>
       )}
@@ -216,132 +385,162 @@ export function DecisionsView({ factory, approvals, runs, projects, readOnly, on
           <div className="flex items-center justify-between">
             <h2 className="flex items-center gap-2 text-sm font-semibold text-[#111110]">
               <GitPullRequest className="h-4 w-4 text-[#d9481e]" />
-              Pull Requests Requiring Human Review ({escalatedPRs.length})
+              Open Pull Requests Requiring Human Review ({escalatedPRs.length})
             </h2>
           </div>
           <div className="space-y-2.5">
-            {escalatedPRs.map((pr) => (
-              <div key={pr.id} className="rounded-xl border border-[#e5e3dc] bg-white p-4">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${riskPill(pr.effective_risk)}`}>
-                        {pr.effective_risk} risk
-                      </span>
-                      <span className="font-mono-code text-xs text-[#8a877f]">
-                        {pr.repo_name}#{pr.pr_number}
-                      </span>
-                      <span className="rounded bg-[#f4f3ee] px-1.5 py-0.5 text-[10px] text-[#57554e]">
-                        CI: {pr.ci_status}
-                      </span>
-                    </div>
-                    <div className="mt-1 flex items-center gap-1.5 text-sm font-semibold text-[#111110]">
-                      <span>{pr.title}</span>
-                      {pr.pr_url && (
-                        <a href={pr.pr_url} target="_blank" rel="noreferrer" className="text-[#8a877f] hover:text-[#111110]">
-                          <ExternalLink className="h-3.5 w-3.5" />
-                        </a>
+            {escalatedPRs.map((pr) => {
+              const prApp = inferPRApp(pr);
+              const inOrca = hasOrcaPRWorkspace(pr.pr_number);
+              return (
+                <div key={pr.id} className="rounded-xl border border-[#e5e3dc] bg-white p-4">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${riskPill(pr.effective_risk)}`}>
+                          {pr.effective_risk} risk
+                        </span>
+                        <span className="font-mono-code text-xs text-[#8a877f]">
+                          {pr.repo_name}#{pr.pr_number}
+                        </span>
+                        {prApp && (
+                          <span className="rounded bg-[#fef4e5] px-1.5 py-0.5 font-mono-code text-[10px] font-medium text-[#9a5504]">
+                            apps/{prApp}
+                          </span>
+                        )}
+                        <span className="rounded bg-[#f4f3ee] px-1.5 py-0.5 text-[10px] text-[#57554e]">
+                          CI: {pr.ci_status}
+                        </span>
+                        {inOrca && (
+                          <span className="rounded bg-[#e7f4ee] px-1.5 py-0.5 text-[10px] font-medium text-[#0e6b44]">
+                            Thread active in Orca
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-1 flex items-center gap-1.5 text-sm font-semibold text-[#111110]">
+                        <span>{pr.title}</span>
+                        {pr.pr_url && (
+                          <a href={pr.pr_url} target="_blank" rel="noreferrer" className="text-[#8a877f] hover:text-[#111110]">
+                            <ExternalLink className="h-3.5 w-3.5" />
+                          </a>
+                        )}
+                      </div>
+                      <div className="mt-1 flex flex-wrap gap-3 text-xs text-[#57554e]">
+                        <span>
+                          {pr.builder_runner || 'agent'} → <strong>{pr.reviewer_runner || 'pending'}</strong>
+                        </span>
+                        <span>Static floor: <strong>{pr.static_risk_floor}</strong></span>
+                        <span>{pr.files_changed} files · {pr.lines_changed} lines</span>
+                      </div>
+                      {pr.static_reasons.length > 0 && (
+                        <p className="mt-1.5 text-xs text-[#9a5504]">
+                          Guardrail triggers: {pr.static_reasons.join(' · ')}
+                        </p>
                       )}
+                      {pr.review_summary && (
+                        <p className="mt-1 text-xs text-[#57554e]">{pr.review_summary}</p>
+                      )}
+                      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void togglePRDiff(pr.id)}
+                          className="inline-flex items-center gap-1 rounded-md border border-[#e5e3dc] bg-[#faf9f6] px-2 py-1 text-[11px] font-medium text-[#111110] hover:border-[#111110]"
+                        >
+                          <Code2 className="h-3 w-3" />
+                          {expandedDiff[pr.id] ? 'Hide Diff' : 'Inspect Diff'}
+                          {expandedDiff[pr.id] ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                        </button>
+                        {!readOnly && (
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() =>
+                              void handoffToOrca(`orca-pr-${pr.id}`, {
+                                kind: 'pr',
+                                id: pr.id,
+                                repo_name: pr.repo_name,
+                                app_name: prApp,
+                                pr_number: pr.pr_number,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded-md border border-[#e5e3dc] bg-white px-2.5 py-1 text-[11px] font-medium text-[#111110] hover:border-[#111110] disabled:opacity-50"
+                            title="Spin up or continue this PR thread, diff tabs, and review findings inside Orca"
+                          >
+                            {busy === `orca-pr-${pr.id}`
+                              ? 'Opening in Orca…'
+                              : inOrca
+                                ? 'Continue in Orca'
+                                : 'Open in Orca'}
+                            <ExternalLink className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <div className="mt-1 flex flex-wrap gap-3 text-xs text-[#57554e]">
-                      <span>
-                        {pr.builder_runner || 'agent'} → <strong>{pr.reviewer_runner || 'pending'}</strong>
-                      </span>
-                      <span>Static floor: <strong>{pr.static_risk_floor}</strong></span>
-                      <span>{pr.files_changed} files · {pr.lines_changed} lines</span>
-                    </div>
-                    {pr.static_reasons.length > 0 && (
-                      <p className="mt-1.5 text-xs text-[#9a5504]">
-                        Guardrail triggers: {pr.static_reasons.join(' · ')}
-                      </p>
-                    )}
-                    {pr.review_summary && (
-                      <p className="mt-1 text-xs text-[#57554e]">{pr.review_summary}</p>
-                    )}
-                    <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void togglePRDiff(pr.id)}
-                        className="inline-flex items-center gap-1 rounded-md border border-[#e5e3dc] bg-[#faf9f6] px-2 py-1 text-[11px] font-medium text-[#111110] hover:border-[#111110]"
-                      >
-                        <Code2 className="h-3 w-3" />
-                        {expandedDiff[pr.id] ? 'Hide Diff' : 'Inspect Diff'}
-                        {expandedDiff[pr.id] ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
-                      </button>
-                      <a
-                        href={buildOrcaWorktreeURL(repoPathMap.get(pr.repo_name) || pr.repo_name, pr.branch, `pr-${pr.pr_number}`)}
-                        className="inline-flex items-center gap-1 rounded-md border border-[#e5e3dc] bg-white px-2 py-1 text-[11px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110]"
-                        title="Open this PR branch inside Orca Desktop & Mobile ADE"
-                      >
-                        Open in Orca
-                        <ExternalLink className="h-3 w-3" />
-                      </a>
-                    </div>
-                  </div>
 
-                  {!readOnly && (
-                    <div className="flex shrink-0 flex-col gap-1.5">
-                      <button
-                        type="button"
-                        disabled={busy !== null}
-                        onClick={() =>
-                          runAction(`merge-${pr.id}`, async () => {
-                            await api.approveAndMergePR(pr.id);
-                            return `Approved & squash-merged ${pr.repo_name}#${pr.pr_number}.`;
-                          })
-                        }
-                        className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#111110] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#2a2a28] disabled:opacity-50"
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5 text-[#d9481e]" />
-                        Approve & Merge
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy !== null}
-                        onClick={() =>
-                          runAction(`rereview-${pr.id}`, async () => {
-                            await api.reviewSinglePR(pr.repo_name, pr.pr_number);
-                            return `Re-ran cross-harness adversarial review for #${pr.pr_number}.`;
-                          })
-                        }
-                        className="inline-flex items-center justify-center gap-1 rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-3 py-1 text-[11px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110] disabled:opacity-50"
-                      >
-                        <RefreshCw className="h-3 w-3" />
-                        Re-Review
-                      </button>
+                    {!readOnly && (
+                      <div className="flex shrink-0 flex-col gap-1.5">
+                        <button
+                          type="button"
+                          disabled={busy !== null}
+                          onClick={() =>
+                            runAction(`merge-${pr.id}`, async () => {
+                              await api.approveAndMergePR(pr.id);
+                              return `Approved & squash-merged ${pr.repo_name}#${pr.pr_number}.`;
+                            })
+                          }
+                          className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#111110] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#2a2a28] disabled:opacity-50"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5 text-[#d9481e]" />
+                          Approve & Merge
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy !== null}
+                          onClick={() =>
+                            runAction(`rereview-${pr.id}`, async () => {
+                              await api.reviewSinglePR(pr.repo_name, pr.pr_number);
+                              return `Re-ran cross-harness adversarial review for #${pr.pr_number}.`;
+                            })
+                          }
+                          className="inline-flex items-center justify-center gap-1 rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-3 py-1 text-[11px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110] disabled:opacity-50"
+                        >
+                          <RefreshCw className="h-3 w-3" />
+                          Re-Review
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  {expandedDiff[pr.id] && (
+                    <div className="mt-3 overflow-x-auto rounded-lg border border-[#e5e3dc] bg-[#161614] p-3 font-mono-code text-[11px] leading-relaxed text-[#f4f3ee]">
+                      {expandedDiff[pr.id]?.loading ? (
+                        <div className="text-[#a8a69e]">Fetching live unified diff from GitHub…</div>
+                      ) : expandedDiff[pr.id]?.error ? (
+                        <div className="text-[#fca5a5]">{expandedDiff[pr.id]?.error}</div>
+                      ) : (
+                        <pre className="whitespace-pre-wrap break-words">
+                          {(expandedDiff[pr.id]?.diff ?? '').split('\n').map((line, i) => (
+                            <div
+                              key={i}
+                              className={
+                                line.startsWith('+') && !line.startsWith('+++')
+                                  ? 'bg-[#0e6b44]/25 text-[#86efac]'
+                                  : line.startsWith('-') && !line.startsWith('---')
+                                    ? 'bg-[#b42318]/25 text-[#fca5a5]'
+                                    : line.startsWith('@@')
+                                      ? 'text-[#93c5fd]'
+                                      : ''
+                              }
+                            >
+                              {line}
+                            </div>
+                          ))}
+                        </pre>
+                      )}
                     </div>
                   )}
                 </div>
-                {expandedDiff[pr.id] && (
-                  <div className="mt-3 overflow-x-auto rounded-lg border border-[#e5e3dc] bg-[#161614] p-3 font-mono-code text-[11px] leading-relaxed text-[#f4f3ee]">
-                    {expandedDiff[pr.id]?.loading ? (
-                      <div className="text-[#a8a69e]">Fetching live unified diff from GitHub…</div>
-                    ) : expandedDiff[pr.id]?.error ? (
-                      <div className="text-[#fca5a5]">{expandedDiff[pr.id]?.error}</div>
-                    ) : (
-                      <pre className="whitespace-pre-wrap break-words">
-                        {(expandedDiff[pr.id]?.diff ?? '').split('\n').map((line, i) => (
-                          <div
-                            key={i}
-                            className={
-                              line.startsWith('+') && !line.startsWith('+++')
-                                ? 'bg-[#0e6b44]/25 text-[#86efac]'
-                                : line.startsWith('-') && !line.startsWith('---')
-                                  ? 'bg-[#b42318]/25 text-[#fca5a5]'
-                                  : line.startsWith('@@')
-                                    ? 'text-[#93c5fd]'
-                                    : ''
-                            }
-                          >
-                            {line}
-                          </div>
-                        ))}
-                      </pre>
-                    )}
-                  </div>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
       )}
@@ -413,7 +612,7 @@ export function DecisionsView({ factory, approvals, runs, projects, readOnly, on
         </section>
       )}
 
-      {/* 3. Needs-Human Tickets -> Approve to ai-ready */}
+      {/* 3. Needs-Human Tickets -> Approve to ai-ready OR Continue in Orca */}
       {needsHumanIssues.length > 0 && (
         <section className="space-y-3">
           <h2 className="flex items-center gap-2 text-sm font-semibold text-[#111110]">
@@ -421,57 +620,81 @@ export function DecisionsView({ factory, approvals, runs, projects, readOnly, on
             Tickets Awaiting Approval → <code className="rounded bg-[#f4f3ee] px-1.5 py-0.5 text-xs">ai-ready</code> ({needsHumanIssues.length})
           </h2>
           <div className="divide-y divide-[#efede7] overflow-hidden rounded-xl border border-[#e5e3dc] bg-white">
-            {needsHumanIssues.map((iss) => (
-              <div key={iss.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2 text-xs text-[#8a877f]">
-                    <span className="font-mono-code">{iss.repo_name}#{iss.github_number}</span>
-                    {iss.html_url && (
-                      <a href={iss.html_url} target="_blank" rel="noreferrer" className="hover:text-[#111110]">
-                        <ExternalLink className="h-3 w-3" />
-                      </a>
-                    )}
-                    <div className="flex flex-wrap gap-1">
-                      {iss.labels.slice(0, 4).map((l) => (
-                        <span key={l} className="rounded bg-[#f4f3ee] px-1.5 py-0.5 text-[10px] text-[#57554e]">
-                          {l}
+            {needsHumanIssues.map((iss) => {
+              const issApp = inferIssueApp(iss);
+              const inOrca = hasOrcaIssueWorkspace(iss.github_number);
+              return (
+                <div key={iss.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-[#8a877f]">
+                      <span className="font-mono-code">{iss.repo_name}#{iss.github_number}</span>
+                      {issApp && (
+                        <span className="rounded bg-[#fef4e5] px-1.5 py-0.5 font-mono-code text-[10px] font-medium text-[#9a5504]">
+                          apps/{issApp}
                         </span>
-                      ))}
+                      )}
+                      {inOrca && (
+                        <span className="rounded bg-[#e7f4ee] px-1.5 py-0.5 text-[10px] font-medium text-[#0e6b44]">
+                          In Orca
+                        </span>
+                      )}
+                      {iss.html_url && (
+                        <a href={iss.html_url} target="_blank" rel="noreferrer" className="hover:text-[#111110]">
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      )}
+                      <div className="flex flex-wrap gap-1">
+                        {iss.labels.slice(0, 4).map((l) => (
+                          <span key={l} className="rounded bg-[#f4f3ee] px-1.5 py-0.5 text-[10px] text-[#57554e]">
+                            {l}
+                          </span>
+                        ))}
+                      </div>
                     </div>
+                    <div className="mt-0.5 text-sm font-medium text-[#111110]">{iss.title}</div>
                   </div>
-                  <div className="mt-0.5 text-sm font-medium text-[#111110]">{iss.title}</div>
+                  {!readOnly && iss.github_number > 0 && (
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={busy !== null}
+                        onClick={() =>
+                          void handoffToOrca(`orca-iss-${iss.id}`, {
+                            kind: 'issue',
+                            id: iss.id,
+                            repo_name: iss.repo_name,
+                            app_name: issApp,
+                            issue_number: iss.github_number,
+                          })
+                        }
+                        className="rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-2.5 py-1.5 text-[11px] font-medium text-[#111110] hover:border-[#111110] disabled:opacity-50"
+                        title="Continue or spin up this ticket thread inside its App Workspace in Orca"
+                      >
+                        {busy === `orca-iss-${iss.id}`
+                          ? 'Opening…'
+                          : inOrca
+                            ? 'Continue in Orca'
+                            : 'Orca'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy !== null}
+                        onClick={() =>
+                          runAction(`air-${iss.id}`, async () => {
+                            const r = await api.approveIssueAIReady(iss.repo_name, iss.github_number);
+                            return `Promoted ${iss.repo_name}#${iss.github_number} -> ai-ready (job ${r.job.id}).`;
+                          })
+                        }
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[#0e6b44] px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50"
+                      >
+                        Approve → ai-ready
+                        <ArrowRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
                 </div>
-                {!readOnly && iss.github_number > 0 && (
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <a
-                      href={buildOrcaOrchestrationURL({
-                        title: `#${iss.github_number} ${iss.title}`,
-                        repoPathOrName: repoPathMap.get(iss.repo_name) || iss.repo_name,
-                        prompt: iss.body_markdown || iss.title,
-                      })}
-                      className="rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-2.5 py-1.5 text-[11px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110]"
-                      title="Open interactively in Orca ADE + Mobile App"
-                    >
-                      Orca
-                    </a>
-                    <button
-                      type="button"
-                      disabled={busy !== null}
-                      onClick={() =>
-                        runAction(`air-${iss.id}`, async () => {
-                          const r = await api.approveIssueAIReady(iss.repo_name, iss.github_number);
-                          return `Promoted ${iss.repo_name}#${iss.github_number} -> ai-ready (job ${r.job.id}).`;
-                        })
-                      }
-                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[#0e6b44] px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50"
-                    >
-                      Approve → ai-ready
-                      <ArrowRight className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
       )}

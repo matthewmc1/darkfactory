@@ -88,13 +88,17 @@ func (s *Server) invalidateOpsProbeCache() {
 	c.mu.Unlock()
 }
 
-func (s *Server) updateCachedRunnerProbe(runnerID string, probe harness.HarnessAuthProbe) {
+func opsProbeKey(runnerID, customBinary string) string {
+	return runnerID + "|" + strings.TrimSpace(customBinary)
+}
+
+func (s *Server) updateCachedRunnerProbe(runnerID, customBinary string, probe harness.HarnessAuthProbe) {
 	c := s.getOpsProbeCache()
 	c.mu.Lock()
 	if c.probes == nil {
 		c.probes = make(map[string]harness.HarnessAuthProbe)
 	}
-	c.probes[runnerID] = probe
+	c.probes[opsProbeKey(runnerID, customBinary)] = probe
 	c.mu.Unlock()
 }
 
@@ -103,10 +107,19 @@ func (s *Server) loadOpsProbes(ctx context.Context, opsCfg store.FactoryOpsConfi
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if !forceFresh && !c.fetchedAt.IsZero() && time.Since(c.fetchedAt) < opsProbeCacheTTL && len(c.probes) >= len(rawLics) {
-		probesCopy := make(map[string]harness.HarnessAuthProbe, len(c.probes))
-		for k, v := range c.probes {
-			probesCopy[k] = v
+	cacheValid := !forceFresh && !c.fetchedAt.IsZero() && time.Since(c.fetchedAt) < opsProbeCacheTTL
+	if cacheValid {
+		for _, l := range rawLics {
+			if _, ok := c.probes[opsProbeKey(l.RunnerID, l.CustomBinary)]; !ok {
+				cacheValid = false
+				break
+			}
+		}
+	}
+	if cacheValid {
+		probesByRunner := make(map[string]harness.HarnessAuthProbe, len(rawLics))
+		for _, l := range rawLics {
+			probesByRunner[l.RunnerID] = c.probes[opsProbeKey(l.RunnerID, l.CustomBinary)]
 		}
 		igsCopy := make([]watchdog.IntegrationStatus, len(c.integrations))
 		copy(igsCopy, c.integrations)
@@ -127,25 +140,28 @@ func (s *Server) loadOpsProbes(ctx context.Context, opsCfg store.FactoryOpsConfi
 				igsCopy[i].Identity = strings.Join(activeCh, " · ")
 			}
 		}
-		return c.hostTel, igsCopy, probesCopy
+		return c.hostTel, igsCopy, probesByRunner
 	}
 
 	var hostTel watchdog.HostTelemetry
 	var integrations []watchdog.IntegrationStatus
 	probes := make([]harness.HarnessAuthProbe, len(rawLics))
 
-	// Run host telemetry, integration probes, and all CLI auth probes concurrently so a cold refresh
-	// completes in a single subprocess timeout window (~2.5s worst case) and is then cached for 60s.
+	// Detach from caller HTTP cancellation with an explicit bounded timeout so a client disconnect
+	// never poisons the 60s cache with empty/failed CLI probe results.
+	probeCtx, cancelProbe := context.WithTimeout(context.WithoutCancel(ctx), 6*time.Second)
+	defer cancelProbe()
+
 	var probeWG sync.WaitGroup
 	probeWG.Add(2)
 	go func() {
 		defer probeWG.Done()
-		hostTel = watchdog.ProbeHostTelemetry(ctx, s.Config.BaseWorkdir, s.Config.Limits.DiskWarnGB)
+		hostTel = watchdog.ProbeHostTelemetry(probeCtx, s.Config.BaseWorkdir, s.Config.Limits.DiskWarnGB)
 	}()
 	go func() {
 		defer probeWG.Done()
 		integrations = watchdog.ProbeIntegrations(
-			ctx,
+			probeCtx,
 			s.Config.ListenAddr,
 			opsCfg.NtfyTopic,
 			opsCfg.SlackWebhookURL,
@@ -156,24 +172,25 @@ func (s *Server) loadOpsProbes(ctx context.Context, opsCfg store.FactoryOpsConfi
 		probeWG.Add(1)
 		go func(idx int, lic store.HarnessLicense) {
 			defer probeWG.Done()
-			probes[idx] = harness.ProbeHarnessAuth(ctx, lic.RunnerID, lic.CustomBinary)
+			probes[idx] = harness.ProbeHarnessAuth(probeCtx, lic.RunnerID, lic.CustomBinary)
 		}(i, l)
 	}
 	probeWG.Wait()
 
-	probeMap := make(map[string]harness.HarnessAuthProbe, len(rawLics))
+	probesByRunner := make(map[string]harness.HarnessAuthProbe, len(rawLics))
+	probesByKey := make(map[string]harness.HarnessAuthProbe, len(rawLics))
 	for i, l := range rawLics {
-		probeMap[l.RunnerID] = probes[i]
+		probesByRunner[l.RunnerID] = probes[i]
+		probesByKey[opsProbeKey(l.RunnerID, l.CustomBinary)] = probes[i]
 	}
-	c.hostTel = hostTel
-	c.integrations = make([]watchdog.IntegrationStatus, len(integrations))
-	copy(c.integrations, integrations)
-	c.probes = make(map[string]harness.HarnessAuthProbe, len(probeMap))
-	for k, v := range probeMap {
-		c.probes[k] = v
+	if probeCtx.Err() == nil {
+		c.hostTel = hostTel
+		c.integrations = make([]watchdog.IntegrationStatus, len(integrations))
+		copy(c.integrations, integrations)
+		c.probes = probesByKey
+		c.fetchedAt = time.Now()
 	}
-	c.fetchedAt = time.Now()
-	return hostTel, integrations, probeMap
+	return hostTel, integrations, probesByRunner
 }
 
 func (s *Server) buildOpsStatus(ctx context.Context) OpsStatusResponse {
@@ -383,8 +400,8 @@ func (s *Server) buildOpsStatusFresh(ctx context.Context, forceFresh bool) OpsSt
 	}
 }
 
-func (s *Server) handleOpsStatus(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
-	fresh := r.URL.Query().Get("fresh") == "1" || r.URL.Query().Get("fresh") == "true"
+func (s *Server) handleOpsStatus(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	fresh := !p.IsReadOnlyShare() && (r.URL.Query().Get("fresh") == "1" || r.URL.Query().Get("fresh") == "true")
 	writeJSON(w, http.StatusOK, s.buildOpsStatusFresh(r.Context(), fresh))
 }
 
@@ -538,7 +555,7 @@ func (s *Server) handleUpdateHarnessLicense(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	probe := harness.ProbeHarnessAuth(r.Context(), cur.RunnerID, cur.CustomBinary)
-	s.updateCachedRunnerProbe(cur.RunnerID, probe)
+	s.updateCachedRunnerProbe(cur.RunnerID, cur.CustomBinary, probe)
 	_, _ = s.Store.RecordWatchdogEvent(r.Context(), store.WatchdogEvent{
 		Kind:     "license_check",
 		Severity: "info",
@@ -562,7 +579,7 @@ func (s *Server) handleVerifyHarnessLicense(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	probe := harness.ProbeHarnessAuth(r.Context(), cur.RunnerID, cur.CustomBinary)
-	s.updateCachedRunnerProbe(cur.RunnerID, probe)
+	s.updateCachedRunnerProbe(cur.RunnerID, cur.CustomBinary, probe)
 	sev := "info"
 	if !probe.Installed || !probe.Authenticated {
 		sev = "warn"

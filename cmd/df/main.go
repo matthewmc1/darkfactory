@@ -32,6 +32,7 @@ import (
 	"github.com/matthewmc1/darkfactory/internal/mux/herdr"
 	"github.com/matthewmc1/darkfactory/internal/mux/tmux"
 	"github.com/matthewmc1/darkfactory/internal/notify"
+	"github.com/matthewmc1/darkfactory/internal/orca"
 	"github.com/matthewmc1/darkfactory/internal/sandbox"
 	"github.com/matthewmc1/darkfactory/internal/services"
 	"github.com/matthewmc1/darkfactory/internal/store"
@@ -40,7 +41,7 @@ import (
 	"github.com/matthewmc1/darkfactory/internal/worker"
 )
 
-var version = "0.11.0"
+var version = "0.12.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -181,6 +182,7 @@ func cmdGateway(args []string) error {
 		Auth:      auth.NewTailscaleAuth(cfg, st),
 		KeepAwake: ka,
 		Factory:   factoryEng,
+		Orca:      orca.NewBridge(),
 		ResolveBroker: func(p auth.Principal) (broker.Broker, error) {
 			if p.BrokerSocket == "" {
 				return nil, fmt.Errorf("no broker socket configured for uid %d", p.UID)
@@ -480,6 +482,7 @@ func cmdDev(args []string) error {
 		},
 		LocalBroker: localBrk,
 		Factory:     factoryEng,
+		Orca:        orca.NewBridge(),
 		Services:    services.NewCollector(st, cfg.StagingServices),
 		Notify:      dispatcher,
 	}

@@ -27,6 +27,7 @@ import type {
   HarnessCatalog,
   MeResponse,
   OpsStatusResponse,
+  OrcaRuntimeStatus,
   Run,
   ScopeLock,
   ServiceStatus,
@@ -55,6 +56,7 @@ export function App() {
   const [services, setServices] = useState<ServiceStatus[]>([]);
   const [opsStatus, setOpsStatus] = useState<OpsStatusResponse | null>(null);
   const [factoryStatus, setFactoryStatus] = useState<FactoryStatusResponse | null>(null);
+  const [orcaStatus, setOrcaStatus] = useState<OrcaRuntimeStatus | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [pushState, setPushState] = useState<'idle' | 'enabled' | 'unsupported'>('idle');
   const lastEventIdRef = useRef<number>(0);
@@ -83,14 +85,16 @@ export function App() {
   const refreshSlow = useCallback(async () => {
     lastSlowFetchRef.current = Date.now();
     try {
-      const [projectsData, svcData, opsData] = await Promise.all([
+      const [projectsData, svcData, opsData, orcaData] = await Promise.all([
         api.listProjects().catch(() => [] as FactoryProject[]),
         api.listServices(false).catch(() => [] as ServiceStatus[]),
         api.getOpsStatus().catch(() => null),
+        api.getOrcaStatus(false).catch(() => null),
       ]);
       setProjects(projectsData);
       setServices(svcData);
       if (opsData) setOpsStatus(opsData);
+      if (orcaData) setOrcaStatus(orcaData);
     } catch {
       // Specific view notices surface interactive errors.
     }
@@ -414,6 +418,7 @@ export function App() {
           {tab === 'decisions' && (
             <DecisionsView
               factory={factoryStatus}
+              orca={orcaStatus}
               approvals={approvals}
               runs={runs}
               projects={projects}
@@ -427,6 +432,7 @@ export function App() {
             <AppsGoalsView
               projects={projects}
               factory={factoryStatus}
+              orca={orcaStatus}
               readOnly={Boolean(readOnly)}
               onRefresh={() => void refreshAll()}
               onNewProject={() => setProjectWizardOpen(true)}

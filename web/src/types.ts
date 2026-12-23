@@ -813,6 +813,64 @@ export interface PlannedTicketProposal {
   created: boolean;
 }
 
+export interface OrcaRepoInfo {
+  id: string;
+  path: string;
+  display_name: string;
+  kind: string;
+}
+
+export interface OrcaWorkspaceInfo {
+  id: string;
+  repo_id: string;
+  path: string;
+  branch?: string;
+  display_name: string;
+  comment?: string;
+  linked_issue?: number;
+  linked_pr?: number;
+  parent_worktree_id?: string;
+  is_main_worktree: boolean;
+  is_archived: boolean;
+  workspace_status?: string;
+}
+
+export interface OrcaRuntimeStatus {
+  installed: boolean;
+  binary_path?: string;
+  app_running: boolean;
+  runtime_ready: boolean;
+  graph_ready: boolean;
+  runtime_id?: string;
+  repos: OrcaRepoInfo[];
+  workspaces: OrcaWorkspaceInfo[];
+  installed_agents: Array<{ id: string; name: string; default: boolean }>;
+  detail?: string;
+  checked_at: string;
+}
+
+export interface OrcaHandoffResult {
+  ok: boolean;
+  action: string;
+  workspace_id?: string;
+  workspace_name?: string;
+  workspace_path?: string;
+  app_workspace_id?: string;
+  app_workspace_name?: string;
+  repo_id?: string;
+  session_id?: string;
+  agent_id?: string;
+  fallback_deeplink: string;
+  message: string;
+}
+
+export interface OrcaSyncResult {
+  ok: boolean;
+  repos_ensured: string[];
+  workspaces_ensured: string[];
+  errors: string[];
+}
+
 export interface FactoryStatusResponse {
   config: FactoryLoopConfig;
   funnel: FactoryPipelineFunnel;
@@ -823,6 +881,8 @@ export interface FactoryStatusResponse {
     prs_reviewed: string[];
     prs_auto_merged: string[];
     prs_escalated: string[];
+    prs_reconciled?: string[];
+    issues_reconciled?: number;
     errors: string[];
   };
   github_webhook_configured?: boolean;
