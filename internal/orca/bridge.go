@@ -71,6 +71,7 @@ type HandoffRequest struct {
 	Kind             string   `json:"kind"` // pr | issue | app | task
 	RepoName         string   `json:"repo_name"`
 	RepoLocalPath    string   `json:"repo_local_path"`
+	DefaultBranch    string   `json:"default_branch,omitempty"`
 	AppName          string   `json:"app_name,omitempty"`
 	AppDisplayName   string   `json:"app_display_name,omitempty"`
 	AppMission       string   `json:"app_mission,omitempty"`
@@ -110,6 +111,7 @@ type HandoffResult struct {
 type SyncTarget struct {
 	RepoName      string
 	RepoLocalPath string
+	DefaultBranch string
 	Apps          []AppWorkspaceSpec
 }
 
@@ -420,10 +422,14 @@ func (b *Bridge) ListInstalledAgents(ctx context.Context) ([]InstalledAgent, err
 }
 
 // EnsureRepo registers a local Git repository in Orca if not already registered and returns its Orca repo ID.
-func (b *Bridge) EnsureRepo(ctx context.Context, localPath string) (string, error) {
+func (b *Bridge) EnsureRepo(ctx context.Context, localPath, defaultBranch string) (string, error) {
 	cleanPath := filepath.Clean(strings.TrimSpace(localPath))
 	if cleanPath == "" || cleanPath == "." {
 		return "", fmt.Errorf("repo local path is empty")
+	}
+	baseRef := strings.TrimSpace(defaultBranch)
+	if baseRef == "" {
+		baseRef = "main"
 	}
 	repos, err := b.ListRepos(ctx)
 	if err == nil {
@@ -446,6 +452,7 @@ func (b *Bridge) EnsureRepo(ctx context.Context, localPath string) (string, erro
 		return "", err
 	}
 	b.InvalidateCache()
+	var repoID string
 	var env struct {
 		Result struct {
 			Repo struct {
@@ -456,24 +463,30 @@ func (b *Bridge) EnsureRepo(ctx context.Context, localPath string) (string, erro
 	}
 	if json.Unmarshal(raw, &env) == nil {
 		if env.Result.Repo.ID != "" {
-			return env.Result.Repo.ID, nil
-		}
-		if env.Result.ID != "" {
-			return env.Result.ID, nil
+			repoID = env.Result.Repo.ID
+		} else if env.Result.ID != "" {
+			repoID = env.Result.ID
 		}
 	}
-	if repos2, lErr := b.ListRepos(ctx); lErr == nil {
-		for _, r := range repos2 {
-			if filepath.Clean(r.Path) == cleanPath {
-				return r.ID, nil
+	if repoID == "" {
+		if repos2, lErr := b.ListRepos(ctx); lErr == nil {
+			for _, r := range repos2 {
+				if filepath.Clean(r.Path) == cleanPath {
+					repoID = r.ID
+					break
+				}
 			}
 		}
 	}
-	return "", fmt.Errorf("registered repo %s in Orca but could not resolve repo ID", cleanPath)
+	if repoID == "" {
+		return "", fmt.Errorf("registered repo %s in Orca but could not resolve repo ID", cleanPath)
+	}
+	_, _ = b.run(ctx, 8*time.Second, "repo", "set-base-ref", "--repo", "id:"+repoID, "--base-ref", baseRef, "--json")
+	return repoID, nil
 }
 
 // EnsureAppWorkspace ensures a dedicated durable Orca workspace exists for an app (`apps/<app>`).
-func (b *Bridge) EnsureAppWorkspace(ctx context.Context, repoID, repoLocalPath string, app AppWorkspaceSpec) (WorkspaceInfo, bool, error) {
+func (b *Bridge) EnsureAppWorkspace(ctx context.Context, repoID, repoLocalPath, defaultBranch string, app AppWorkspaceSpec) (WorkspaceInfo, bool, error) {
 	appSlug := SanitizeSlug("app-" + app.AppName)
 	displayLabel := strings.TrimSpace(app.DisplayName)
 	if displayLabel == "" {
@@ -490,6 +503,10 @@ func (b *Bridge) EnsureAppWorkspace(ctx context.Context, repoID, repoLocalPath s
 		}
 	}
 
+	baseBranch := strings.TrimSpace(defaultBranch)
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
 	comment := fmt.Sprintf("App workspace for apps/%s (%s)", app.AppName, strings.TrimSpace(app.Mission))
 	if len(comment) > 280 {
 		comment = comment[:280] + "..."
@@ -498,6 +515,7 @@ func (b *Bridge) EnsureAppWorkspace(ctx context.Context, repoID, repoLocalPath s
 		"worktree", "create",
 		"--repo", "id:" + repoID,
 		"--name", appSlug,
+		"--base-branch", baseBranch,
 		"--no-parent",
 		"--setup", "run",
 		"--comment", comment,
@@ -537,14 +555,14 @@ func (b *Bridge) SyncAll(ctx context.Context, targets []SyncTarget) SyncResult {
 			res.Errors = append(res.Errors, fmt.Sprintf("%s: local path missing (%s)", tgt.RepoName, tgt.RepoLocalPath))
 			continue
 		}
-		repoID, err := b.EnsureRepo(ctx, tgt.RepoLocalPath)
+		repoID, err := b.EnsureRepo(ctx, tgt.RepoLocalPath, tgt.DefaultBranch)
 		if err != nil {
 			res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", tgt.RepoName, err))
 			continue
 		}
 		res.ReposEnsured = append(res.ReposEnsured, tgt.RepoName)
 		for _, app := range tgt.Apps {
-			ws, _, err := b.EnsureAppWorkspace(ctx, repoID, tgt.RepoLocalPath, app)
+			ws, _, err := b.EnsureAppWorkspace(ctx, repoID, tgt.RepoLocalPath, tgt.DefaultBranch, app)
 			if err != nil {
 				res.Errors = append(res.Errors, fmt.Sprintf("%s/apps/%s: %v", tgt.RepoName, app.AppName, err))
 				continue
@@ -577,7 +595,7 @@ func (b *Bridge) Handoff(ctx context.Context, req HandoffRequest) (HandoffResult
 		return res, fmt.Errorf("%s", res.Message)
 	}
 
-	repoID, err := b.EnsureRepo(ctx, req.RepoLocalPath)
+	repoID, err := b.EnsureRepo(ctx, req.RepoLocalPath, req.DefaultBranch)
 	if err != nil {
 		res.Action = "fallback_deeplink"
 		res.Message = "Failed to register repo in Orca: " + err.Error()
@@ -591,7 +609,7 @@ func (b *Bridge) Handoff(ctx context.Context, req HandoffRequest) (HandoffResult
 	// 1. Ensure the App's own dedicated workspace exists when this work belongs to an app (`apps/<app>`).
 	var appWorkspace *WorkspaceInfo
 	if strings.TrimSpace(req.AppName) != "" {
-		ws, _, appErr := b.EnsureAppWorkspace(ctx, repoID, req.RepoLocalPath, AppWorkspaceSpec{
+		ws, _, appErr := b.EnsureAppWorkspace(ctx, repoID, req.RepoLocalPath, req.DefaultBranch, AppWorkspaceSpec{
 			AppName:      req.AppName,
 			DisplayName:  req.AppDisplayName,
 			Mission:      req.AppMission,
@@ -683,10 +701,15 @@ func (b *Bridge) Handoff(ctx context.Context, req HandoffRequest) (HandoffResult
 	wsSlug := workspaceSlugForRequest(req)
 	displayTitle := workspaceDisplayForRequest(req)
 
+	baseBranch := strings.TrimSpace(req.DefaultBranch)
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
 	createArgs := []string{
 		"worktree", "create",
 		"--repo", "id:" + repoID,
 		"--name", wsSlug,
+		"--base-branch", baseBranch,
 		"--agent", agentID,
 		"--surface", "chat",
 		"--prompt", fullPrompt,

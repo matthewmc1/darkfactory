@@ -56,6 +56,7 @@ func (s *Server) handleOrcaSync(w http.ResponseWriter, r *http.Request, _ auth.P
 		targets = append(targets, orca.SyncTarget{
 			RepoName:      repo.Name,
 			RepoLocalPath: repo.LocalPath,
+			DefaultBranch: repo.DefaultBranch,
 			Apps:          appsByRepo[repo.Name],
 		})
 	}
@@ -185,9 +186,10 @@ func (s *Server) handleOrcaHandoff(w http.ResponseWriter, r *http.Request, p aut
 		req.Title = req.AppName
 	}
 
-	// Enrich with registered local repository path & default runner.
+	// Enrich with registered local repository path, default branch & default runner.
 	if reg, err := s.Store.GetRepoByName(ctx, req.RepoName); err == nil {
 		req.RepoLocalPath = reg.LocalPath
+		req.DefaultBranch = reg.DefaultBranch
 		if req.PreferredRunner == "" {
 			req.PreferredRunner = reg.DefaultRunner
 		}
