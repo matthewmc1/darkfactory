@@ -260,6 +260,7 @@ export function ProductDetailView({ objective, factory, initialPillar = '', read
                       kind: 'app',
                       repo_name: objective.repo_name,
                       app_name: objective.app_name,
+                      focus_pillar: pillarFilter || undefined,
                     });
                     if (!res.ok && res.fallback_deeplink) {
                       window.location.href = res.fallback_deeplink;
@@ -746,6 +747,30 @@ export function ProductDetailView({ objective, factory, initialPillar = '', read
                               </button>
                             </>
                           )}
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() =>
+                              void runAction(`prop-orca-${idx}`, async () => {
+                                const res = await api.orcaHandoff({
+                                  kind: p.created && p.github_number ? 'issue' : 'proposal',
+                                  repo_name: objective.repo_name,
+                                  app_name: objective.app_name,
+                                  issue_number: p.created ? p.github_number : undefined,
+                                  proposal_title: p.title,
+                                  proposal_context: p.body_markdown || p.value_hypothesis || p.expected_impact,
+                                });
+                                if (!res.ok && res.fallback_deeplink) {
+                                  window.location.href = res.fallback_deeplink;
+                                }
+                                return res.message || `Opened "${p.title}" in ${objective.display_name}'s Orca workspace.`;
+                              })
+                            }
+                            className="inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-[#e5e3dc] bg-white px-2.5 py-1 text-[10px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110] disabled:opacity-50"
+                          >
+                            Open in Orca
+                            <ExternalLink className="h-2.5 w-2.5" />
+                          </button>
                         </div>
                       )}
                     </div>
@@ -1003,6 +1028,29 @@ export function ProductDetailView({ objective, factory, initialPillar = '', read
                                 {busy === `pd-air-${f.id}` ? 'Dispatching…' : 'Mark ai-ready & Pick Up'}
                               </button>
                             )}
+                            <button
+                              type="button"
+                              disabled={busy !== null}
+                              onClick={() =>
+                                void runAction(`pd-orca-${f.id}`, async () => {
+                                  const res = await api.orcaHandoff({
+                                    kind: 'audit_finding',
+                                    repo_name: objective.repo_name,
+                                    app_name: objective.app_name,
+                                    finding_id: f.id,
+                                    focus_pillar: f.pillar,
+                                  });
+                                  if (!res.ok && res.fallback_deeplink) {
+                                    window.location.href = res.fallback_deeplink;
+                                  }
+                                  return res.message || `Opened recommendation in ${objective.display_name}'s Orca workspace.`;
+                                })
+                              }
+                              className="inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-[#e5e3dc] bg-white px-2.5 py-1 text-[10px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110] disabled:opacity-50"
+                            >
+                              Open in Orca
+                              <ExternalLink className="h-2.5 w-2.5" />
+                            </button>
                           </div>
                         )}
                       </div>

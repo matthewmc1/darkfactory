@@ -794,13 +794,17 @@ export const api = {
       body: JSON.stringify({}),
     }),
   orcaHandoff: (payload: {
-    kind: 'pr' | 'issue' | 'app' | 'task';
+    kind: 'pr' | 'issue' | 'app' | 'task' | 'audit_finding' | 'proposal';
     id?: string;
     repo_name?: string;
     app_name?: string;
     pr_number?: number;
     issue_number?: number;
     agent?: string;
+    focus_pillar?: string;
+    finding_id?: string;
+    proposal_title?: string;
+    proposal_context?: string;
   }) =>
     request<OrcaHandoffResult>('/api/v1/orca/handoff', {
       method: 'POST',

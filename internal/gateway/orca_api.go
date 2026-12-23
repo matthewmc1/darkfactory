@@ -72,13 +72,17 @@ func (s *Server) handleOrcaSync(w http.ResponseWriter, r *http.Request, _ auth.P
 
 func (s *Server) handleOrcaHandoff(w http.ResponseWriter, r *http.Request, p auth.Principal) {
 	var body struct {
-		Kind        string `json:"kind"` // pr | issue | app | task
-		ID          string `json:"id"`
-		RepoName    string `json:"repo_name"`
-		AppName     string `json:"app_name"`
-		PRNumber    int    `json:"pr_number"`
-		IssueNumber int    `json:"issue_number"`
-		Agent       string `json:"agent"`
+		Kind            string `json:"kind"` // pr | issue | app | task | audit_finding | proposal
+		ID              string `json:"id"`
+		RepoName        string `json:"repo_name"`
+		AppName         string `json:"app_name"`
+		PRNumber        int    `json:"pr_number"`
+		IssueNumber     int    `json:"issue_number"`
+		Agent           string `json:"agent"`
+		FocusPillar     string `json:"focus_pillar"`
+		FindingID       string `json:"finding_id"`
+		ProposalTitle   string `json:"proposal_title"`
+		ProposalContext string `json:"proposal_context"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -98,6 +102,7 @@ func (s *Server) handleOrcaHandoff(w http.ResponseWriter, r *http.Request, p aut
 		PRNumber:        body.PRNumber,
 		IssueNumber:     body.IssueNumber,
 		PreferredRunner: strings.TrimSpace(body.Agent),
+		FocusPillar:     strings.TrimSpace(body.FocusPillar),
 	}
 
 	eng := s.factoryEngine(p)
@@ -179,6 +184,65 @@ func (s *Server) handleOrcaHandoff(w http.ResponseWriter, r *http.Request, p aut
 			}
 		}
 
+	case "audit_finding":
+		if req.RepoName == "" || strings.TrimSpace(body.FindingID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "repo_name and finding_id are required"})
+			return
+		}
+		if audits, aErr := s.Store.ListWorkstreamAudits(ctx, req.RepoName); aErr == nil {
+			for _, a := range audits {
+				if req.AppName != "" && !strings.EqualFold(a.AppName, req.AppName) {
+					continue
+				}
+				for _, f := range a.Findings {
+					if f.ID == strings.TrimSpace(body.FindingID) {
+						req.AppName = a.AppName
+						req.FocusPillar = f.Pillar
+						req.Title = f.Title
+						if f.GitHubIssueNumber > 0 {
+							req.IssueNumber = f.GitHubIssueNumber
+							req.GitHubURL = f.GitHubIssueURL
+						}
+						if len(f.ScopePaths) > 0 {
+							req.ScopePaths = f.ScopePaths
+						}
+						var fb strings.Builder
+						fmt.Fprintf(&fb, "**Pillar:** %s · **Severity:** %s\n", f.Pillar, f.Severity)
+						if f.Evidence != "" {
+							fmt.Fprintf(&fb, "**Observed Evidence:** %s\n", f.Evidence)
+						}
+						if f.Recommendation != "" {
+							fmt.Fprintf(&fb, "**Recommended Fix:** %s\n", f.Recommendation)
+						} else if f.Detail != "" {
+							fmt.Fprintf(&fb, "**Detail:** %s\n", f.Detail)
+						}
+						if f.ExpectedImpact != "" {
+							fmt.Fprintf(&fb, "**Expected Impact:** %s\n", f.ExpectedImpact)
+						}
+						if len(f.ActionSteps) > 0 {
+							fb.WriteString("\n**Implementation Steps:**\n")
+							for i, st := range f.ActionSteps {
+								fmt.Fprintf(&fb, "%d. %s\n", i+1, st)
+							}
+						}
+						req.Body = fb.String()
+						break
+					}
+				}
+			}
+		}
+		if req.Title == "" {
+			req.Title = strings.TrimSpace(body.FindingID)
+		}
+
+	case "proposal":
+		if req.RepoName == "" || strings.TrimSpace(body.ProposalTitle) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "repo_name and proposal_title are required"})
+			return
+		}
+		req.Title = strings.TrimSpace(body.ProposalTitle)
+		req.Body = strings.TrimSpace(body.ProposalContext)
+
 	case "app":
 		if req.RepoName == "" || req.AppName == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "repo_name and app_name are required"})
@@ -187,29 +251,22 @@ func (s *Server) handleOrcaHandoff(w http.ResponseWriter, r *http.Request, p aut
 		req.Title = req.AppName
 	}
 
-	// Enrich with registered local repository path, default branch & default runner.
+	// Enrich with registered local repository path, portfolio goal, default branch & default runner.
 	if reg, err := s.Store.GetRepoByName(ctx, req.RepoName); err == nil {
 		req.RepoLocalPath = reg.LocalPath
 		req.DefaultBranch = reg.DefaultBranch
 		if req.PreferredRunner == "" {
 			req.PreferredRunner = reg.DefaultRunner
 		}
+		if pm, ok := factory.LoadPortfolioManifest(reg.LocalPath); ok && pm.PortfolioGoal != "" {
+			req.PortfolioGoal = pm.PortfolioGoal
+		}
 	}
 
-	// Enrich with per-app objective.yaml KPIs, mission, and scope paths.
-	if req.AppName != "" {
-		if obj, err := s.Store.GetAppObjective(ctx, req.RepoName, req.AppName); err == nil {
-			req.AppDisplayName = obj.DisplayName
-			req.AppMission = obj.Mission
-			req.ManifestPath = obj.ManifestPath
-			req.ObjectiveContext = factory.FormatObjectiveContext(obj)
-			if len(req.ScopePaths) == 0 {
-				req.ScopePaths = []string{"apps/" + obj.AppName + "/**"}
-			}
-			if kind == "app" {
-				req.Title = obj.DisplayName
-			}
-		}
+	// Resolve Product Objective aggressively so PRs, Issues, Audits & Proposals ALWAYS land in full Product Context!
+	resolvedObj := s.resolveProductObjective(ctx, req)
+	if resolvedObj != nil {
+		s.enrichHandoffWithProductContext(ctx, eng, &req, *resolvedObj)
 	}
 
 	result, err := s.orcaBridge().Handoff(ctx, req)
@@ -220,6 +277,129 @@ func (s *Server) handleOrcaHandoff(w http.ResponseWriter, r *http.Request, p aut
 	}
 	s.recordOrcaHandoffSession(ctx, p, req, result)
 	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) resolveProductObjective(ctx context.Context, req orca.HandoffRequest) *store.AppObjective {
+	if s.Store == nil || req.RepoName == "" {
+		return nil
+	}
+	if req.AppName != "" {
+		if obj, err := s.Store.GetAppObjective(ctx, req.RepoName, req.AppName); err == nil {
+			return &obj
+		}
+	}
+	objs, err := s.Store.ListAppObjectives(ctx, req.RepoName)
+	if err != nil || len(objs) == 0 {
+		return nil
+	}
+	// Single-product repo (e.g. matthewmc1/darkfactory): bind automatically!
+	if len(objs) == 1 {
+		return &objs[0]
+	}
+	haystack := strings.ToLower(req.Title + " " + req.Branch + " " + req.Body)
+	for i := range objs {
+		o := objs[i]
+		for _, tok := range []string{o.AppName, o.DisplayName, o.Observability.PostHogProjectTag, o.Observability.GCPService} {
+			tok = strings.ToLower(strings.TrimSpace(tok))
+			if len(tok) >= 4 && strings.Contains(haystack, tok) {
+				return &objs[i]
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Server) enrichHandoffWithProductContext(ctx context.Context, eng *factory.Engine, req *orca.HandoffRequest, obj store.AppObjective) {
+	req.AppName = obj.AppName
+	req.AppDisplayName = obj.DisplayName
+	req.AppMission = obj.Mission
+	req.ManifestPath = obj.ManifestPath
+	if strings.HasPrefix(obj.ManifestPath, "apps/") {
+		req.ProductDir = "apps/" + obj.AppName
+	} else {
+		req.ProductDir = "."
+	}
+	req.ObjectiveContext = factory.FormatObjectiveContext(obj)
+	if len(req.ScopePaths) == 0 {
+		if req.ProductDir != "." {
+			req.ScopePaths = []string{req.ProductDir + "/**"}
+		} else {
+			req.ScopePaths = []string{"**"}
+		}
+	}
+	if req.Kind == "app" {
+		req.Title = obj.DisplayName
+	}
+
+	// 1. Attach live longitudinal Usage Evolution & detected behavioral patterns (+ analytics/kpis.yaml funnels).
+	if ev, err := eng.GetProductUsageEvolution(ctx, obj.RepoName, obj.AppName); err == nil {
+		req.UsageEvolutionSummary = ev.Summary
+		for i, pat := range ev.Patterns {
+			if i >= 4 {
+				break
+			}
+			line := fmt.Sprintf("[%s] %s — %s", pat.Kind, pat.Title, pat.RecommendedAct)
+			if len(pat.FunnelEvents) > 0 {
+				line += fmt.Sprintf(" (funnel: %s)", strings.Join(pat.FunnelEvents, " -> "))
+			}
+			req.UsagePatterns = append(req.UsagePatterns, line)
+		}
+	}
+
+	// 2. Attach 4-Pillar Product Health scores & top open actionable audit recommendations.
+	if audits, err := s.Store.ListWorkstreamAudits(ctx, obj.RepoName); err == nil {
+		for _, a := range audits {
+			if !strings.EqualFold(a.AppName, obj.AppName) {
+				continue
+			}
+			req.HealthScoreSummary = fmt.Sprintf(
+				"Overall %d/100 · Performance %d (%s) · Security & Auth %d (%s) · Cost & Billing %d (%s) · Goals %d (%s)",
+				a.OverallScore,
+				a.PerformanceScore, a.PerformanceSummary,
+				a.SecurityAuthScore, a.SecurityAuthSummary,
+				a.CostBillingScore, a.CostBillingSummary,
+				a.GoalAlignmentScore, a.GoalAlignmentSummary,
+			)
+			for _, f := range a.Findings {
+				if f.WorkflowState == "delivered" {
+					continue
+				}
+				if req.FocusPillar != "" && !strings.EqualFold(f.Pillar, req.FocusPillar) {
+					continue
+				}
+				rec := nonEmptyString(f.Recommendation, f.Detail)
+				if f.Evidence != "" {
+					rec += " | Evidence: " + f.Evidence
+				}
+				req.AuditRecommendations = append(req.AuditRecommendations, fmt.Sprintf("[%s/%s] %s — %s", f.Pillar, f.Severity, f.Title, rec))
+				if len(req.AuditRecommendations) >= 4 {
+					break
+				}
+			}
+			break
+		}
+	}
+
+	// 3. Attach active product deliverables (open PRs, ai-ready/needs-human issues, active worker jobs).
+	if prs, err := s.Store.ListPRReviews(ctx, obj.RepoName, "", 40); err == nil {
+		for _, pr := range prs {
+			if (pr.State == "escalated_human" || pr.State == "pending_review") &&
+				(strings.EqualFold(pr.AppName, obj.AppName) || inferAppFromPaths(pr.TouchedPaths) == obj.AppName) {
+				req.OpenProductWork = append(req.OpenProductWork, fmt.Sprintf("Open PR #%d (%s risk · CI %s): %s", pr.PRNumber, pr.EffectiveRisk, pr.CIStatus, pr.Title))
+				if len(req.OpenProductWork) >= 4 {
+					break
+				}
+			}
+		}
+	}
+	if jobs, err := s.Store.ListWorkerJobs(ctx, "", 40); err == nil {
+		for _, j := range jobs {
+			if j.RepoName == obj.RepoName && strings.EqualFold(j.AppName, obj.AppName) &&
+				(j.Status == "queued" || j.Status == "leased" || j.Status == "running") {
+				req.OpenProductWork = append(req.OpenProductWork, fmt.Sprintf("Active build (%s): %s", j.Status, j.Title))
+			}
+		}
+	}
 }
 
 func (s *Server) recordOrcaHandoffSession(ctx context.Context, p auth.Principal, req orca.HandoffRequest, res orca.HandoffResult) {
@@ -237,6 +417,7 @@ func (s *Server) recordOrcaHandoffSession(ctx context.Context, p auth.Principal,
 		}
 	}
 	now := store.NowUTC()
+	promptSnap := orca.BuildContextPrompt(req, false)
 	if sess.ID == "" {
 		sess = store.AutomationSession{
 			Kind:              "orca_handoff",
@@ -248,13 +429,21 @@ func (s *Server) recordOrcaHandoffSession(ctx context.Context, p auth.Principal,
 			PRNumber:          req.PRNumber,
 			IssueNumber:       req.IssueNumber,
 			Branch:            req.Branch,
-			ContextPrompt:     orca.BuildContextPrompt(req, false),
+			ContextPrompt:     promptSnap,
 			ObjectiveSnapshot: req.ObjectiveContext,
 			DeliveryStatus:    "in_progress",
 			DeliverySummary:   res.Message,
 			ReviewState:       "pending",
 			StartedAt:         now,
 		}
+	} else {
+		if req.AppName != "" && sess.AppName == "" {
+			sess.AppName = req.AppName
+		}
+		if req.ObjectiveContext != "" {
+			sess.ObjectiveSnapshot = req.ObjectiveContext
+		}
+		sess.ContextPrompt = promptSnap
 	}
 	if res.WorkspaceID != "" {
 		sess.OrcaWorkspaceID = res.WorkspaceID

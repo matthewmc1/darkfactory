@@ -987,6 +987,9 @@ export interface OrcaHandoffResult {
   workspace_path?: string;
   app_workspace_id?: string;
   app_workspace_name?: string;
+  product_name?: string;
+  product_dir?: string;
+  context_sections?: string[];
   repo_id?: string;
   session_id?: string;
   agent_id?: string;
