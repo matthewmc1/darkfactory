@@ -75,7 +75,8 @@ func InspectProductToolSurface(repoPath string, obj store.AppObjective, contract
 		AudienceKind: InferProductAudience(obj),
 	}
 
-	// Collect known telemetry/source gaps from analytics/kpis.yaml first (works even without local files).
+	// Collect known telemetry/source gaps from analytics/kpis.yaml (skipping "the same as ..." cross-refs)
+	// and README.md Known gaps so the highest-signal root gaps always appear first.
 	seenGap := map[string]bool{}
 	addGap := func(g string) {
 		g = strings.TrimSpace(g)
@@ -89,19 +90,19 @@ func InspectProductToolSurface(repoPath string, obj store.AppObjective, contract
 		seenGap[key] = true
 		audit.KnownGaps = append(audit.KnownGaps, g)
 	}
-	contractKeys := make([]string, 0, len(contracts))
-	for k := range contracts {
-		contractKeys = append(contractKeys, k)
-	}
-	sort.Strings(contractKeys)
-	for _, k := range contractKeys {
-		c := contracts[k]
-		if c.NoSource != "" {
-			addGap(fmt.Sprintf("KPI `%s` has no live data source: %s", c.ID, truncateTitle(c.NoSource, 160)))
-		}
-	}
 
 	if strings.TrimSpace(repoPath) == "" {
+		contractKeys := make([]string, 0, len(contracts))
+		for k := range contracts {
+			contractKeys = append(contractKeys, k)
+		}
+		sort.Strings(contractKeys)
+		for _, k := range contractKeys {
+			c := contracts[k]
+			if c.NoSource != "" && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.NoSource)), "the same as ") {
+				addGap(fmt.Sprintf("KPI `%s` has no live data source: %s", c.ID, truncateTitle(c.NoSource, 160)))
+			}
+		}
 		return audit
 	}
 	scopeRoot := repoPath
@@ -111,6 +112,40 @@ func InspectProductToolSurface(repoPath string, obj store.AppObjective, contract
 		if fileExists(candidate) {
 			scopeRoot = candidate
 			relPrefix = "apps/" + obj.AppName + "/"
+		}
+	}
+
+	// Parse README.md first for documented Known gaps / Mocks to replace / [verify] items.
+	if rawReadme, err := os.ReadFile(filepath.Join(scopeRoot, "README.md")); err == nil {
+		for _, line := range strings.Split(string(rawReadme), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			low := strings.ToLower(trimmed)
+			if strings.Contains(low, "known gap") ||
+				strings.Contains(low, "mocks to replace") ||
+				strings.Contains(low, "does not exist yet") ||
+				strings.Contains(low, "not behind plus yet") ||
+				(strings.Contains(low, "[verify]") && len(trimmed) > 30) {
+				clean := strings.TrimLeft(trimmed, "- ")
+				clean = mdBoldLinkRe.ReplaceAllString(clean, "$1")
+				clean = strings.TrimSpace(strings.TrimLeft(clean, "* "))
+				addGap(truncateTitle(clean, 180))
+			}
+		}
+	}
+
+	// Append substantive analytics/kpis.yaml no_source gaps (skipping "the same as ..." pointer lines).
+	contractKeys := make([]string, 0, len(contracts))
+	for k := range contracts {
+		contractKeys = append(contractKeys, k)
+	}
+	sort.Strings(contractKeys)
+	for _, k := range contractKeys {
+		c := contracts[k]
+		if c.NoSource != "" && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.NoSource)), "the same as ") {
+			addGap(fmt.Sprintf("KPI `%s` has no live data source: %s", c.ID, truncateTitle(c.NoSource, 160)))
 		}
 	}
 
@@ -169,26 +204,6 @@ func InspectProductToolSurface(repoPath string, obj store.AppObjective, contract
 					strings.Contains(low, "youtube") {
 					audit.HasGrowthPlaybook = true
 				}
-			}
-		}
-	}
-
-	// Parse README.md for documented Known gaps / Mocks to replace / [verify] items.
-	if rawReadme, err := os.ReadFile(filepath.Join(scopeRoot, "README.md")); err == nil {
-		for _, line := range strings.Split(string(rawReadme), "\n") {
-			trimmed := strings.TrimSpace(line)
-			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-				continue
-			}
-			low := strings.ToLower(trimmed)
-			if strings.Contains(low, "known gap") ||
-				strings.Contains(low, "mocks to replace") ||
-				strings.Contains(low, "does not exist yet") ||
-				strings.Contains(low, "not behind plus yet") ||
-				(strings.Contains(low, "[verify]") && len(trimmed) > 30) {
-				clean := strings.TrimLeft(trimmed, "-* ")
-				clean = mdBoldLinkRe.ReplaceAllString(clean, "$1")
-				addGap(truncateTitle(clean, 180))
 			}
 		}
 	}
@@ -308,6 +323,12 @@ func InspectProductToolSurface(repoPath string, obj store.AppObjective, contract
 			}
 			if lineCount > 600 && ext != ".html" && len(audit.OversizedFiles) < 5 {
 				audit.OversizedFiles = append(audit.OversizedFiles, fmt.Sprintf("%s%s (%d lines)", relPrefix, relSlash, lineCount))
+			}
+
+			// Flag archived source files inside `archive/` or `deprecated/` directories as direct removal candidates!
+			if (strings.HasPrefix(lowRel, "archive/") || strings.Contains(lowRel, "/archive/") || strings.HasPrefix(lowRel, "deprecated/")) &&
+				len(audit.UnusedModules) < 6 {
+				audit.UnusedModules = append(audit.UnusedModules, relPrefix+relSlash)
 			}
 
 			// Collect candidate non-entry JS/TS modules for unused-module check.
