@@ -117,37 +117,59 @@ func (e *Engine) RunPillarAudits(ctx context.Context, repoFilter string, createB
 		}
 	}
 
-	// Record a reviewable Automation Context Session for every periodic or manual pillar audit pass!
+	// Record or update today's rolling Automation Context Session so repeated runs don't spam duplicate cards!
 	if len(rep.Audits) > 0 {
 		targetRepo := repoFilter
 		if targetRepo == "" {
 			targetRepo = rep.Audits[0].RepoName
 		}
-		summary := fmt.Sprintf("Scored %d repo/app workspace(s) across Performance, Security & Auth, Cost & Billing, and Goals", len(rep.Audits))
+		summary := fmt.Sprintf("Scored %d product & repo workspace(s) across Performance, Security, Cost, and Goals", len(rep.Audits))
 		if len(rep.TicketsCreated) > 0 {
 			summary += fmt.Sprintf(" · opened %d backlog ticket(s)", len(rep.TicketsCreated))
 		}
+		dayKey := now
+		if len(dayKey) >= 10 {
+			dayKey = dayKey[:10]
+		}
+		rollingID := "asess_audit_" + dayKey
+		if repoFilter != "" {
+			rollingID += "_" + strings.ReplaceAll(strings.ToLower(repoFilter), "/", "_")
+		}
+		var transcript []store.AutomationSessionEntry
+		startedAt := now
+		if existing, gErr := e.Store.GetAutomationSession(ctx, rollingID); gErr == nil {
+			transcript = existing.Transcript
+			if len(transcript) >= 5 {
+				transcript = transcript[len(transcript)-4:]
+			}
+			if existing.StartedAt != "" {
+				startedAt = existing.StartedAt
+			}
+			for _, art := range existing.DeliveryArtifacts {
+				sessionArtifacts = store.AppendSessionArtifact(sessionArtifacts, art)
+			}
+		}
+		transcript = append(transcript, store.AutomationSessionEntry{
+			TS:      now,
+			Stage:   "adversarial_review",
+			Actor:   "darkfactory-auditor",
+			Summary: summary,
+			Detail:  strings.Join(sessionLines, "\n"),
+		})
 		sess, err := e.Store.UpsertAutomationSession(ctx, store.AutomationSession{
-			Kind:          "pillar_audit",
-			RepoName:      targetRepo,
-			Title:         "Periodic Perf · Security/Auth · Cost/Billing Audit",
-			TriggerSource: "pillar_audit",
-			Runner:        "darkfactory-auditor",
-			ContextPrompt: "Periodic multi-pillar review evaluating Performance, Security & Auth, Cost & Billing, and Goal-Gap backlog opportunities across all connected repos and app workspaces.",
-			Transcript: []store.AutomationSessionEntry{
-				{
-					TS:      now,
-					Stage:   "adversarial_review",
-					Actor:   "darkfactory-auditor",
-					Summary: summary,
-					Detail:  strings.Join(sessionLines, "\n"),
-				},
-			},
+			ID:                rollingID,
+			Kind:              "pillar_audit",
+			RepoName:          targetRepo,
+			Title:             "Portfolio Health Audit · Perf · Security · Cost · Goals",
+			TriggerSource:     "pillar_audit",
+			Runner:            "darkfactory-auditor",
+			ContextPrompt:     "Periodic 4-pillar product review evaluating Performance, Security & Auth, Cost & Billing, and Goal-Gap opportunities across connected products.",
+			Transcript:        transcript,
 			DeliveryStatus:    "awaiting_review",
 			DeliverySummary:   summary,
 			DeliveryArtifacts: sessionArtifacts,
 			ReviewState:       "pending",
-			StartedAt:         now,
+			StartedAt:         startedAt,
 			CompletedAt:       now,
 		})
 		if err == nil {
@@ -565,13 +587,16 @@ func evaluateScopeAudit(
 	var goalReasons []string
 	if obj != nil {
 		goal = clampScore(100 - obj.GapScore)
+		metricLabel := humanizeAuditMetric(nonEmpty(obj.NorthStarMetric, "North Star"))
+		curFmt := formatAuditMetricVal(obj.NorthStarCurrent, obj.NorthStarUnit)
+		tgtFmt := formatAuditMetricVal(obj.NorthStarTarget, obj.NorthStarUnit)
 		if obj.NorthStarMetric != "" {
-			goalReasons = append(goalReasons, fmt.Sprintf("%s %.1f/%.1f%s", obj.NorthStarMetric, obj.NorthStarCurrent, obj.NorthStarTarget, obj.NorthStarUnit))
+			goalReasons = append(goalReasons, fmt.Sprintf("%s %s / %s", metricLabel, curFmt, tgtFmt))
 		}
 		if obj.GapScore >= 40 {
 			addFinding("backlog_gap", "high", "growth",
-				fmt.Sprintf("Close %s goal gap (%.1f -> %.1f%s)", nonEmpty(obj.NorthStarMetric, "North Star"), obj.NorthStarCurrent, obj.NorthStarTarget, obj.NorthStarUnit),
-				fmt.Sprintf("App KPI GapScore is %d/100; prioritize high-leverage backlog tasks to move %s toward target.", obj.GapScore, obj.NorthStarMetric))
+				fmt.Sprintf("Close %s goal gap (%s -> %s)", metricLabel, curFmt, tgtFmt),
+				fmt.Sprintf("Move %s from %s toward %s (%d%% achieved).", metricLabel, curFmt, tgtFmt, clampScore(100-obj.GapScore)))
 		}
 	} else {
 		if openTickets > 0 {
@@ -687,4 +712,43 @@ func pathsTouchApp(paths []string, appName string) bool {
 		}
 	}
 	return false
+}
+
+func humanizeAuditMetric(raw string) string {
+	clean := strings.TrimSpace(raw)
+	clean = strings.TrimSuffix(clean, "_pct")
+	clean = strings.TrimSuffix(clean, "_usd")
+	clean = strings.TrimSuffix(clean, "_ms")
+	if clean == "" {
+		return "North Star"
+	}
+	acronyms := map[string]bool{
+		"d1": true, "d7": true, "d30": true, "pr": true, "prs": true, "kpi": true, "slo": true, "api": true, "ai": true,
+	}
+	parts := strings.FieldsFunc(clean, func(r rune) bool { return r == '_' || r == '-' || r == ' ' })
+	for i, w := range parts {
+		low := strings.ToLower(w)
+		if acronyms[low] {
+			parts[i] = strings.ToUpper(low)
+		} else if len(low) > 0 {
+			parts[i] = strings.ToUpper(low[:1]) + low[1:]
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func formatAuditMetricVal(v float64, unit string) string {
+	num := fmt.Sprintf("%.1f", v)
+	num = strings.TrimSuffix(num, ".0")
+	u := strings.TrimSpace(unit)
+	switch u {
+	case "":
+		return num
+	case "$", "£", "€":
+		return u + num
+	case "%", "ms", "s", "x":
+		return num + u
+	default:
+		return num + " " + u
+	}
 }

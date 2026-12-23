@@ -759,6 +759,7 @@ func (s *Store) ListWorkerNodes(ctx context.Context) ([]WorkerNode, error) {
 	}
 	defer rows.Close()
 	out := []WorkerNode{}
+	seenHosts := map[string]bool{}
 	for rows.Next() {
 		var w WorkerNode
 		var capsJSON string
@@ -768,6 +769,13 @@ func (s *Store) ListWorkerNodes(ctx context.Context) ([]WorkerNode, error) {
 		_ = json.Unmarshal([]byte(capsJSON), &w.Capabilities)
 		if w.Capabilities == nil {
 			w.Capabilities = []string{}
+		}
+		hostKey := strings.ToLower(strings.TrimSpace(w.Hostname))
+		if hostKey != "" {
+			if seenHosts[hostKey] {
+				continue
+			}
+			seenHosts[hostKey] = true
 		}
 		out = append(out, w)
 	}
