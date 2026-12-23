@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/matthewmc1/darkfactory/internal/auth"
 	"github.com/matthewmc1/darkfactory/internal/factory"
+	"github.com/matthewmc1/darkfactory/internal/harness"
 	"github.com/matthewmc1/darkfactory/internal/store"
 )
 
@@ -33,6 +36,7 @@ type FactoryStatusResponse struct {
 	Funnel                  FactoryPipelineFunnel   `json:"funnel"`
 	LastTick                *factory.LoopTickReport `json:"last_tick,omitempty"`
 	GitHubWebhookConfigured bool                    `json:"github_webhook_configured"`
+	OrcaInstalled           bool                    `json:"orca_installed"`
 	ProjectV2Ready          bool                    `json:"project_v2_ready"`
 	ProjectV2Detail         string                  `json:"project_v2_detail"`
 	Objectives              []store.AppObjective    `json:"objectives"`
@@ -59,6 +63,7 @@ func (s *Server) registerFactoryRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/factory/labels/init", s.withWriteAuth(s.handleFactoryLabelsInit))
 	mux.HandleFunc("POST /api/v1/factory/issues/approve-ai-ready", s.withWriteAuth(s.handleApproveIssueAIReady))
 	mux.HandleFunc("POST /api/v1/factory/prs/review", s.withWriteAuth(s.handleReviewSinglePR))
+	mux.HandleFunc("GET /api/v1/factory/prs/{id}/diff", s.withAuth(s.handleGetPRDiff))
 	mux.HandleFunc("POST /api/v1/factory/prs/{id}/approve-merge", s.withWriteAuth(s.handleApproveAndMergePR))
 	mux.HandleFunc("GET /api/v1/factory/objectives", s.withAuth(s.handleListObjectives))
 	mux.HandleFunc("POST /api/v1/factory/objectives/scan", s.withWriteAuth(s.handleScanObjectives))
@@ -181,11 +186,19 @@ func (s *Server) buildFactoryStatus(ctx context.Context, p auth.Principal) Facto
 		projReady, projDetail = eng.GitHub.CheckProjectV2Scope(ctx)
 	}
 
+	orcaInstalled := harness.ResolveBinary("orca", "") != ""
+	if !orcaInstalled && runtime.GOOS == "darwin" {
+		if _, err := os.Stat("/Applications/Orca.app"); err == nil {
+			orcaInstalled = true
+		}
+	}
+
 	return FactoryStatusResponse{
 		Config:                  cfg,
 		Funnel:                  funnel,
 		LastTick:                eng.LastTickReport(),
 		GitHubWebhookConfigured: strings.TrimSpace(os.Getenv("DARKFACTORY_GITHUB_WEBHOOK_SECRET")) != "",
+		OrcaInstalled:           orcaInstalled,
 		ProjectV2Ready:          projReady,
 		ProjectV2Detail:         projDetail,
 		Objectives:              objs,
@@ -337,6 +350,47 @@ func (s *Server) handleReviewSinglePR(w http.ResponseWriter, r *http.Request, p 
 		"pr_review":   pr,
 		"disposition": disp,
 		"status":      s.buildFactoryStatus(r.Context(), p),
+	})
+}
+
+func (s *Server) handleGetPRDiff(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing pr review id"})
+		return
+	}
+	pr, err := s.Store.GetPRReview(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "pr review not found"})
+		return
+	}
+	eng := s.factoryEngine(p)
+	diffText, err := eng.GitHub.GetPRDiff(r.Context(), pr.RepoName, pr.PRNumber)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	const maxDiffBytes = 64 * 1024
+	truncated := false
+	if len(diffText) > maxDiffBytes {
+		diffText = diffText[:maxDiffBytes] + "\n... [diff truncated at 64 KiB — click Open in Orca or GitHub for full diff]"
+		truncated = true
+	}
+	repoPath := pr.RepoName
+	if reg, err := s.Store.GetRepoByName(r.Context(), pr.RepoName); err == nil && reg.LocalPath != "" {
+		repoPath = reg.LocalPath
+	}
+	q := url.Values{}
+	q.Set("repo", repoPath)
+	q.Set("name", "pr-"+strconv.Itoa(pr.PRNumber))
+	if pr.Branch != "" {
+		q.Set("branch", pr.Branch)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pr_review":         pr,
+		"diff":              diffText,
+		"truncated":         truncated,
+		"orca_worktree_url": "orca://worktree/create?" + q.Encode(),
 	})
 }
 

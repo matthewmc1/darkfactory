@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/matthewmc1/darkfactory/internal/harness"
@@ -89,7 +90,12 @@ type GitHubClient interface {
 }
 
 // GHCLIClient implements GitHubClient via the authenticated `gh` CLI binary.
-type GHCLIClient struct{}
+type GHCLIClient struct {
+	scopeMu       sync.Mutex
+	scopeChecked  time.Time
+	scopeReady    bool
+	scopeDetail   string
+}
 
 func (c *GHCLIClient) ghBin() (string, error) {
 	bin := harness.ResolveBinary("gh", "")
@@ -107,6 +113,7 @@ func (c *GHCLIClient) runGH(ctx context.Context, args ...string) ([]byte, error)
 	cmdCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cmdCtx, bin, args...)
+	cmd.WaitDelay = 500 * time.Millisecond
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -340,15 +347,34 @@ func (c *GHCLIClient) SquashMergePR(ctx context.Context, repo string, number int
 }
 
 func (c *GHCLIClient) CheckProjectV2Scope(ctx context.Context) (bool, string) {
-	out, err := c.runGH(ctx, "auth", "status")
-	if err != nil {
-		return false, "gh CLI not authenticated (`gh auth login`)"
+	c.scopeMu.Lock()
+	if !c.scopeChecked.IsZero() && time.Since(c.scopeChecked) < 60*time.Second {
+		ready, detail := c.scopeReady, c.scopeDetail
+		c.scopeMu.Unlock()
+		return ready, detail
 	}
-	s := string(out)
-	if strings.Contains(s, "project") {
-		return true, "GitHub Project v2 scope active"
+	c.scopeMu.Unlock()
+
+	tCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	out, err := c.runGH(tCtx, "auth", "status")
+	ready := false
+	detail := "gh CLI not authenticated (`gh auth login`)"
+	if err == nil {
+		s := string(out)
+		if strings.Contains(s, "project") {
+			ready = true
+			detail = "GitHub Project v2 scope active"
+		} else {
+			detail = "Project v2 mirror ready once granted: run `gh auth refresh -s project`"
+		}
 	}
-	return false, "Project v2 mirror ready once granted: run `gh auth refresh -s project`"
+	c.scopeMu.Lock()
+	c.scopeChecked = time.Now()
+	c.scopeReady = ready
+	c.scopeDetail = detail
+	c.scopeMu.Unlock()
+	return ready, detail
 }
 
 func (c *GHCLIClient) MirrorToProjectV2(ctx context.Context, owner string, projectNumber int, contentURL string) error {

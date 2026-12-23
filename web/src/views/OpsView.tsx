@@ -830,10 +830,10 @@ export function OpsView({ ops, factory, readOnly, onRefresh }: OpsViewProps) {
 
           <div className="mt-4 grid gap-2 sm:grid-cols-2">
             {[
+              { key: 'orca-install', label: 'Install Orca Desktop + Mobile Companion', cmd: 'brew install --cask stablyai/orca/orca' },
               { key: 'lan-hub', label: 'Run Hub on Local Network (Phone + LAN)', cmd: './bin/df dev --lan' },
               { key: 'worker-run', label: 'Run Autonomous Mac Worker', cmd: './bin/df worker --hub http://127.0.0.1:8443 --max-slots 2' },
               { key: 'worker-launchd', label: 'Install 24/7 Mac LaunchAgent', cmd: './bin/df worker install-launchd --hub http://127.0.0.1:8443 --max-slots 3' },
-              { key: 'gh-proj', label: 'Enable GitHub Project v2 Board Mirror', cmd: 'gh auth refresh -s project' },
             ].map((item) => (
               <div key={item.key} className="flex items-center justify-between gap-2 rounded-lg border border-[#e5e3dc] bg-[#faf9f6] px-3 py-2 text-xs">
                 <div className="min-w-0 flex-1">

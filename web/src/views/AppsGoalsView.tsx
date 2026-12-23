@@ -1,6 +1,7 @@
-import { Bot, FolderGit2, RefreshCw, Rocket, Sparkles, Target } from 'lucide-react';
+import { Bot, ExternalLink, FolderGit2, RefreshCw, Rocket, Sparkles, Target } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../api';
+import { buildOrcaOrchestrationURL } from '../orca';
 import type { FactoryProject, FactoryStatusResponse, PlannedTicketProposal } from '../types';
 
 interface Props {
@@ -18,6 +19,7 @@ export function AppsGoalsView({ projects, factory, readOnly, onRefresh, onNewPro
   const [proposals, setProposals] = useState<PlannedTicketProposal[]>([]);
 
   const realProjects = projects.filter((p) => !p.name.startsWith('org/'));
+  const repoPathMap = new Map(realProjects.map((p) => [p.name, p.local_path || p.name]));
   const objectives = (factory?.objectives ?? []).filter((o) => !repoFilter || o.repo_name === repoFilter);
   const targetRepo = repoFilter || realProjects[0]?.name || '';
 
@@ -188,7 +190,21 @@ export function AppsGoalsView({ projects, factory, readOnly, onRefresh, onNewPro
 
                 <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#efede7] pt-3 text-[11px] text-[#8a877f]">
                   <span>SLO p95 ≤ {obj.slo_guardrails.p95_latency_ms}ms · err ≤ {obj.slo_guardrails.error_rate_max_pct}%</span>
-                  <span className="font-mono-code">svc: {obj.observability.gcp_service || obj.app_name}</span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono-code">svc: {obj.observability.gcp_service || obj.app_name}</span>
+                    <a
+                      href={buildOrcaOrchestrationURL({
+                        title: `${obj.display_name} (${obj.north_star_metric})`,
+                        repoPathOrName: repoPathMap.get(obj.repo_name) || obj.repo_name,
+                        objective: obj.mission,
+                        prompt: `Work on ${obj.display_name} (${obj.manifest_path}). North Star: ${obj.north_star_metric} (${obj.north_star_current}${obj.north_star_unit} -> ${obj.north_star_target}${obj.north_star_unit}).`,
+                      })}
+                      className="inline-flex items-center gap-1 rounded border border-[#e5e3dc] bg-[#faf9f6] px-2 py-0.5 font-medium text-[#111110] hover:border-[#111110]"
+                    >
+                      Open in Orca
+                      <ExternalLink className="h-2.5 w-2.5" />
+                    </a>
+                  </div>
                 </div>
               </div>
             );

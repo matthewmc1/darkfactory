@@ -826,6 +826,7 @@ export interface FactoryStatusResponse {
     errors: string[];
   };
   github_webhook_configured?: boolean;
+  orca_installed?: boolean;
   project_v2_ready: boolean;
   project_v2_detail: string;
   objectives: AppObjective[];

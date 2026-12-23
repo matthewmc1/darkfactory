@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/matthewmc1/darkfactory/internal/auth"
@@ -64,7 +65,40 @@ func (s *Server) buildOpsStatus(ctx context.Context) OpsStatusResponse {
 		opsCfg = store.DefaultFactoryOpsConfig()
 	}
 
-	hostTel := watchdog.ProbeHostTelemetry(ctx, s.Config.BaseWorkdir, s.Config.Limits.DiskWarnGB)
+	rawLics, _ := s.Store.ListHarnessLicenses(ctx)
+	licStatuses := make([]HarnessLicenseStatus, len(rawLics))
+	var hostTel watchdog.HostTelemetry
+	var integrations []watchdog.IntegrationStatus
+
+	// Run host telemetry, integration probes, and all CLI auth probes concurrently so /api/v1/ops/status
+	// returns within a single subprocess timeout window (~3s worst case) instead of stacking linearly.
+	var probeWG sync.WaitGroup
+	probeWG.Add(2)
+	go func() {
+		defer probeWG.Done()
+		hostTel = watchdog.ProbeHostTelemetry(ctx, s.Config.BaseWorkdir, s.Config.Limits.DiskWarnGB)
+	}()
+	go func() {
+		defer probeWG.Done()
+		integrations = watchdog.ProbeIntegrations(
+			ctx,
+			s.Config.ListenAddr,
+			opsCfg.NtfyTopic,
+			opsCfg.SlackWebhookURL,
+			opsCfg.MacOSNotifyEnabled,
+		)
+	}()
+	for i, l := range rawLics {
+		probeWG.Add(1)
+		go func(idx int, lic store.HarnessLicense) {
+			defer probeWG.Done()
+			licStatuses[idx] = HarnessLicenseStatus{
+				HarnessLicense: lic,
+				Probe:          harness.ProbeHarnessAuth(ctx, lic.RunnerID, lic.CustomBinary),
+			}
+		}(i, l)
+	}
+	probeWG.Wait()
 
 	activeRuns := 0
 	blockedRuns := 0
@@ -102,35 +136,20 @@ func (s *Server) buildOpsStatus(ctx context.Context) OpsStatusResponse {
 		keepAwake.Mode = opsCfg.KeepAwakeMode
 	}
 
-	rawLics, _ := s.Store.ListHarnessLicenses(ctx)
-	licStatuses := make([]HarnessLicenseStatus, 0, len(rawLics))
 	readyHarnessCount := 0
 	claudeReady := false
 	agyReady := false
-	for _, l := range rawLics {
-		probe := harness.ProbeHarnessAuth(ctx, l.RunnerID, l.CustomBinary)
-		if l.Enabled && probe.Installed && probe.Authenticated {
+	for _, ls := range licStatuses {
+		if ls.Enabled && ls.Probe.Installed && ls.Probe.Authenticated {
 			readyHarnessCount++
-			if l.RunnerID == harness.RunnerClaudeMax {
+			if ls.RunnerID == harness.RunnerClaudeMax {
 				claudeReady = true
 			}
-			if l.RunnerID == harness.RunnerGeminiUltra {
+			if ls.RunnerID == harness.RunnerGeminiUltra {
 				agyReady = true
 			}
 		}
-		licStatuses = append(licStatuses, HarnessLicenseStatus{
-			HarnessLicense: l,
-			Probe:          probe,
-		})
 	}
-
-	integrations := watchdog.ProbeIntegrations(
-		ctx,
-		s.Config.ListenAddr,
-		opsCfg.NtfyTopic,
-		opsCfg.SlackWebhookURL,
-		opsCfg.MacOSNotifyEnabled,
-	)
 
 	events, _ := s.Store.ListWatchdogEvents(ctx, 40)
 	if events == nil {
