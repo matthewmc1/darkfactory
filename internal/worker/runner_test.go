@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/matthewmc1/darkfactory/internal/store"
 )
@@ -167,5 +168,44 @@ func TestWorkerRunnerLeaseSelfHealingRetryCommitAndCleanup(t *testing.T) {
 	plist := RenderLaunchdPlist("/usr/local/bin/df", "https://darkfactory.tail.ts.net", "mac-mini-01", 3, "/tmp/logs")
 	if !strings.Contains(plist, "com.exothermlabs.darkfactory-worker") || !strings.Contains(plist, "https://darkfactory.tail.ts.net") {
 		t.Fatalf("unexpected plist output: %s", plist)
+	}
+}
+
+func TestVerificationTimeoutAndFailureDiagnostics(t *testing.T) {
+	if got := resolveVerifyTimeout(true); got != 35*time.Minute {
+		t.Fatalf("expected 35m full-suite timeout, got %s", got)
+	}
+	if got := resolveVerifyTimeout(false); got != 12*time.Minute {
+		t.Fatalf("expected 12m scoped timeout, got %s", got)
+	}
+	t.Setenv("DF_VERIFY_TIMEOUT_MIN", "30")
+	if got := resolveVerifyTimeout(true); got != 30*time.Minute {
+		t.Fatalf("expected DF_VERIFY_TIMEOUT_MIN override to 30m, got %s", got)
+	}
+
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "cost_labels.log"), []byte("ok\n"), 0o644)
+	time.Sleep(15 * time.Millisecond)
+	_ = os.WriteFile(filepath.Join(dir, "infra_script_tests__tf_guard__.log"), []byte("== stack shared-services: terraform test\nrun \"workloads\"... pass\n"), 0o644)
+	name, tail := inspectLatestActiveVerifyLog(dir)
+	if !strings.Contains(name, "infra script tests") || !strings.Contains(tail, "shared-services") {
+		t.Fatalf("unexpected active log inspection: name=%q tail=%q", name, tail)
+	}
+
+	te := &verifyTimeoutError{
+		Timeout:     35 * time.Minute,
+		Command:     "bash scripts/check-all.sh --changed",
+		ActiveCheck: name,
+		ActiveTail:  tail,
+	}
+	msg := formatVerificationFailure("PASS cost labels [13s]\n", te, 0, true)
+	if !strings.Contains(msg, "timed out after 35m0s") || !strings.Contains(msg, "infra script tests") || !strings.Contains(msg, "shared-services") {
+		t.Fatalf("expected rich timeout diagnostics, got:\n%s", msg)
+	}
+
+	failOut := "FAIL  infra script tests [4s]\n" + strings.Repeat("PASS  some later check [1s]\n", 80) + "SUMMARY: 80 passed, 1 failed\n"
+	summary := summarizeVerifyOutput(failOut, 600)
+	if !strings.Contains(summary, "FAIL  infra script tests") {
+		t.Fatalf("expected early FAIL line preserved even with 80 trailing PASS lines, got:\n%s", summary)
 	}
 }

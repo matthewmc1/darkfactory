@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -40,6 +41,8 @@ type Server struct {
 	LocalBroker   *broker.LocalBroker
 	KeepAwake     *watchdog.KeepAwakeManager
 	Factory       *factory.Engine
+	Jira          *factory.JiraBridge
+	jiraMu        sync.Mutex
 	Orca          *orca.Bridge
 	Services      *services.Collector
 	Notify        *notify.Dispatcher

@@ -1,6 +1,9 @@
 import type {
   ActionableInsight,
   Approval,
+  AuditFinding,
+  AuditRunReport,
+  AutomationSession,
   BlueprintSpec,
   ChangeUnit,
   CheckpointResp,
@@ -11,6 +14,9 @@ import type {
   FactoryStatusResponse,
   HarnessCatalog,
   HarnessLicenseStatus,
+  JiraConfig,
+  JiraConnectionStatus,
+  JiraTicket,
   MeResponse,
   MergeBatch,
   OpsStatusResponse,
@@ -20,6 +26,7 @@ import type {
   PlannedTicketProposal,
   PolicyCheckResp,
   PRReview,
+  ProductUsageEvolution,
   ProjectADR,
   ProjectIssue,
   RegisteredRepo,
@@ -35,7 +42,9 @@ import type {
   TaskActivityEntry,
   TaskItem,
   TeardownResp,
+  UsageMetricSnapshot,
   WorkerJob,
+  WorkerJobLiveResp,
 } from './types';
 
 function shareQuery(): string {
@@ -599,10 +608,60 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ repo: repo || '' }),
     }),
-  runObjectivePlanner: (repo?: string, createGitHub = false) =>
+  runObjectivePlanner: (repo?: string, createGitHub = false, app?: string) =>
     request<{ ok: boolean; proposals: PlannedTicketProposal[]; status: FactoryStatusResponse }>(
       '/api/v1/factory/planner/run',
-      { method: 'POST', body: JSON.stringify({ repo: repo || '', create_github: createGitHub }) },
+      { method: 'POST', body: JSON.stringify({ repo: repo || '', app: app || '', create_github: createGitHub }) },
+    ),
+  dispatchPlannerProposal: (proposal: PlannedTicketProposal, aiReady: boolean) =>
+    request<{
+      ok: boolean;
+      proposal: PlannedTicketProposal;
+      job?: WorkerJob;
+      session?: AutomationSession;
+      status: FactoryStatusResponse;
+    }>('/api/v1/factory/planner/dispatch', {
+      method: 'POST',
+      body: JSON.stringify({ proposal, ai_ready: aiReady }),
+    }),
+  getProductUsageEvolution: (repo: string, app: string) =>
+    request<{ ok: boolean; evolution: ProductUsageEvolution }>(
+      `/api/v1/factory/usage/evolution?repo=${encodeURIComponent(repo)}&app=${encodeURIComponent(app)}`,
+    ),
+  recordUsageSignal: (payload: {
+    repo_name: string;
+    app_name: string;
+    metric_id: string;
+    metric_label?: string;
+    value: number;
+    target?: number;
+    unit?: string;
+    direction?: string;
+    source?: string;
+    note?: string;
+  }) =>
+    request<{
+      ok: boolean;
+      snapshot: UsageMetricSnapshot;
+      evolution: ProductUsageEvolution;
+      status: FactoryStatusResponse;
+    }>('/api/v1/factory/usage/signals', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  requeueWorkerJob: (jobId: string) =>
+    request<{ ok: boolean; job: WorkerJob; status: FactoryStatusResponse }>(
+      `/api/v1/workers/jobs/${encodeURIComponent(jobId)}/requeue`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  getWorkerJobLive: (jobId: string, includeDiff = false) =>
+    request<WorkerJobLiveResp>(
+      `/api/v1/workers/jobs/${encodeURIComponent(jobId)}/live${includeDiff ? '?diff=1' : ''}`,
+    ),
+  cancelWorkerJob: (jobId: string) =>
+    request<{ ok: boolean; job: WorkerJob; status: FactoryStatusResponse }>(
+      `/api/v1/workers/jobs/${encodeURIComponent(jobId)}/cancel`,
+      { method: 'POST', body: JSON.stringify({}) },
     ),
   simulateGCPIncident: (serviceName: string, title: string, severity = 'P1') =>
     request<{ ok: boolean; incident: SREIncident }>('/api/v1/sre/webhooks/gcp', {
@@ -630,6 +689,109 @@ export const api = {
       body: JSON.stringify({}),
     }),
 
+  // Unified Automation Context Sessions & Delivery Review Trail (Desktop + Mobile)
+  listAutomationSessions: (filters?: {
+    repo?: string;
+    app?: string;
+    delivery_status?: string;
+    review_state?: string;
+    limit?: number;
+  }) => {
+    const q = new URLSearchParams();
+    if (filters?.repo) q.set('repo', filters.repo);
+    if (filters?.app) q.set('app', filters.app);
+    if (filters?.delivery_status) q.set('delivery_status', filters.delivery_status);
+    if (filters?.review_state) q.set('review_state', filters.review_state);
+    if (filters?.limit) q.set('limit', String(filters.limit));
+    const qs = q.toString();
+    return request<{ sessions: AutomationSession[] }>(`/api/v1/factory/sessions${qs ? `?${qs}` : ''}`).then(
+      (r) => r.sessions,
+    );
+  },
+  getAutomationSession: (id: string) =>
+    request<{ session: AutomationSession }>(`/api/v1/factory/sessions/${encodeURIComponent(id)}`).then(
+      (r) => r.session,
+    ),
+  reviewAutomationSession: (
+    id: string,
+    payload: {
+      decision: 'approved' | 'delivered' | 'changes_requested';
+      note?: string;
+      merge_pr?: boolean;
+      close_issue?: boolean;
+    },
+  ) =>
+    request<{
+      ok: boolean;
+      session: AutomationSession;
+      closed_issue_number?: number;
+      status: FactoryStatusResponse;
+    }>(`/api/v1/factory/sessions/${encodeURIComponent(id)}/review`, { method: 'POST', body: JSON.stringify(payload) }),
+
+  // Periodic Pillar Audits (Performance, Security & Auth, Cost & Billing, Goals) & Goal-Gap Backlog Promotion
+  runPillarAudits: (repo?: string, createBacklogTickets = false) =>
+    request<{ ok: boolean; report: AuditRunReport; status: FactoryStatusResponse }>('/api/v1/factory/audits/run', {
+      method: 'POST',
+      body: JSON.stringify({ repo: repo || '', create_backlog_tickets: createBacklogTickets }),
+    }),
+  promoteAuditGap: (payload: { repo_name: string; app_name?: string; finding_id: string; finding_title?: string; ai_ready: boolean }) =>
+    request<{
+      ok: boolean;
+      finding: AuditFinding;
+      job?: WorkerJob;
+      session?: AutomationSession;
+      status: FactoryStatusResponse;
+    }>('/api/v1/factory/audits/promote-gap', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Unified Jira <-> GitHub PR Ticket Workflow (Orca Jira + Jira Cloud REST v3 + Direct Key Import)
+  getJiraStatus: () =>
+    request<{ config: JiraConfig; status: JiraConnectionStatus; tickets: JiraTicket[] }>('/api/v1/factory/jira/status'),
+  updateJiraConfig: (patch: Partial<JiraConfig>) =>
+    request<{ ok: boolean; config: JiraConfig; status: FactoryStatusResponse }>('/api/v1/factory/jira/config', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  syncJiraTickets: () =>
+    request<{ ok: boolean; mode: string; synced: number; status: FactoryStatusResponse }>('/api/v1/factory/jira/sync', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  importJiraTicket: (payload: {
+    key: string;
+    title: string;
+    repo_name?: string;
+    app_name?: string;
+    workstream?: string;
+    priority?: string;
+    body_markdown?: string;
+    html_url?: string;
+    move_ai_ready?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      ticket: JiraTicket;
+      job?: WorkerJob;
+      session?: AutomationSession;
+      status: FactoryStatusResponse;
+    }>('/api/v1/factory/jira/tickets', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  promoteJiraTicketAIReady: (key: string, repoName?: string, appName?: string) =>
+    request<{
+      ok: boolean;
+      ticket: JiraTicket;
+      job: WorkerJob;
+      session: AutomationSession;
+      status: FactoryStatusResponse;
+    }>(`/api/v1/factory/jira/tickets/${encodeURIComponent(key)}/ai-ready`, {
+      method: 'POST',
+      body: JSON.stringify({ repo_name: repoName || '', app_name: appName || '' }),
+    }),
+
   // Native Orca Runtime Bridge (per-app workspaces, repo sync & thread-continuing handoffs)
   getOrcaStatus: (fresh = false) =>
     request<OrcaRuntimeStatus>(`/api/v1/orca/status${fresh ? '?fresh=1' : ''}`),
@@ -639,13 +801,17 @@ export const api = {
       body: JSON.stringify({}),
     }),
   orcaHandoff: (payload: {
-    kind: 'pr' | 'issue' | 'app' | 'task';
+    kind: 'pr' | 'issue' | 'app' | 'task' | 'audit_finding' | 'proposal';
     id?: string;
     repo_name?: string;
     app_name?: string;
     pr_number?: number;
     issue_number?: number;
     agent?: string;
+    focus_pillar?: string;
+    finding_id?: string;
+    proposal_title?: string;
+    proposal_context?: string;
   }) =>
     request<OrcaHandoffResult>('/api/v1/orca/handoff', {
       method: 'POST',

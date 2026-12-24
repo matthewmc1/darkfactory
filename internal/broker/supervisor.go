@@ -208,7 +208,7 @@ func (b *LocalBroker) StartSupervisor(ctx context.Context, interval time.Duratio
 	}
 	go func() {
 		// Immediate initial pass so keep-awake & telemetry populate without waiting for the first interval.
-		initCtx, cancelInit := context.WithTimeout(ctx, 10*time.Second)
+		initCtx, cancelInit := context.WithTimeout(ctx, 30*time.Second)
 		_ = b.SupervisorTick(initCtx)
 		cancelInit()
 
@@ -220,7 +220,7 @@ func (b *LocalBroker) StartSupervisor(ctx context.Context, interval time.Duratio
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				tCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+				tCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 				_ = b.SupervisorTick(tCtx)
 				cancel()
 			}
@@ -269,6 +269,9 @@ func (b *LocalBroker) SupervisorTick(ctx context.Context) SupervisorReport {
 
 	activeCount := 0
 	for _, r := range runs {
+		if r.Backend == "github" {
+			continue // GitHub PR approval-anchor rows are not local tmux/herdr agent sessions
+		}
 		if isActiveWorkloadState(r.State) {
 			activeCount++
 		}
@@ -310,6 +313,9 @@ func (b *LocalBroker) SupervisorTick(ctx context.Context) SupervisorReport {
 	}
 
 	for _, run := range runs {
+		if run.Backend == "github" {
+			continue
+		}
 		switch run.State {
 		case "blocked_approval", "blocked_input", "rate_limited_all":
 			if b.TaskEngine != nil && run.TaskID != "" {
@@ -318,6 +324,53 @@ func (b *LocalBroker) SupervisorTick(ctx context.Context) SupervisorReport {
 			continue
 		case "completed", "stopped", "failed", "paused":
 			ss.clearRun(run.ID)
+			continue
+		case "starting":
+			// Reconcile orphaned runs stuck in `starting` (e.g. setup killed or daemon restarted mid-spawn)
+			// so they never wedge keep-awake or hold task scope locks forever.
+			updatedAt, parseErr := time.Parse(time.RFC3339Nano, run.UpdatedAt)
+			if parseErr != nil {
+				updatedAt, parseErr = time.Parse(time.RFC3339, run.UpdatedAt)
+			}
+			staleStart := parseErr == nil && ss.now().Sub(updatedAt) >= 3*time.Minute
+			sessionAlive := false
+			if run.BackendSessionID != "" {
+				if liveSet, known := liveByBackend[run.Backend]; known {
+					_, sessionAlive = liveSet[run.BackendSessionID]
+				}
+			}
+			if staleStart && !sessionAlive {
+				run.State = "failed"
+				_ = b.Store.UpdateRun(ctx, &run, "state_changed")
+				_ = appendTimelineTurn(run.WorktreePath, run.ID, harness.SemanticTurn{
+					TS:       store.NowUTC(),
+					Role:     "system",
+					Runner:   run.ActiveRunner,
+					ToolName: "startup_reconcile",
+					Summary:  "Run remained in starting state without a live backend session (>3m); marked failed and released task claim.",
+				})
+				if b.TaskEngine != nil && run.TaskID != "" {
+					_, _ = b.TaskEngine.ReleaseTask(ctx, tasks.Caller{
+						UID:    b.OwnerUID,
+						Login:  b.OwnerLogin,
+						RunID:  run.ID,
+						Runner: run.ActiveRunner,
+					}, run.TaskID, "run startup timed out without active session", true)
+				}
+				_, _ = b.Store.RecordWatchdogEvent(ctx, store.WatchdogEvent{
+					Kind:     "startup_reconciled",
+					Severity: "warn",
+					RunID:    run.ID,
+					Repo:     run.Repo,
+					Summary:  fmt.Sprintf("Reconciled orphaned starting run %s (%s) to failed and released task %s", run.ID, run.Title, run.TaskID),
+				})
+				ss.clearRun(run.ID)
+				rep.ReconciledRuns = append(rep.ReconciledRuns, run.ID)
+				if activeCount > 0 {
+					activeCount--
+					rep.ActiveRuns = activeCount
+				}
+			}
 			continue
 		case "working":
 			// 2. Renew task TTL lease while working.
@@ -378,6 +431,30 @@ func (b *LocalBroker) SupervisorTick(ctx context.Context) SupervisorReport {
 				if err == nil && strings.TrimSpace(snap) != "" {
 					sum := sha256.Sum256([]byte(snap))
 					snapHash := hex.EncodeToString(sum[:8])
+
+					// 5a-pre. Detect interactive terminal prompt blockers (e.g. repository trust modal).
+					lowSnap := strings.ToLower(snap)
+					if strings.Contains(lowSnap, "trust this repository?") || strings.Contains(lowSnap, "yes, i trust this repository") {
+						if !ss.seenRateSnap(run.ID, "trust_prompt_"+snapHash) {
+							run.State = "blocked_input"
+							_ = b.Store.UpdateRun(ctx, &run, "state_changed")
+							_ = appendTimelineTurn(run.WorktreePath, run.ID, harness.SemanticTurn{
+								TS:       store.NowUTC(),
+								Role:     "system",
+								Runner:   run.ActiveRunner,
+								ToolName: "interactive_prompt",
+								Summary:  "Session is waiting on an interactive repository trust confirmation in the terminal.",
+							})
+							_, _ = b.Store.RecordWatchdogEvent(ctx, store.WatchdogEvent{
+								Kind:     "blocked_input",
+								Severity: "warn",
+								RunID:    run.ID,
+								Repo:     run.Repo,
+								Summary:  fmt.Sprintf("Run %s is blocked on an interactive workspace trust prompt", run.ID),
+							})
+						}
+						continue
+					}
 
 					// 5a. Quota / Rate-limit detection -> unattended model failover.
 					if opsCfg.AutoFailoverOnQuota && b.Failover != nil {
@@ -599,7 +676,10 @@ func (b *LocalBroker) runAutopilotPass(ctx context.Context, slots int) []string 
 			if tk.PreferredHarness != "" && readyRunners[tk.PreferredHarness] {
 				chosen = tk.PreferredHarness
 			}
-			run, err := b.SpawnRun(ctx, SpawnRunReq{
+			// Decouple SpawnRun from the short supervisor tick deadline so pipeline setup commands
+			// (e.g. `npm --prefix web ci`) are never SIGKILL'd mid-install.
+			spawnCtx, cancelSpawn := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Minute)
+			run, err := b.SpawnRun(spawnCtx, SpawnRunReq{
 				OwnerUID:   b.OwnerUID,
 				OwnerLogin: b.OwnerLogin,
 				TaskID:     tk.ID,
@@ -611,6 +691,7 @@ func (b *LocalBroker) runAutopilotPass(ctx context.Context, slots int) []string 
 				Runner:     chosen,
 				Backend:    repo.PreferredBackend,
 			})
+			cancelSpawn()
 			if err != nil {
 				continue
 			}
