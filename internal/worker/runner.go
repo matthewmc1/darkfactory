@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -407,12 +408,18 @@ func (r *Runner) executeLeasedJob(ctx context.Context, job store.WorkerJob) {
 		if verifyErr == nil {
 			break
 		}
-		if attempt >= r.Cfg.MaxVerifyRetries {
-			r.failJob(ctx, job, fmt.Sprintf("verification failed after %d retries:\n%s", r.Cfg.MaxVerifyRetries, tailText(verifyOut, 1200)))
+		var timeoutErr *verifyTimeoutError
+		if errors.As(verifyErr, &timeoutErr) {
+			// Do not waste AI repair retries when the verification runner itself timed out (no test failed).
+			r.failJob(ctx, job, formatVerificationFailure(verifyOut, verifyErr, attempt, true))
 			return
 		}
-		prompt = fmt.Sprintf("Verification checks failed on attempt %d/%d. Fix ONLY the failing issue inside your declared scope paths (%s) and re-verify.\n\nFailure output:\n%s",
-			attempt+1, r.Cfg.MaxVerifyRetries, strings.Join(job.ScopePaths, ", "), tailText(verifyOut, 3000))
+		if attempt >= r.Cfg.MaxVerifyRetries {
+			r.failJob(ctx, job, formatVerificationFailure(verifyOut, verifyErr, r.Cfg.MaxVerifyRetries, false))
+			return
+		}
+		prompt = fmt.Sprintf("Verification checks failed on attempt %d/%d (%v). Fix ONLY the failing issue inside your declared scope paths (%s) and re-verify.\n\nFailure output:\n%s",
+			attempt+1, r.Cfg.MaxVerifyRetries, verifyErr, strings.Join(job.ScopePaths, ", "), summarizeVerifyOutput(verifyOut, 3000))
 	}
 
 	// Stage & commit changes inside isolated worktree.
@@ -686,8 +693,108 @@ func writeVerifyMeta(verifyDir, cmdLine, wtPath string, pid, attempt, maxAttempt
 	}
 }
 
+type verifyTimeoutError struct {
+	Timeout     time.Duration
+	Command     string
+	ActiveCheck string
+	ActiveTail  string
+}
+
+func (e *verifyTimeoutError) Error() string {
+	if e.ActiveCheck != "" {
+		return fmt.Sprintf("verification timed out after %s while running %q (%s)", e.Timeout.Round(time.Second), e.ActiveCheck, e.Command)
+	}
+	return fmt.Sprintf("verification timed out after %s (%s)", e.Timeout.Round(time.Second), e.Command)
+}
+
+func resolveVerifyTimeout(isFullCheckAll bool) time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("DF_VERIFY_TIMEOUT_MIN")); raw != "" {
+		if mins, err := strconv.Atoi(raw); err == nil && mins >= 1 && mins <= 120 {
+			return time.Duration(mins) * time.Minute
+		}
+	}
+	if isFullCheckAll {
+		return 25 * time.Minute
+	}
+	return 12 * time.Minute
+}
+
+func inspectLatestActiveVerifyLog(verifyDir string) (checkName, tail string) {
+	if verifyDir == "" {
+		return "", ""
+	}
+	entries, err := os.ReadDir(verifyDir)
+	if err != nil {
+		return "", ""
+	}
+	var newestName string
+	var newestMod time.Time
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".log") {
+			continue
+		}
+		if info, iErr := ent.Info(); iErr == nil && info.ModTime().After(newestMod) {
+			newestMod = info.ModTime()
+			newestName = ent.Name()
+		}
+	}
+	if newestName == "" {
+		return "", ""
+	}
+	checkName = strings.TrimSpace(strings.ReplaceAll(strings.TrimSuffix(newestName, ".log"), "_", " "))
+	if raw, rErr := os.ReadFile(filepath.Join(verifyDir, newestName)); rErr == nil {
+		tail = tailText(strings.TrimSpace(string(raw)), 700)
+	}
+	return checkName, tail
+}
+
+func summarizeVerifyOutput(verifyOut string, maxChars int) string {
+	var failLines []string
+	for _, line := range strings.Split(verifyOut, "\n") {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "FAIL ") || strings.HasPrefix(trim, "--- FAIL:") ||
+			strings.HasPrefix(trim, "SUMMARY:") || strings.HasPrefix(trim, "failed:") {
+			failLines = append(failLines, trim)
+		}
+	}
+	tail := tailText(verifyOut, maxChars)
+	if len(failLines) == 0 {
+		return tail
+	}
+	header := "Failed checks:\n" + strings.Join(failLines, "\n")
+	if len(header) >= maxChars {
+		return tailText(header, maxChars)
+	}
+	return header + "\n\nRecent output:\n" + tailText(verifyOut, maxChars-len(header)-20)
+}
+
+func formatVerificationFailure(verifyOut string, verifyErr error, retries int, timedOut bool) string {
+	if timedOut {
+		var te *verifyTimeoutError
+		if errors.As(verifyErr, &te) {
+			var b strings.Builder
+			b.WriteString(te.Error())
+			if te.ActiveTail != "" {
+				b.WriteString("\n\nActive check log tail:\n")
+				b.WriteString(te.ActiveTail)
+			}
+			if last := tailText(verifyOut, 500); last != "" {
+				b.WriteString("\n\nLast completed checks:\n")
+				b.WriteString(last)
+			}
+			return b.String()
+		}
+	}
+	return fmt.Sprintf("verification failed after %d retries (%v):\n%s", retries, verifyErr, summarizeVerifyOutput(verifyOut, 1200))
+}
+
 func runRepoVerification(ctx context.Context, wtPath, appName, jobID string, attempt, maxAttempts int) (string, error) {
-	cmdCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	hasCheckAll := false
+	if _, err := os.Stat(filepath.Join(wtPath, "scripts", "check-all.sh")); err == nil {
+		hasCheckAll = true
+	}
+	timeout := resolveVerifyTimeout(hasCheckAll && appName == "")
+	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	verifyDir := prepareWorkerVerifyDir(jobID)
@@ -708,13 +815,18 @@ func runRepoVerification(ctx context.Context, wtPath, appName, jobID string, att
 		if verifyDir != "" {
 			env = append(env, "LOGDIR="+verifyDir)
 		}
+		// Serialize heavy full-suite `check-all.sh` runs to 1 slot on the worker host so parallel
+		// terraform test suites do not thrash CPU and double runtime (scoped --app runs still run 4x parallel).
+		if strings.TrimSpace(os.Getenv("CHECK_ALL_SLOTS")) == "" {
+			env = append(env, "CHECK_ALL_SLOTS=1")
+		}
 		cmd.Env = env
 		var buf bytes.Buffer
 		cmdLine := strings.TrimSpace(name + " " + strings.Join(args, " "))
 		logFile := openWorkerJobLog(jobID)
 		if logFile != nil {
 			defer logFile.Close()
-			fmt.Fprintf(logFile, "\n=== [%s] Verifying attempt %d/%d (%s) ===\n", time.Now().UTC().Format("15:04:05"), attempt, maxAttempts, cmdLine)
+			fmt.Fprintf(logFile, "\n=== [%s] Verifying attempt %d/%d (%s · timeout %s) ===\n", time.Now().UTC().Format("15:04:05"), attempt, maxAttempts, cmdLine, timeout.Round(time.Second))
 			mw := io.MultiWriter(&buf, logFile)
 			cmd.Stdout = mw
 			cmd.Stderr = mw
@@ -730,11 +842,20 @@ func runRepoVerification(ctx context.Context, wtPath, appName, jobID string, att
 		err := cmd.Wait()
 		// Reap any stray background workers left in this verification process group.
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		if err != nil && errors.Is(cmdCtx.Err(), context.DeadlineExceeded) {
+			activeCheck, activeTail := inspectLatestActiveVerifyLog(verifyDir)
+			return buf.String(), &verifyTimeoutError{
+				Timeout:     timeout,
+				Command:     cmdLine,
+				ActiveCheck: activeCheck,
+				ActiveTail:  activeTail,
+			}
+		}
 		return buf.String(), err
 	}
 
 	// 1. Substrate / monorepo scoped check script if present.
-	if _, err := os.Stat(filepath.Join(wtPath, "scripts", "check-all.sh")); err == nil {
+	if hasCheckAll {
 		args := []string{"scripts/check-all.sh", "--changed"}
 		if appName != "" {
 			args = []string{"scripts/check-all.sh", "--app", appName}
