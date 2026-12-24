@@ -84,6 +84,17 @@ export function AutomationSessionList({
     return s.delivery_status === filter;
   });
 
+  const linkedIssueNumber = (sess: AutomationSession): number => {
+    if (sess.issue_number && sess.issue_number > 0) return sess.issue_number;
+    for (const art of sess.delivery_artifacts || []) {
+      if (art.kind === 'issue') {
+        const m = art.label.match(/#(\d+)$/);
+        if (m) return Number(m[1]);
+      }
+    }
+    return 0;
+  };
+
   const handleReview = async (sess: AutomationSession, decision: 'delivered' | 'changes_requested', mergePR = false) => {
     setBusyId(`${sess.id}-${decision}`);
     try {
@@ -94,7 +105,9 @@ export function AutomationSessionList({
       });
       onNotice?.(
         decision === 'delivered'
-          ? `Marked "${res.session.title}" reviewed & delivered.`
+          ? res.closed_issue_number && res.closed_issue_number > 0
+            ? `Marked "${res.session.title}" delivered and closed GitHub issue #${res.closed_issue_number}.`
+            : `Marked "${res.session.title}" reviewed & delivered.`
           : `Requested changes on "${res.session.title}".`,
       );
       setNotes((prev) => ({ ...prev, [sess.id]: '' }));
@@ -339,17 +352,26 @@ export function AutomationSessionList({
                           />
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
-                          {sess.delivery_status !== 'delivered' && (
-                            <button
-                              type="button"
-                              disabled={busyId !== null}
-                              onClick={() => void handleReview(sess, 'delivered', false)}
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0e6b44] px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50"
-                            >
-                              <CheckCircle2 className="h-3.5 w-3.5" />
-                              {busyId === `${sess.id}-delivered` ? 'Saving…' : 'Approve & Mark Delivered'}
-                            </button>
-                          )}
+                          {sess.delivery_status !== 'delivered' && (() => {
+                            const issueNum = linkedIssueNumber(sess);
+                            return (
+                              <button
+                                type="button"
+                                disabled={busyId !== null}
+                                onClick={() => void handleReview(sess, 'delivered', false)}
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0e6b44] px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50"
+                              >
+                                <CheckCircle2 className="h-3.5 w-3.5" />
+                                {busyId === `${sess.id}-delivered`
+                                  ? issueNum > 0
+                                    ? `Closing #${issueNum}…`
+                                    : 'Saving…'
+                                  : issueNum > 0
+                                    ? `Approve, Mark Delivered & Close #${issueNum}`
+                                    : 'Approve & Mark Delivered'}
+                              </button>
+                            );
+                          })()}
                           {sess.delivery_status !== 'changes_requested' && sess.delivery_status !== 'delivered' && (
                             <button
                               type="button"

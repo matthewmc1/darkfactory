@@ -613,6 +613,21 @@ type ThreadCommentFetcher interface {
 	GetThreadComments(ctx context.Context, repo, kind string, number int, limit int) ([]string, error)
 }
 
+// IssueCloser is optionally implemented by GitHubClient backends to close GitHub issues
+// when a human marks an automation delivery session delivered (including already-resolved / no-PR runs).
+type IssueCloser interface {
+	CloseIssue(ctx context.Context, repo string, number int, comment string) error
+}
+
+func (c *GHCLIClient) CloseIssue(ctx context.Context, repo string, number int, comment string) error {
+	args := []string{"issue", "close", strconv.Itoa(number), "--repo", repo, "--reason", "completed"}
+	if strings.TrimSpace(comment) != "" {
+		args = append(args, "--comment", strings.TrimSpace(comment))
+	}
+	_, err := c.runGH(ctx, args...)
+	return err
+}
+
 func (c *GHCLIClient) GetPRState(ctx context.Context, repo string, number int) (string, bool, error) {
 	out, err := c.runGH(ctx, "pr", "view", strconv.Itoa(number), "--repo", repo, "--json", "state,mergedAt")
 	if err != nil {
@@ -1365,6 +1380,79 @@ func (e *Engine) ApproveIssueAIReady(ctx context.Context, repoName string, issue
 		})
 	}
 	return job, err
+}
+
+// CloseIssueWithDelivery closes a linked GitHub issue as completed, removes active workflow labels,
+// updates the local ProjectIssue cache and linked task/audit state, and logs a watchdog event.
+func (e *Engine) CloseIssueWithDelivery(ctx context.Context, repoName string, issueNumber int, actor, comment string) error {
+	repoName = strings.TrimSpace(repoName)
+	if repoName == "" || issueNumber <= 0 {
+		return nil
+	}
+	if strings.Contains(repoName, "/") && !strings.HasPrefix(repoName, "org/") {
+		if closer, ok := e.gh().(IssueCloser); ok {
+			if err := closer.CloseIssue(ctx, repoName, issueNumber, comment); err != nil {
+				return err
+			}
+		}
+		_ = e.gh().EditIssueLabels(ctx, repoName, issueNumber, nil, []string{LabelAIInProgress, LabelAIReady, LabelNeedsHuman})
+	}
+	if e.Store != nil {
+		if issues, err := e.Store.ListProjectIssues(ctx, repoName); err == nil {
+			for i := range issues {
+				if issues[i].GitHubNumber == issueNumber {
+					issues[i].State = "closed"
+					filtered := make([]string, 0, len(issues[i].Labels))
+					for _, l := range issues[i].Labels {
+						low := strings.ToLower(strings.TrimSpace(l))
+						if low == LabelAIInProgress || low == LabelAIReady || low == LabelNeedsHuman {
+							continue
+						}
+						filtered = append(filtered, l)
+					}
+					issues[i].Labels = filtered
+					_ = e.Store.UpsertProjectIssue(ctx, &issues[i])
+					break
+				}
+			}
+		}
+		if audits, err := e.Store.ListWorkstreamAudits(ctx, repoName); err == nil {
+			for i := range audits {
+				changed := false
+				for j := range audits[i].Findings {
+					if audits[i].Findings[j].GitHubIssueNumber == issueNumber {
+						audits[i].Findings[j].WorkflowState = "delivered"
+						changed = true
+					}
+				}
+				if changed {
+					_, _ = e.Store.UpsertWorkstreamAudit(ctx, audits[i])
+				}
+			}
+		}
+		_, _ = e.Store.RecordWatchdogEvent(ctx, store.WatchdogEvent{
+			Kind:     "factory_issue_closed",
+			Severity: "info",
+			Repo:     repoName,
+			Summary:  fmt.Sprintf("Closed %s#%d as completed via delivery review by %s", repoName, issueNumber, nonEmpty(actor, "operator")),
+		})
+	}
+	if e.Tasks != nil {
+		taskID := fmt.Sprintf("GH-%d", issueNumber)
+		if tk, err := e.Tasks.GetTask(ctx, taskID); err == nil && tk.Status != tasks.StatusDone {
+			_, _ = e.Tasks.Transition(ctx, tasks.Caller{
+				UID:     e.OwnerUID,
+				Login:   nonEmpty(actor, "operator"),
+				IsHuman: true,
+				IsAdmin: true,
+			}, taskID, tasks.TransitionReq{
+				Status:       tasks.StatusDone,
+				LabelsRemove: []string{LabelAIInProgress, LabelAIReady, LabelNeedsHuman},
+				Summary:      nonEmpty(comment, "Closed via delivery review"),
+			})
+		}
+	}
+	return nil
 }
 
 // ApproveAndMergePR executes human 1-tap approval & squash-merge for an escalated medium/high-risk PR.

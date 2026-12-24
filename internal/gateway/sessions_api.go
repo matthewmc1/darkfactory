@@ -60,9 +60,10 @@ func (s *Server) handleReviewAutomationSession(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var body struct {
-		Decision string `json:"decision"` // approved | delivered | changes_requested
-		Note     string `json:"note"`
-		MergePR  bool   `json:"merge_pr"`
+		Decision   string `json:"decision"` // approved | delivered | changes_requested
+		Note       string `json:"note"`
+		MergePR    bool   `json:"merge_pr"`
+		CloseIssue *bool  `json:"close_issue,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -123,6 +124,54 @@ func (s *Server) handleReviewAutomationSession(w http.ResponseWriter, r *http.Re
 		Detail:  strings.TrimSpace(body.Note),
 	})
 
+	// When marking a session delivered/approved with a linked GitHub issue (e.g. already-resolved / no-PR runs
+	// or finalized work), close the linked GitHub issue with the delivery note so GitHub stays in sync!
+	closedIssueNum := 0
+	issueNum := sess.IssueNumber
+	if issueNum <= 0 {
+		for _, art := range sess.DeliveryArtifacts {
+			if art.Kind == "issue" {
+				if idx := strings.LastIndex(art.Label, "#"); idx >= 0 {
+					if n, pErr := strconv.Atoi(strings.TrimSpace(art.Label[idx+1:])); pErr == nil && n > 0 {
+						issueNum = n
+						break
+					}
+				}
+			}
+		}
+	}
+	shouldCloseIssue := body.CloseIssue == nil || *body.CloseIssue
+	if shouldCloseIssue && (decision == "delivered" || decision == "approved") && issueNum > 0 &&
+		strings.Contains(sess.RepoName, "/") && !strings.HasPrefix(sess.RepoName, "org/") {
+		var commentParts []string
+		commentParts = append(commentParts, fmt.Sprintf("Marked delivered in darkfactory by `%s`.", actor))
+		if note := strings.TrimSpace(body.Note); note != "" {
+			commentParts = append(commentParts, note)
+		} else if ds := strings.TrimSpace(sess.DeliverySummary); ds != "" {
+			commentParts = append(commentParts, ds)
+		}
+		if cErr := s.factoryEngine(p).CloseIssueWithDelivery(
+			r.Context(),
+			sess.RepoName,
+			issueNum,
+			actor,
+			strings.Join(commentParts, "\n\n"),
+		); cErr != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{
+				"error": fmt.Sprintf("close linked GitHub issue %s#%d failed: %v", sess.RepoName, issueNum, cErr),
+			})
+			return
+		}
+		closedIssueNum = issueNum
+		sess.IssueNumber = issueNum
+		sess.Transcript = append(sess.Transcript, store.AutomationSessionEntry{
+			TS:      now,
+			Stage:   "delivery",
+			Actor:   actor,
+			Summary: fmt.Sprintf("Closed GitHub issue %s#%d as completed", sess.RepoName, issueNum),
+		})
+	}
+
 	saved, err := s.Store.UpsertAutomationSession(r.Context(), sess)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -133,12 +182,13 @@ func (s *Server) handleReviewAutomationSession(w http.ResponseWriter, r *http.Re
 		Actor:    actor,
 		Action:   "automation_session.reviewed",
 		TargetID: saved.ID,
-		Metadata: map[string]any{"decision": decision, "delivery_status": saved.DeliveryStatus},
+		Metadata: map[string]any{"decision": decision, "delivery_status": saved.DeliveryStatus, "closed_issue_number": closedIssueNum},
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"session": saved,
-		"status":  s.buildFactoryStatus(r.Context(), p),
+		"ok":                  true,
+		"session":             saved,
+		"closed_issue_number": closedIssueNum,
+		"status":              s.buildFactoryStatus(r.Context(), p),
 	})
 }
 

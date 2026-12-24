@@ -714,12 +714,19 @@ export const api = {
     ),
   reviewAutomationSession: (
     id: string,
-    payload: { decision: 'approved' | 'delivered' | 'changes_requested'; note?: string; merge_pr?: boolean },
+    payload: {
+      decision: 'approved' | 'delivered' | 'changes_requested';
+      note?: string;
+      merge_pr?: boolean;
+      close_issue?: boolean;
+    },
   ) =>
-    request<{ ok: boolean; session: AutomationSession; status: FactoryStatusResponse }>(
-      `/api/v1/factory/sessions/${encodeURIComponent(id)}/review`,
-      { method: 'POST', body: JSON.stringify(payload) },
-    ),
+    request<{
+      ok: boolean;
+      session: AutomationSession;
+      closed_issue_number?: number;
+      status: FactoryStatusResponse;
+    }>(`/api/v1/factory/sessions/${encodeURIComponent(id)}/review`, { method: 'POST', body: JSON.stringify(payload) }),
 
   // Periodic Pillar Audits (Performance, Security & Auth, Cost & Billing, Goals) & Goal-Gap Backlog Promotion
   runPillarAudits: (repo?: string, createBacklogTickets = false) =>

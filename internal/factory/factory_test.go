@@ -466,3 +466,116 @@ func TestTickReconcilesMergedPRsAndClosedGitHubIssues(t *testing.T) {
 		t.Fatalf("expected linked pending approval resolved on PR merge reconcile, got %+v", pendingAps)
 	}
 }
+
+type fakeIssueCloserGitHub struct {
+	*fakeGitHub
+	closed map[int]string
+}
+
+func (f *fakeIssueCloserGitHub) CloseIssue(_ context.Context, _ string, number int, comment string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed == nil {
+		f.closed = map[int]string{}
+	}
+	f.closed[number] = comment
+	return nil
+}
+
+func TestGHCLIClientCloseIssueAndEngineCloseIssueWithDelivery(t *testing.T) {
+	// 1. Verify GHCLIClient.CloseIssue invokes `gh issue close <n> --repo <repo> --reason completed --comment ...`.
+	var gotArgs []string
+	cli := &GHCLIClient{
+		execRunner: func(_ context.Context, args ...string) ([]byte, error) {
+			gotArgs = append([]string{}, args...)
+			return []byte("✓ Closed issue\n"), nil
+		},
+	}
+	if err := cli.CloseIssue(context.Background(), "hello-d-lee/substrate", 614, "Already merged in PR #615"); err != nil {
+		t.Fatalf("CloseIssue returned error: %v", err)
+	}
+	joined := strings.Join(gotArgs, " ")
+	for _, want := range []string{"issue close 614", "--repo hello-d-lee/substrate", "--reason completed", "--comment Already merged in PR #615"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %q in gh args %v", want, gotArgs)
+		}
+	}
+
+	// 2. Verify Engine.CloseIssueWithDelivery closes on GitHub, strips workflow labels, closes ProjectIssue,
+	// updates matching audit findings, and transitions linked GH-614 task to done.
+	st, err := store.Open(":memory:", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	taskEng := tasks.NewEngine(st, 0)
+
+	if err := st.UpsertRepo(ctx, &store.RegisteredRepo{Name: "hello-d-lee/substrate", LocalPath: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	repo, err := st.GetRepoByName(ctx, "hello-d-lee/substrate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertProjectIssue(ctx, &store.ProjectIssue{
+		RepoID:       repo.ID,
+		RepoName:     "hello-d-lee/substrate",
+		Source:       "github",
+		GitHubNumber: 614,
+		Title:        "Mochi Pals scrolling",
+		State:        "open",
+		Labels:       []string{LabelAIInProgress, LabelAIReady, "app:mochi"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertWorkstreamAudit(ctx, store.WorkstreamAudit{
+		RepoName: "hello-d-lee/substrate",
+		AppName:  "mochi",
+		Findings: []store.AuditFinding{
+			{ID: "f-614", Title: "Scrolling", GitHubIssueNumber: 614, WorkflowState: "in_progress"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := taskEng.CreateTask(ctx, tasks.Caller{UID: 1001, Login: "github-loop"}, tasks.CreateTaskReq{
+		ID:                "GH-614",
+		Repo:              "hello-d-lee/substrate",
+		Title:             "Mochi Pals scrolling",
+		GitHubIssueNumber: 614,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fgh := &fakeIssueCloserGitHub{
+		fakeGitHub: newFakeGitHub(),
+		closed:     map[int]string{},
+	}
+	fgh.issues = []GitHubIssue{
+		{Number: 614, Title: "Mochi Pals scrolling", State: "open", Labels: []string{LabelAIInProgress, LabelAIReady, "app:mochi"}},
+	}
+	eng := NewEngine(st, taskEng, nil, 1001)
+	eng.GitHub = fgh
+
+	if err := eng.CloseIssueWithDelivery(ctx, "hello-d-lee/substrate", 614, "matthew", "Fix already merged in PR #615"); err != nil {
+		t.Fatalf("CloseIssueWithDelivery failed: %v", err)
+	}
+	if got := fgh.closed[614]; !strings.Contains(got, "PR #615") {
+		t.Fatalf("expected GitHub CloseIssue called for #614, got %q", got)
+	}
+	if hasLabel(fgh.issues[0].Labels, LabelAIInProgress) || hasLabel(fgh.issues[0].Labels, LabelAIReady) || !hasLabel(fgh.issues[0].Labels, "app:mochi") {
+		t.Fatalf("expected workflow labels removed while keeping app:mochi, got %v", fgh.issues[0].Labels)
+	}
+	issues, err := st.ListProjectIssues(ctx, "hello-d-lee/substrate")
+	if err != nil || len(issues) != 1 || issues[0].State != "closed" || hasLabel(issues[0].Labels, LabelAIInProgress) {
+		t.Fatalf("expected local ProjectIssue closed with workflow labels stripped, got %+v err=%v", issues, err)
+	}
+	audits, err := st.ListWorkstreamAudits(ctx, "hello-d-lee/substrate")
+	if err != nil || len(audits) != 1 || audits[0].Findings[0].WorkflowState != "delivered" {
+		t.Fatalf("expected linked audit finding updated to delivered, got %+v err=%v", audits, err)
+	}
+	tk, err := taskEng.GetTask(ctx, "GH-614")
+	if err != nil || tk.Status != tasks.StatusDone {
+		t.Fatalf("expected linked GH-614 task transitioned to done, got %+v err=%v", tk, err)
+	}
+}
