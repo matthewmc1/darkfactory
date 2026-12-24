@@ -1,0 +1,158 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://darkfactory.exothermlabs.com/schemas/objective.v1.schema.json",
+  "title": "Open Product Objective Standard (objective.yaml v1)",
+  "description": "Declarative product objective, SLO guardrail, risk floor, distribution, pruning, and ADE handoff contract.",
+  "type": "object",
+  "required": ["version", "app", "mission", "north_star"],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "app": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-_]*$",
+      "description": "Stable lowercase product identifier matching apps/<app> in monorepos."
+    },
+    "display_name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "owner": {
+      "type": "string",
+      "minLength": 1
+    },
+    "stage": {
+      "type": "string",
+      "enum": ["pre_pmf", "growth", "scale"],
+      "default": "pre_pmf"
+    },
+    "mission": {
+      "type": "string",
+      "minLength": 10
+    },
+    "north_star": {
+      "type": "object",
+      "required": ["metric", "target"],
+      "properties": {
+        "metric": { "type": "string", "minLength": 1 },
+        "target": { "type": "number" },
+        "current": { "type": "number" },
+        "unit": { "type": "string" },
+        "direction": {
+          "type": "string",
+          "enum": ["higher_is_better", "lower_is_better"],
+          "default": "higher_is_better"
+        },
+        "source": {
+          "type": "string",
+          "enum": ["bigquery", "posthog", "gcp_monitoring", "prometheus", "manual"]
+        },
+        "query": { "type": "string" }
+      }
+    },
+    "kpis": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "label", "target"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "label": { "type": "string", "minLength": 1 },
+          "target": { "type": "number" },
+          "current": { "type": "number" },
+          "unit": { "type": "string" },
+          "direction": {
+            "type": "string",
+            "enum": ["higher_is_better", "lower_is_better"],
+            "default": "higher_is_better"
+          },
+          "workstream": {
+            "type": "string",
+            "enum": ["product", "platform", "sre", "growth"],
+            "default": "product"
+          },
+          "funnel_events": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    },
+    "slo_guardrails": {
+      "type": "object",
+      "properties": {
+        "error_rate_max_pct": { "type": "number", "minimum": 0 },
+        "p95_latency_ms": { "type": "integer", "minimum": 1 },
+        "uptime_min_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "monthly_spend_cap_usd": { "type": "number", "minimum": 0 },
+        "max_initial_js_kib": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "workstreams": {
+      "type": "array",
+      "items": { "type": "string", "enum": ["product", "platform", "sre", "growth"] }
+    },
+    "risk_overrides": {
+      "type": "object",
+      "properties": {
+        "auto_merge_daily_cap": { "type": "integer", "minimum": 0 },
+        "extra_sensitive_paths": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "observability": {
+      "type": "object",
+      "properties": {
+        "gcp_service": { "type": "string" },
+        "otel_service_name": { "type": "string" },
+        "posthog_project_tag": { "type": "string" },
+        "health_url": { "type": "string", "format": "uri" }
+      }
+    },
+    "distribution": {
+      "type": "object",
+      "properties": {
+        "audience_kind": {
+          "type": "string",
+          "enum": ["b2b_merchant", "b2c_consumer", "studio_storefront", "developer_tool"]
+        },
+        "primary_channels": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "demo_route": { "type": "string" },
+        "launch_video_url": { "type": "string" },
+        "playbook_path": { "type": "string" }
+      }
+    },
+    "pruning_policy": {
+      "type": "object",
+      "properties": {
+        "max_file_lines": { "type": "integer", "minimum": 100 },
+        "prune_unused_modules": { "type": "boolean" },
+        "prune_unused_deps": { "type": "boolean" },
+        "archive_ttl_days": { "type": "integer", "minimum": 1 },
+        "pre_pmf_max_routes": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "ade_context": {
+      "type": "object",
+      "properties": {
+        "workspace_name": { "type": "string" },
+        "open_files": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "preferred_harnesses": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "verification_command": { "type": "string" }
+      }
+    }
+  }
+}
