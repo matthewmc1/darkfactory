@@ -720,7 +720,7 @@ func resolveVerifyTimeout(isFullCheckAll bool) time.Duration {
 		}
 	}
 	if isFullCheckAll {
-		return 25 * time.Minute
+		return 35 * time.Minute
 	}
 	return 12 * time.Minute
 }

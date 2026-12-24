@@ -974,7 +974,7 @@ func (e *Engine) syncRepoIssues(ctx context.Context, cfg store.FactoryLoopConfig
 	existingJobs, _ := e.Store.ListWorkerJobs(ctx, "", 200)
 	activeJobByIssue := map[string]bool{}
 	for _, j := range existingJobs {
-		if j.GitHubIssueNumber > 0 && j.Status != "failed" {
+		if j.GitHubIssueNumber > 0 && j.Status != "failed" && j.Status != "cancelled" {
 			activeJobByIssue[fmt.Sprintf("%s#%d", j.RepoName, j.GitHubIssueNumber)] = true
 		}
 	}

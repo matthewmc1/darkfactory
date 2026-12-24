@@ -172,8 +172,8 @@ func TestWorkerRunnerLeaseSelfHealingRetryCommitAndCleanup(t *testing.T) {
 }
 
 func TestVerificationTimeoutAndFailureDiagnostics(t *testing.T) {
-	if got := resolveVerifyTimeout(true); got != 25*time.Minute {
-		t.Fatalf("expected 25m full-suite timeout, got %s", got)
+	if got := resolveVerifyTimeout(true); got != 35*time.Minute {
+		t.Fatalf("expected 35m full-suite timeout, got %s", got)
 	}
 	if got := resolveVerifyTimeout(false); got != 12*time.Minute {
 		t.Fatalf("expected 12m scoped timeout, got %s", got)
@@ -193,13 +193,13 @@ func TestVerificationTimeoutAndFailureDiagnostics(t *testing.T) {
 	}
 
 	te := &verifyTimeoutError{
-		Timeout:     25 * time.Minute,
+		Timeout:     35 * time.Minute,
 		Command:     "bash scripts/check-all.sh --changed",
 		ActiveCheck: name,
 		ActiveTail:  tail,
 	}
 	msg := formatVerificationFailure("PASS cost labels [13s]\n", te, 0, true)
-	if !strings.Contains(msg, "timed out after 25m0s") || !strings.Contains(msg, "infra script tests") || !strings.Contains(msg, "shared-services") {
+	if !strings.Contains(msg, "timed out after 35m0s") || !strings.Contains(msg, "infra script tests") || !strings.Contains(msg, "shared-services") {
 		t.Fatalf("expected rich timeout diagnostics, got:\n%s", msg)
 	}
 

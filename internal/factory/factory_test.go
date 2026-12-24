@@ -579,3 +579,41 @@ func TestGHCLIClientCloseIssueAndEngineCloseIssueWithDelivery(t *testing.T) {
 		t.Fatalf("expected linked GH-614 task transitioned to done, got %+v err=%v", tk, err)
 	}
 }
+
+func TestSyncRepoIssuesRequeuesAIReadyAfterCancelledJob(t *testing.T) {
+	st, err := store.Open(":memory:", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	taskEng := tasks.NewEngine(st, 0)
+	if err := st.UpsertRepo(ctx, &store.RegisteredRepo{Name: "acme/monorepo", LocalPath: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	// Seed a previously cancelled job for issue #598 (must NOT block re-queuing!).
+	oldJob, err := st.EnqueueWorkerJob(ctx, store.WorkerJob{
+		RepoName:          "acme/monorepo",
+		GitHubIssueNumber: 598,
+		Title:             "Dev costs: Prefect runs all day",
+		Status:            "queued",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CancelWorkerJob(ctx, oldJob.ID, "Cancelled earlier"); err != nil {
+		t.Fatal(err)
+	}
+
+	fgh := newFakeGitHub()
+	fgh.issues = []GitHubIssue{
+		{Number: 598, Title: "Dev costs: Prefect runs all day", State: "open", Labels: []string{LabelAIReady}},
+	}
+	eng := NewEngine(st, taskEng, nil, 1001)
+	eng.GitHub = fgh
+
+	rep := eng.Tick(ctx, "acme/monorepo")
+	if len(rep.AIReadyQueued) != 1 || !strings.HasPrefix(rep.AIReadyQueued[0], "acme/monorepo#598") {
+		t.Fatalf("expected ai-ready issue #598 queued despite prior cancelled job, got %+v", rep.AIReadyQueued)
+	}
+}
