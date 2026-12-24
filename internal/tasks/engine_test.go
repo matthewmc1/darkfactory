@@ -194,3 +194,43 @@ func TestAtomicClaimScopeLockDAGApprovalHoldFailoverAndMCP(t *testing.T) {
 		t.Fatalf("expected DF-2 and DF-3 ready after DF-1 done, got %d: %+v", len(readyTasks), readyTasks)
 	}
 }
+
+func TestComputeParallelWaveExcludesNeedsHumanTasks(t *testing.T) {
+	st, err := store.Open(":memory:", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := NewEngine(st, 0)
+	ctx := context.Background()
+	caller := Caller{UID: 1001, Login: "architect"}
+
+	if _, err := eng.CreateTask(ctx, caller, CreateTaskReq{
+		ID:         "DF-NH",
+		Repo:       "matthewmc1/darkfactory",
+		Title:      "Awaiting human triage",
+		Priority:   1,
+		Labels:     []string{"needs-human", "workstream:platform"},
+		ScopePaths: []string{"internal/broker/**"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.CreateTask(ctx, caller, CreateTaskReq{
+		ID:         "DF-OK",
+		Repo:       "matthewmc1/darkfactory",
+		Title:      "Approved autonomous task",
+		Priority:   1,
+		Labels:     []string{"ai-ready", "workstream:platform"},
+		ScopePaths: []string{"internal/worker/**"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	wave, err := eng.ComputeParallelWave(ctx, "matthewmc1/darkfactory", 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(wave) != 1 || wave[0].ID != "DF-OK" {
+		t.Fatalf("expected only DF-OK in parallel wave (excluding needs-human), got %+v", wave)
+	}
+}

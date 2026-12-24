@@ -432,6 +432,30 @@ func (b *LocalBroker) SupervisorTick(ctx context.Context) SupervisorReport {
 					sum := sha256.Sum256([]byte(snap))
 					snapHash := hex.EncodeToString(sum[:8])
 
+					// 5a-pre. Detect interactive terminal prompt blockers (e.g. repository trust modal).
+					lowSnap := strings.ToLower(snap)
+					if strings.Contains(lowSnap, "trust this repository?") || strings.Contains(lowSnap, "yes, i trust this repository") {
+						if !ss.seenRateSnap(run.ID, "trust_prompt_"+snapHash) {
+							run.State = "blocked_input"
+							_ = b.Store.UpdateRun(ctx, &run, "state_changed")
+							_ = appendTimelineTurn(run.WorktreePath, run.ID, harness.SemanticTurn{
+								TS:       store.NowUTC(),
+								Role:     "system",
+								Runner:   run.ActiveRunner,
+								ToolName: "interactive_prompt",
+								Summary:  "Session is waiting on an interactive repository trust confirmation in the terminal.",
+							})
+							_, _ = b.Store.RecordWatchdogEvent(ctx, store.WatchdogEvent{
+								Kind:     "blocked_input",
+								Severity: "warn",
+								RunID:    run.ID,
+								Repo:     run.Repo,
+								Summary:  fmt.Sprintf("Run %s is blocked on an interactive workspace trust prompt", run.ID),
+							})
+						}
+						continue
+					}
+
 					// 5a. Quota / Rate-limit detection -> unattended model failover.
 					if opsCfg.AutoFailoverOnQuota && b.Failover != nil {
 						if ad, ok := b.Adapters[run.ActiveRunner]; ok {
