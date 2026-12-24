@@ -657,6 +657,12 @@ func enrichedWorkerEnv() []string {
 	if !replaced {
 		out = append(out, "PATH="+newPath)
 	}
+	// On Homebrew macOS, `uv run --python 3.12` defaults to /opt/homebrew/bin/python3.12 and prepends
+	// /opt/homebrew/bin ahead of test-stub PATH entries (shadowing fake `gh` stubs in offline tests).
+	// Preferring uv-managed Python keeps /opt/homebrew/bin behind test-injected PATH prefixes.
+	if strings.TrimSpace(os.Getenv("UV_PYTHON_PREFERENCE")) == "" {
+		out = append(out, "UV_PYTHON_PREFERENCE=only-managed")
+	}
 	return out
 }
 
