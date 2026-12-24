@@ -814,6 +814,20 @@ export interface VerifyCheckItem {
   log_file?: string;
   size_bytes?: number;
   updated_at?: string;
+  failure_summary?: string;
+  failure_excerpt?: string;
+}
+
+export interface VerifyAttemptSummary {
+  attempt: number;
+  max_attempts?: number;
+  started_at?: string;
+  command?: string;
+  passed_count: number;
+  failed_count: number;
+  failed_checks?: string[];
+  failure_excerpt?: string;
+  agent_fix_note?: string;
 }
 
 export interface WorkerVerificationLive {
@@ -830,6 +844,7 @@ export interface WorkerVerificationLive {
   active_sub_cmd?: string;
   active_progress?: string;
   active_log_tail?: string;
+  prior_attempts?: VerifyAttemptSummary[];
   checks: VerifyCheckItem[];
   log_dir?: string;
 }

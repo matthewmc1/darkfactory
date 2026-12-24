@@ -25,30 +25,45 @@ type WorkerChangedFile struct {
 }
 
 type VerifyCheckItem struct {
-	Name        string `json:"name"`
-	Status      string `json:"status"` // running | pass | fail
-	DurationSec int    `json:"duration_sec,omitempty"`
-	LogFile     string `json:"log_file,omitempty"`
-	SizeBytes   int64  `json:"size_bytes,omitempty"`
-	UpdatedAt   string `json:"updated_at,omitempty"`
+	Name           string `json:"name"`
+	Status         string `json:"status"` // running | pass | fail
+	DurationSec    int    `json:"duration_sec,omitempty"`
+	LogFile        string `json:"log_file,omitempty"`
+	SizeBytes      int64  `json:"size_bytes,omitempty"`
+	UpdatedAt      string `json:"updated_at,omitempty"`
+	FailureSummary string `json:"failure_summary,omitempty"`
+	FailureExcerpt string `json:"failure_excerpt,omitempty"`
+}
+
+type VerifyAttemptSummary struct {
+	Attempt        int      `json:"attempt"`
+	MaxAttempts    int      `json:"max_attempts,omitempty"`
+	StartedAt      string   `json:"started_at,omitempty"`
+	Command        string   `json:"command,omitempty"`
+	PassedCount    int      `json:"passed_count"`
+	FailedCount    int      `json:"failed_count"`
+	FailedChecks   []string `json:"failed_checks,omitempty"`
+	FailureExcerpt string   `json:"failure_excerpt,omitempty"`
+	AgentFixNote   string   `json:"agent_fix_note,omitempty"`
 }
 
 type WorkerVerificationLive struct {
-	Command        string            `json:"command,omitempty"`
-	Attempt        int               `json:"attempt,omitempty"`
-	MaxAttempts    int               `json:"max_attempts,omitempty"`
-	StartedAt      string            `json:"started_at,omitempty"`
-	ElapsedSec     int               `json:"elapsed_sec"`
-	PassedCount    int               `json:"passed_count"`
-	FailedCount    int               `json:"failed_count"`
-	RunningCount   int               `json:"running_count"`
-	TotalSeen      int               `json:"total_seen"`
-	ActiveCheck    string            `json:"active_check,omitempty"`
-	ActiveSubCmd   string            `json:"active_sub_cmd,omitempty"`
-	ActiveProgress string            `json:"active_progress,omitempty"`
-	ActiveLogTail  string            `json:"active_log_tail,omitempty"`
-	Checks         []VerifyCheckItem `json:"checks"`
-	LogDir         string            `json:"log_dir,omitempty"`
+	Command        string                 `json:"command,omitempty"`
+	Attempt        int                    `json:"attempt,omitempty"`
+	MaxAttempts    int                    `json:"max_attempts,omitempty"`
+	StartedAt      string                 `json:"started_at,omitempty"`
+	ElapsedSec     int                    `json:"elapsed_sec"`
+	PassedCount    int                    `json:"passed_count"`
+	FailedCount    int                    `json:"failed_count"`
+	RunningCount   int                    `json:"running_count"`
+	TotalSeen      int                    `json:"total_seen"`
+	ActiveCheck    string                 `json:"active_check,omitempty"`
+	ActiveSubCmd   string                 `json:"active_sub_cmd,omitempty"`
+	ActiveProgress string                 `json:"active_progress,omitempty"`
+	ActiveLogTail  string                 `json:"active_log_tail,omitempty"`
+	PriorAttempts  []VerifyAttemptSummary `json:"prior_attempts,omitempty"`
+	Checks         []VerifyCheckItem      `json:"checks"`
+	LogDir         string                 `json:"log_dir,omitempty"`
 }
 
 type WorkerJobLiveResp struct {
@@ -267,7 +282,8 @@ type verifyMetaFile struct {
 }
 
 var (
-	verifyBannerRe   = regexp.MustCompile(`=== \[[^\]]+\] Verifying(?: attempt (\d+)/(\d+))? \(([^)]+)\) ===`)
+	verifyBannerRe   = regexp.MustCompile(`=== \[([^\]]+)\] Verifying(?: attempt (\d+)/(\d+))? \(([^)]+)\) ===`)
+	codingBannerRe   = regexp.MustCompile(`=== \[[^\]]+\] Running [^\n]+ ===`)
 	checkAllResultRe = regexp.MustCompile(`^(PASS|FAIL)\s+(.+?)\s+\[(\d+)s\]`)
 	goTestLineRe     = regexp.MustCompile(`^---\s+(PASS|FAIL):\s+(\S+)\s+\(([0-9.]+)s\)`)
 	goPkgLineRe      = regexp.MustCompile(`^(ok|FAIL)\s+(\S+)\s+([0-9.]+)s`)
@@ -357,18 +373,40 @@ func inspectLiveVerification(ctx context.Context, wsBase, jobID, wtPath, stage, 
 	if fullLogRaw != "" {
 		matches := verifyBannerRe.FindAllStringSubmatchIndex(fullLogRaw, -1)
 		if len(matches) > 0 {
+			// Parse all earlier verification attempts so the UI immediately explains why a build is on Attempt 2/3+.
+			if len(matches) > 1 {
+				for i := 0; i < len(matches)-1; i++ {
+					m := matches[i]
+					nextStart := matches[i+1][0]
+					seg := fullLogRaw[m[1]:nextStart]
+					v.PriorAttempts = append(v.PriorAttempts, summarizePriorAttempt(fullLogRaw, m, seg, i+1))
+				}
+			}
 			last := matches[len(matches)-1]
-			if last[2] >= 0 && last[3] >= 0 && v.Attempt == 0 {
-				v.Attempt, _ = strconv.Atoi(fullLogRaw[last[2]:last[3]])
+			if last[4] >= 0 && last[5] >= 0 && v.Attempt == 0 {
+				v.Attempt, _ = strconv.Atoi(fullLogRaw[last[4]:last[5]])
 			}
-			if last[4] >= 0 && last[5] >= 0 && v.MaxAttempts == 0 {
-				v.MaxAttempts, _ = strconv.Atoi(fullLogRaw[last[4]:last[5]])
+			if last[6] >= 0 && last[7] >= 0 && v.MaxAttempts == 0 {
+				v.MaxAttempts, _ = strconv.Atoi(fullLogRaw[last[6]:last[7]])
 			}
-			if last[6] >= 0 && last[7] >= 0 && v.Command == "" {
-				v.Command = strings.TrimSpace(fullLogRaw[last[6]:last[7]])
+			if last[8] >= 0 && last[9] >= 0 && v.Command == "" {
+				v.Command = strings.TrimSpace(fullLogRaw[last[8]:last[9]])
 			}
-			latestVerifySegment = fullLogRaw[last[1]:]
-			parseVerificationLines(latestVerifySegment, upsertCheck)
+			tailSeg := fullLogRaw[last[1]:]
+			// If the agent is currently coding a retry right after the last verify banner, surface that verify banner as a prior attempt!
+			if stage == "coding" {
+				if cIdx := codingBannerRe.FindStringIndex(tailSeg); cIdx != nil {
+					v.PriorAttempts = append(v.PriorAttempts, summarizePriorAttempt(fullLogRaw, last, tailSeg, len(matches)))
+					latestVerifySegment = ""
+				} else {
+					latestVerifySegment = tailSeg
+				}
+			} else {
+				latestVerifySegment = tailSeg
+			}
+			if latestVerifySegment != "" {
+				parseVerificationLines(latestVerifySegment, upsertCheck)
+			}
 		}
 	}
 
@@ -521,6 +559,11 @@ func inspectLiveVerification(ctx context.Context, wsBase, jobID, wtPath, stage, 
 				v.ActiveCheck = item.Name
 			}
 		case "fail":
+			if item.LogFile != "" && v.LogDir != "" {
+				sum, exc := extractCheckFailureDetails(filepath.Join(v.LogDir, item.LogFile))
+				item.FailureSummary = sum
+				item.FailureExcerpt = exc
+			}
 			failed = append(failed, item)
 		default:
 			passed = append(passed, item)
@@ -540,11 +583,201 @@ func inspectLiveVerification(ctx context.Context, wsBase, jobID, wtPath, stage, 
 	}
 	v.Checks = combined
 
-	// Only omit Verification when the job hasn't entered verification and has no verification artifacts.
-	if stage != "verifying" && v.TotalSeen == 0 && v.Command == "" && v.ActiveLogTail == "" {
+	// Only omit Verification when the job hasn't entered verification and has no verification artifacts or prior attempts.
+	if stage != "verifying" && v.TotalSeen == 0 && len(v.PriorAttempts) == 0 && v.Command == "" && v.ActiveLogTail == "" {
 		return nil
 	}
 	return v
+}
+
+func summarizePriorAttempt(fullLog string, bannerIdx []int, segment string, fallbackNum int) VerifyAttemptSummary {
+	att := VerifyAttemptSummary{Attempt: fallbackNum}
+	if bannerIdx[2] >= 0 && bannerIdx[3] >= 0 {
+		att.StartedAt = strings.TrimSpace(fullLog[bannerIdx[2]:bannerIdx[3]])
+	}
+	if bannerIdx[4] >= 0 && bannerIdx[5] >= 0 {
+		if n, err := strconv.Atoi(fullLog[bannerIdx[4]:bannerIdx[5]]); err == nil && n > 0 {
+			att.Attempt = n
+		}
+	}
+	if bannerIdx[6] >= 0 && bannerIdx[7] >= 0 {
+		att.MaxAttempts, _ = strconv.Atoi(fullLog[bannerIdx[6]:bannerIdx[7]])
+	}
+	if bannerIdx[8] >= 0 && bannerIdx[9] >= 0 {
+		att.Command = strings.TrimSpace(fullLog[bannerIdx[8]:bannerIdx[9]])
+	}
+
+	verifyPart := segment
+	codingPart := ""
+	if cIdx := codingBannerRe.FindStringIndex(segment); cIdx != nil {
+		verifyPart = segment[:cIdx[0]]
+		codingPart = strings.TrimSpace(segment[cIdx[1]:])
+	}
+
+	seenFailed := map[string]bool{}
+	var excerptLines []string
+	parseVerificationLines(verifyPart, func(it VerifyCheckItem) {
+		if it.Status == "fail" {
+			att.FailedCount++
+			if !seenFailed[it.Name] {
+				seenFailed[it.Name] = true
+				att.FailedChecks = append(att.FailedChecks, it.Name)
+			}
+		} else {
+			att.PassedCount++
+		}
+	})
+	for _, raw := range strings.Split(verifyPart, "\n") {
+		trim := strings.TrimSpace(raw)
+		if strings.HasPrefix(trim, "FAIL ") || strings.HasPrefix(trim, "--- FAIL:") ||
+			strings.HasPrefix(trim, "SUMMARY:") || strings.HasPrefix(trim, "failed:") ||
+			strings.Contains(trim, "FAILED:") || strings.Contains(trim, "Error:") {
+			excerptLines = append(excerptLines, trim)
+		}
+	}
+	if len(excerptLines) > 0 {
+		exc := strings.Join(excerptLines, "\n")
+		if len(exc) > 1200 {
+			exc = exc[:1200] + "\n..."
+		}
+		att.FailureExcerpt = exc
+	}
+	if codingPart != "" {
+		// Keep a compact 2-3 line summary of the agent's fix note before the next verification run.
+		var noteLines []string
+		for _, raw := range strings.Split(codingPart, "\n") {
+			t := strings.TrimSpace(raw)
+			if t == "" || strings.HasPrefix(t, "```") {
+				continue
+			}
+			noteLines = append(noteLines, t)
+		}
+		if len(noteLines) > 4 {
+			noteLines = noteLines[len(noteLines)-4:]
+		}
+		note := strings.Join(noteLines, " ")
+		if len(note) > 320 {
+			note = note[:317] + "..."
+		}
+		att.AgentFixNote = note
+	}
+	return att
+}
+
+// extractCheckFailureDetails scans a failed check's log file and returns:
+// 1) a concise 1-line summary of the exact failing sub-tests/errors, and
+// 2) a focused excerpt centered around the failure blocks (not just trailing passing output).
+func extractCheckFailureDetails(path string) (summary, excerpt string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", ""
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return "", ""
+	}
+	const maxRead int64 = 96 * 1024
+	if info.Size() > maxRead {
+		_, _ = f.Seek(info.Size()-maxRead, io.SeekStart)
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return "", ""
+	}
+	lines := strings.Split(string(raw), "\n")
+
+	var reasons []string
+	seenReason := map[string]bool{}
+	addReason := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || len(reasons) >= 3 {
+			return
+		}
+		if len(s) > 110 {
+			s = s[:107] + "..."
+		}
+		key := strings.ToLower(s)
+		if seenReason[key] {
+			return
+		}
+		seenReason[key] = true
+		reasons = append(reasons, s)
+	}
+
+	var failLineIdxs []int
+	for i, rawLine := range lines {
+		trim := strings.TrimSpace(rawLine)
+		if trim == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(trim, "FAILED:"):
+			addReason(trim)
+			failLineIdxs = append(failLineIdxs, i)
+		case strings.HasPrefix(trim, "FAILED ") && strings.Contains(trim, "::"):
+			addReason(trim)
+			failLineIdxs = append(failLineIdxs, i)
+		case strings.HasPrefix(trim, "--- FAIL:"):
+			addReason(trim)
+			failLineIdxs = append(failLineIdxs, i)
+		case strings.HasPrefix(trim, "FAIL  ") || strings.HasPrefix(trim, "FAIL\t"):
+			if len(failLineIdxs) < 12 {
+				failLineIdxs = append(failLineIdxs, i)
+			}
+		case strings.Contains(trim, "AssertionError") || strings.Contains(trim, "gh issue list failed:") ||
+			strings.Contains(trim, "command not found") || strings.Contains(trim, "label check FAILED"):
+			addReason(trim)
+			failLineIdxs = append(failLineIdxs, i)
+		}
+	}
+	if len(reasons) == 0 {
+		for _, idx := range failLineIdxs {
+			addReason(lines[idx])
+		}
+	}
+	summary = strings.Join(reasons, " · ")
+
+	if len(failLineIdxs) > 0 {
+		var blocks []string
+		used := map[int]bool{}
+		totalLen := 0
+		for _, idx := range failLineIdxs {
+			if totalLen >= 1800 {
+				break
+			}
+			start := idx - 2
+			if start < 0 {
+				start = 0
+			}
+			end := idx + 4
+			if end >= len(lines) {
+				end = len(lines) - 1
+			}
+			var chunk []string
+			for j := start; j <= end; j++ {
+				if used[j] {
+					continue
+				}
+				used[j] = true
+				chunk = append(chunk, lines[j])
+			}
+			if len(chunk) > 0 {
+				block := strings.TrimSpace(strings.Join(chunk, "\n"))
+				if block != "" {
+					blocks = append(blocks, block)
+					totalLen += len(block)
+				}
+			}
+		}
+		excerpt = strings.Join(blocks, "\n---\n")
+		if len(excerpt) > 2000 {
+			excerpt = excerpt[:1997] + "..."
+		}
+	} else {
+		excerpt = readFileTail(path, 1800)
+	}
+	return summary, excerpt
 }
 
 func parseVerificationLines(segment string, upsert func(VerifyCheckItem)) {

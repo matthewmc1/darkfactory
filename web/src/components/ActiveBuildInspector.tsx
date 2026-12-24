@@ -85,6 +85,8 @@ export function ActiveBuildCard({ job, objectives, readOnly, onRefresh, onNotice
   const [expanded, setExpanded] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
   const [showAllChecks, setShowAllChecks] = useState(false);
+  const [expandedFailLogs, setExpandedFailLogs] = useState<Record<string, boolean>>({});
+  const [expandedPriorAttempts, setExpandedPriorAttempts] = useState<Record<number, boolean>>({});
   const [live, setLive] = useState<WorkerJobLiveResp | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -173,6 +175,18 @@ export function ActiveBuildCard({ job, objectives, readOnly, onRefresh, onNotice
               <span className="inline-flex items-center gap-1 rounded bg-[#eef4ff] px-1.5 py-0.5 text-[10px] font-medium text-[#1d4ed8]">
                 <FileCode2 className="h-2.5 w-2.5" />
                 {live.changed_files.length} file{live.changed_files.length === 1 ? '' : 's'}
+              </span>
+            )}
+            {ver && ver.attempt && ver.attempt > 1 && (
+              <span
+                title={
+                  ver.prior_attempts?.[ver.prior_attempts.length - 1]?.failed_checks?.length
+                    ? `Retrying after: ${ver.prior_attempts[ver.prior_attempts.length - 1]!.failed_checks!.join(', ')}`
+                    : `Verification retry attempt ${ver.attempt}`
+                }
+                className="rounded bg-[#fef4e5] px-1.5 py-0.5 font-mono-code text-[10px] font-semibold text-[#9a5504]"
+              >
+                Attempt {ver.attempt}/{ver.max_attempts || 3}
               </span>
             )}
             {ver && ver.total_seen > 0 && (
@@ -369,6 +383,118 @@ export function ActiveBuildCard({ job, objectives, readOnly, onRefresh, onNotice
               {ver.command && (
                 <div className="mt-1.5 truncate font-mono-code text-[10px] text-[#8a877f]">
                   $ {ver.command}
+                </div>
+              )}
+
+              {/* Prior Failed Attempt(s) — immediately explains WHY a run is on Attempt 2/3 or 3/3 */}
+              {ver.prior_attempts && ver.prior_attempts.length > 0 && (
+                <div className="mt-2.5 space-y-1.5">
+                  {ver.prior_attempts.map((pa) => {
+                    const isOpen = Boolean(expandedPriorAttempts[pa.attempt]);
+                    const failedList = pa.failed_checks?.join(', ') || 'verification check failed';
+                    return (
+                      <div key={pa.attempt} className="rounded-lg border border-[#f5d0a9] bg-[#fef4e5]/60 p-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <div className="min-w-0 flex-1 text-[#9a5504]">
+                            <span className="font-semibold">
+                              Why retrying (Attempt {pa.attempt}
+                              {pa.max_attempts ? `/${pa.max_attempts}` : ''}):
+                            </span>{' '}
+                            <span>
+                              {pa.passed_count} passed, {pa.failed_count || (pa.failed_checks?.length ?? 1)} failed —{' '}
+                            </span>
+                            <span className="font-mono-code text-[10px] font-semibold text-[#111110]">
+                              {failedList}
+                            </span>
+                          </div>
+                          {(pa.failure_excerpt || pa.agent_fix_note) && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedPriorAttempts((prev) => ({ ...prev, [pa.attempt]: !prev[pa.attempt] }))
+                              }
+                              className="shrink-0 text-[10px] font-semibold text-[#9a5504] underline decoration-[#f5d0a9] underline-offset-2 hover:text-[#111110]"
+                            >
+                              {isOpen ? 'Hide details' : 'View failure & fix'}
+                            </button>
+                          )}
+                        </div>
+                        {pa.agent_fix_note && !isOpen && (
+                          <p className="mt-1 line-clamp-1 text-[10px] text-[#57554e]">
+                            <span className="font-semibold text-[#111110]">Agent fix: </span>
+                            {pa.agent_fix_note}
+                          </p>
+                        )}
+                        {isOpen && (
+                          <div className="mt-2 space-y-1.5">
+                            {pa.agent_fix_note && (
+                              <div className="rounded-md border border-[#efede7] bg-white px-2.5 py-1.5 text-[10px] text-[#57554e]">
+                                <span className="font-semibold text-[#111110]">Agent fix attempt: </span>
+                                {pa.agent_fix_note}
+                              </div>
+                            )}
+                            {pa.failure_excerpt && (
+                              <pre className="max-h-36 overflow-auto whitespace-pre-wrap break-words rounded-md bg-[#161614] p-2 font-mono-code text-[10px] leading-relaxed text-[#f4f3ee]">
+                                {pa.failure_excerpt}
+                              </pre>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Inline Failed Checks Callout — surfaces exact failing sub-tests & focused failure log immediately */}
+              {ver.checks.some((c) => c.status === 'fail') && (
+                <div className="mt-2.5 space-y-1.5">
+                  {ver.checks
+                    .filter((c) => c.status === 'fail')
+                    .map((fc, fIdx) => {
+                      const fKey = `${fc.name}-${fIdx}`;
+                      const logOpen = Boolean(expandedFailLogs[fKey]);
+                      return (
+                        <div key={fKey} className="rounded-lg border border-[#f4b4ae] bg-[#fdeceb]/70 p-2.5">
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                <span className="rounded bg-[#b42318] px-1.5 py-0.5 text-[9px] font-bold uppercase text-white">
+                                  Failed Check
+                                </span>
+                                <span className="font-semibold text-[#111110]">{fc.name}</span>
+                                {fc.duration_sec !== undefined && fc.duration_sec > 0 && (
+                                  <span className="font-mono-code text-[10px] text-[#8a877f]">
+                                    {formatDuration(fc.duration_sec)}
+                                  </span>
+                                )}
+                              </div>
+                              {fc.failure_summary && (
+                                <p className="mt-1 font-mono-code text-[10px] leading-relaxed text-[#b42318]">
+                                  {fc.failure_summary}
+                                </p>
+                              )}
+                            </div>
+                            {fc.failure_excerpt && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedFailLogs((prev) => ({ ...prev, [fKey]: !prev[fKey] }))
+                                }
+                                className="shrink-0 rounded-md border border-[#f4b4ae] bg-white px-2 py-0.5 text-[10px] font-semibold text-[#b42318] hover:bg-[#fdeceb]"
+                              >
+                                {logOpen ? 'Hide Failure Log' : 'Show Failure Log'}
+                              </button>
+                            )}
+                          </div>
+                          {logOpen && fc.failure_excerpt && (
+                            <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-md bg-[#161614] p-2.5 font-mono-code text-[10px] leading-relaxed text-[#f4f3ee]">
+                              {fc.failure_excerpt}
+                            </pre>
+                          )}
+                        </div>
+                      );
+                    })}
                 </div>
               )}
 
