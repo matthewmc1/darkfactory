@@ -617,3 +617,92 @@ func TestSyncRepoIssuesRequeuesAIReadyAfterCancelledJob(t *testing.T) {
 		t.Fatalf("expected ai-ready issue #598 queued despite prior cancelled job, got %+v", rep.AIReadyQueued)
 	}
 }
+
+func TestTickSyncsCIStatusEvenWhenReviewCappedAndRefreshPRChecks(t *testing.T) {
+	// 1. Verify parseRollupChecks extracts per-check details and computes aggregate status accurately.
+	stFail, checksFail := parseRollupChecks([]rawRollupCheck{
+		{Name: "services", WorkflowName: "pr-checks", Status: "COMPLETED", Conclusion: "FAILURE", DetailsURL: "https://github.com/acme/repo/actions/runs/1/job/1"},
+		{Name: "infra", WorkflowName: "pr-checks", Status: "COMPLETED", Conclusion: "SUCCESS"},
+		{Name: "pins", WorkflowName: "pr-checks", Status: "COMPLETED", Conclusion: "SKIPPED"},
+	})
+	if stFail != "failing" || len(checksFail) != 3 || checksFail[0].Name != "services" || checksFail[0].Conclusion != "failure" {
+		t.Fatalf("unexpected failing rollup parse: status=%q checks=%+v", stFail, checksFail)
+	}
+	stPass, checksPass := parseRollupChecks([]rawRollupCheck{
+		{Name: "services", WorkflowName: "pr-checks", Status: "COMPLETED", Conclusion: "SUCCESS"},
+		{Name: "pins", WorkflowName: "pr-checks", Status: "COMPLETED", Conclusion: "SKIPPED"},
+	})
+	if stPass != "passing" || len(checksPass) != 2 {
+		t.Fatalf("unexpected passing rollup parse: status=%q checks=%+v", stPass, checksPass)
+	}
+
+	// 2. Verify Tick Pass 1 updates CIStatus/CIChecks/FilesChanged even on PR #3 when maxFreshReviewsPerRepo=2 caps LLM reviews.
+	st, err := store.Open(":memory:", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	taskEng := tasks.NewEngine(st, 0)
+	if err := st.UpsertRepo(ctx, &store.RegisteredRepo{Name: "acme/substrate", LocalPath: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	// Seed PR #623 previously stored as failing on old SHA with 34 files.
+	seeded623, err := st.UpsertPRReview(ctx, store.PRReview{
+		RepoName:     "acme/substrate",
+		PRNumber:     623,
+		Title:        "AstraSign daily store",
+		HeadSHA:      "oldsha111",
+		FilesChanged: 34,
+		LinesChanged: 884,
+		CIStatus:     "failing",
+		AIVerdict:    "needs_human",
+		State:        "escalated_human",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fgh := newFakeGitHub()
+	fgh.prs = []GitHubPR{
+		{Number: 625, Title: "PR 1", HeadSHA: "sha625", FilesChanged: 1, LinesChanged: 5, TouchedPaths: []string{"README.md"}, CIStatus: "passing"},
+		{Number: 626, Title: "PR 2", HeadSHA: "sha626", FilesChanged: 1, LinesChanged: 5, TouchedPaths: []string{"README.md"}, CIStatus: "passing"},
+		{
+			Number:       623,
+			Title:        "AstraSign daily store",
+			HeadSHA:      "newsha222",
+			FilesChanged: 35,
+			LinesChanged: 911,
+			TouchedPaths: []string{"services/game/src/store/postgres.ts"},
+			CIStatus:     "passing",
+			CIChecks: []store.PRCheckItem{
+				{Name: "services", Workflow: "pr-checks", Status: "completed", Conclusion: "success"},
+				{Name: "all-checks", Workflow: "pr-checks", Status: "completed", Conclusion: "success"},
+			},
+		},
+	}
+	eng := NewEngine(st, taskEng, nil, 1001)
+	eng.GitHub = fgh
+	eng.Reviewer = &fakeAdversarialReviewer{}
+
+	_ = eng.Tick(ctx, "acme/substrate")
+	got623, err := st.GetPRReviewByNumber(ctx, "acme/substrate", 623)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got623.CIStatus != "passing" || got623.FilesChanged != 35 || got623.LinesChanged != 911 || len(got623.CIChecks) != 2 {
+		t.Fatalf("expected PR #623 CIStatus/CIChecks/diff stats refreshed despite review cap, got %+v", got623)
+	}
+	if got623.HeadSHA != "oldsha111" {
+		t.Fatalf("expected capped PR #623 to keep old HeadSHA so next tick still triggers fresh LLM review, got %q", got623.HeadSHA)
+	}
+
+	// 3. Verify RefreshPRChecks updates HeadSHA + CIChecks immediately without invoking an LLM review.
+	refreshed, err := eng.RefreshPRChecks(ctx, seeded623.ID)
+	if err != nil {
+		t.Fatalf("RefreshPRChecks failed: %v", err)
+	}
+	if refreshed.CIStatus != "passing" || refreshed.HeadSHA != "newsha222" || len(refreshed.CIChecks) != 2 {
+		t.Fatalf("unexpected RefreshPRChecks result: %+v", refreshed)
+	}
+}

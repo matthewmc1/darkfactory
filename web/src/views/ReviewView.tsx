@@ -31,8 +31,61 @@ import type {
   FactoryProject,
   FactoryStatusResponse,
   OrcaRuntimeStatus,
+  PRCheckItem,
   PRReview,
 } from '../types';
+
+const isFailingCheck = (c: PRCheckItem) => {
+  const conc = (c.conclusion || '').toLowerCase();
+  return conc === 'failure' || conc === 'timed_out' || conc === 'cancelled' || conc === 'action_required' || conc === 'error';
+};
+
+const isPendingCheck = (c: PRCheckItem) => {
+  const st = (c.status || '').toLowerCase();
+  const conc = (c.conclusion || '').toLowerCase();
+  return !isFailingCheck(c) && ((st !== '' && st !== 'completed') || conc === '' || conc === 'pending');
+};
+
+const isSkippedCheck = (c: PRCheckItem) => {
+  const conc = (c.conclusion || '').toLowerCase();
+  return conc === 'skipped' || conc === 'neutral';
+};
+
+const formatSyncAge = (iso?: string): string => {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return 'just now';
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 48) return `${hrs}h ago`;
+  return `${Math.floor(hrs / 24)}d ago`;
+};
+
+const summarizePRChecks = (pr: PRReview) => {
+  const checks = pr.ci_checks ?? [];
+  const failing = checks.filter(isFailingCheck);
+  const pending = checks.filter(isPendingCheck);
+  const skipped = checks.filter(isSkippedCheck);
+  const passed = checks.filter((c) => !isFailingCheck(c) && !isPendingCheck(c) && !isSkippedCheck(c));
+
+  let pillLabel = `Checks: ${pr.ci_status}`;
+  if (checks.length > 0) {
+    if (failing.length > 0) {
+      pillLabel = `Checks: ${failing.length} failed · ${passed.length} passed`;
+    } else if (pending.length > 0) {
+      pillLabel = `Checks: ${pending.length} running · ${passed.length} passed`;
+    } else if (skipped.length > 0) {
+      pillLabel = `Checks: ${passed.length} passed · ${skipped.length} skipped`;
+    } else {
+      pillLabel = `Checks: ${passed.length} passed`;
+    }
+  }
+  const ordered = [...failing, ...pending, ...passed, ...skipped];
+  return { checks, failing, pending, passed, skipped, pillLabel, ordered };
+};
 
 interface Props {
   factory: FactoryStatusResponse | null;
@@ -63,6 +116,7 @@ export function ReviewView({ factory, orca, approvals, projects, readOnly, onRef
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [expandedDiff, setExpandedDiff] = useState<Record<string, { diff: string; loading?: boolean; error?: string }>>({});
+  const [expandedChecks, setExpandedChecks] = useState<Record<string, boolean>>({});
   const [expandedNotes, setExpandedNotes] = useState<Record<string, boolean>>({});
   const [showDeps, setShowDeps] = useState(false);
 
@@ -185,6 +239,10 @@ export function ReviewView({ factory, orca, approvals, projects, readOnly, onRef
     const productName = productDisplayName(prApp, objectives, pr.repo_name);
     const inOrca = hasOrcaPR(pr.pr_number);
     const fullOpen = Boolean(expandedNotes[pr.id]);
+    const checksOpen = Boolean(expandedChecks[pr.id]);
+    const ci = summarizePRChecks(pr);
+    const shortSha = pr.head_sha ? pr.head_sha.slice(0, 7) : '';
+    const syncedAge = formatSyncAge(pr.updated_at);
     const shortText = tldrSummary(pr.review_summary, 155);
     const hasMoreText = (pr.review_summary || '').trim().length > shortText.length + 10;
 
@@ -199,17 +257,21 @@ export function ReviewView({ factory, orca, approvals, projects, readOnly, onRef
               <span className={`whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${riskPill(pr.effective_risk)}`}>
                 {pr.effective_risk} risk
               </span>
-              <span
-                className={`whitespace-nowrap rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+              <button
+                type="button"
+                onClick={() => setExpandedChecks((prev) => ({ ...prev, [pr.id]: !prev[pr.id] }))}
+                title="Click to inspect individual GitHub check runs and sync live CI status"
+                className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[10px] font-medium transition hover:opacity-85 ${
                   pr.ci_status === 'passing'
                     ? 'bg-[#e7f4ee] text-[#0e6b44]'
                     : pr.ci_status === 'failing'
                       ? 'bg-[#fdeceb] text-[#b42318]'
-                      : 'bg-[#f4f3ee] text-[#57554e]'
+                      : 'bg-[#fef4e5] text-[#9a5504]'
                 }`}
               >
-                Checks: {pr.ci_status}
-              </span>
+                {ci.pillLabel}
+                {checksOpen ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+              </button>
               <span className="font-mono-code text-[11px] text-[#8a877f]">#{pr.pr_number}</span>
               {inOrca && (
                 <span className="whitespace-nowrap rounded bg-[#e7f4ee] px-1.5 py-0.5 text-[10px] font-medium text-[#0e6b44]">
@@ -226,6 +288,62 @@ export function ReviewView({ factory, orca, approvals, projects, readOnly, onRef
                 </a>
               )}
             </div>
+
+            {pr.ci_status === 'failing' && (
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#f6c5c2] bg-[#fdeceb]/70 px-2.5 py-1.5 text-[11px] text-[#b42318]">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <XCircle className="h-3.5 w-3.5 shrink-0" />
+                  {ci.failing.length > 0 ? (
+                    <>
+                      <span className="font-semibold">Failing:</span>
+                      {ci.failing.map((chk, idx) =>
+                        chk.details_url ? (
+                          <a
+                            key={`${chk.name}-${idx}`}
+                            href={chk.details_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-0.5 rounded bg-white/80 px-1.5 py-0.5 font-mono-code text-[10px] font-medium text-[#b42318] underline decoration-[#f6c5c2] hover:bg-white"
+                          >
+                            {chk.workflow ? `${chk.workflow} / ${chk.name}` : chk.name}
+                            <ExternalLink className="h-2.5 w-2.5" />
+                          </a>
+                        ) : (
+                          <span
+                            key={`${chk.name}-${idx}`}
+                            className="rounded bg-white/80 px-1.5 py-0.5 font-mono-code text-[10px] font-medium text-[#b42318]"
+                          >
+                            {chk.workflow ? `${chk.workflow} / ${chk.name}` : chk.name}
+                          </span>
+                        ),
+                      )}
+                    </>
+                  ) : (
+                    <span>
+                      Cached failing CI snapshot
+                      {shortSha ? ` on ${shortSha}` : ''}
+                      {syncedAge ? ` (${syncedAge})` : ''} — sync live GitHub checks to verify if re-runs passed.
+                    </span>
+                  )}
+                </div>
+                {!readOnly && (
+                  <button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() =>
+                      void runAction(`sync-ci-${pr.id}`, async () => {
+                        const res = await api.refreshPRChecks(pr.id);
+                        return `Synced GitHub checks for PR #${pr.pr_number}: ${res.pr_review.ci_status} (${res.pr_review.files_changed} files).`;
+                      })
+                    }
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#f6c5c2] bg-white px-2 py-0.5 text-[10px] font-semibold text-[#b42318] hover:border-[#b42318] disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-2.5 w-2.5 ${busy === `sync-ci-${pr.id}` ? 'animate-spin' : ''}`} />
+                    {busy === `sync-ci-${pr.id}` ? 'Syncing…' : 'Sync CI'}
+                  </button>
+                )}
+              </div>
+            )}
 
             {shortText && (
               <p className="mt-1.5 text-xs leading-relaxed text-[#57554e]">
@@ -256,6 +374,22 @@ export function ReviewView({ factory, orca, approvals, projects, readOnly, onRef
                   type="button"
                   disabled={busy !== null}
                   onClick={() =>
+                    void runAction(`sync-ci-${pr.id}`, async () => {
+                      const res = await api.refreshPRChecks(pr.id);
+                      return `Synced GitHub checks for PR #${pr.pr_number}: ${res.pr_review.ci_status} (${res.pr_review.files_changed} files).`;
+                    })
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#e5e3dc] bg-white px-2.5 py-1 text-[11px] font-medium text-[#57554e] hover:border-[#111110] hover:text-[#111110] disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${busy === `sync-ci-${pr.id}` ? 'animate-spin' : ''}`} />
+                  {busy === `sync-ci-${pr.id}` ? 'Syncing…' : 'Sync CI'}
+                </button>
+              )}
+              {!readOnly && (
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() =>
                     void handoffToOrca(`orca-pr-${pr.id}`, {
                       kind: 'pr',
                       id: pr.id,
@@ -272,6 +406,8 @@ export function ReviewView({ factory, orca, approvals, projects, readOnly, onRef
               )}
               <span className="text-[11px] text-[#8a877f]">
                 {pr.files_changed} file{pr.files_changed === 1 ? '' : 's'} · {pr.lines_changed} lines
+                {shortSha ? ` · ${shortSha}` : ''}
+                {syncedAge ? ` · synced ${syncedAge}` : ''}
               </span>
             </div>
           </div>
@@ -309,6 +445,97 @@ export function ReviewView({ factory, orca, approvals, projects, readOnly, onRef
             </div>
           )}
         </div>
+
+        {checksOpen && (
+          <div className="mt-3 rounded-xl border border-[#e5e3dc] bg-[#faf9f6] p-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e5e3dc] pb-2">
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#57554e]">
+                <span className="font-semibold text-[#111110]">GitHub Checks</span>
+                {shortSha && <span className="rounded bg-white px-1.5 py-0.5 font-mono-code text-[10px] ring-1 ring-[#e5e3dc]">{shortSha}</span>}
+                {syncedAge && <span>Synced {syncedAge}</span>}
+              </div>
+              <div className="flex items-center gap-2">
+                {!readOnly && (
+                  <button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() =>
+                      void runAction(`sync-ci-${pr.id}`, async () => {
+                        const res = await api.refreshPRChecks(pr.id);
+                        return `Synced GitHub checks for PR #${pr.pr_number}: ${res.pr_review.ci_status} (${res.pr_review.files_changed} files).`;
+                      })
+                    }
+                    className="inline-flex items-center gap-1 rounded-md border border-[#e5e3dc] bg-white px-2 py-0.5 text-[10px] font-medium text-[#111110] hover:border-[#111110] disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-2.5 w-2.5 ${busy === `sync-ci-${pr.id}` ? 'animate-spin' : ''}`} />
+                    Sync from GitHub
+                  </button>
+                )}
+                {pr.pr_url && (
+                  <a
+                    href={`${pr.pr_url}/checks`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-0.5 text-[10px] font-medium text-[#57554e] underline decoration-[#d4d1c7] hover:text-[#111110]"
+                  >
+                    All checks on GitHub
+                    <ExternalLink className="h-2.5 w-2.5" />
+                  </a>
+                )}
+              </div>
+            </div>
+            {ci.ordered.length === 0 ? (
+              <p className="mt-2 text-[11px] text-[#57554e]">
+                No individual check runs cached yet for this PR. Click <strong>Sync from GitHub</strong> to pull live GitHub Actions check details.
+              </p>
+            ) : (
+              <div className="mt-2 grid gap-1.5 sm:grid-cols-2">
+                {ci.ordered.map((chk, idx) => {
+                  const fail = isFailingCheck(chk);
+                  const pend = isPendingCheck(chk);
+                  const skip = isSkippedCheck(chk);
+                  return (
+                    <div
+                      key={`${chk.name}-${idx}`}
+                      className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                        fail
+                          ? 'border-[#f6c5c2] bg-[#fdeceb]/70 text-[#b42318]'
+                          : pend
+                            ? 'border-[#f4d7aa] bg-[#fef4e5]/70 text-[#9a5504]'
+                            : skip
+                              ? 'border-[#efede7] bg-white/60 text-[#8a877f]'
+                              : 'border-[#d6eee2] bg-white text-[#111110]'
+                      }`}
+                    >
+                      <div className="min-w-0 truncate">
+                        <span className="font-medium">{chk.name}</span>
+                        {chk.workflow && (
+                          <span className="ml-1.5 font-mono-code text-[10px] opacity-70">{chk.workflow}</span>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <span className="text-[10px] font-semibold uppercase">
+                          {chk.conclusion || chk.status || 'pending'}
+                        </span>
+                        {chk.details_url && (
+                          <a
+                            href={chk.details_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="opacity-70 hover:opacity-100"
+                            title="Open check log on GitHub"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
 
         {expandedDiff[pr.id] && (
           <div className="mt-3 overflow-x-auto rounded-xl border border-[#e5e3dc] bg-[#161614] p-3 font-mono-code text-[11px] leading-relaxed text-[#f4f3ee]">

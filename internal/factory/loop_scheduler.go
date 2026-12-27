@@ -123,7 +123,7 @@ func (e *Engine) StartLoop(ctx context.Context) {
 					continue
 				}
 
-				tCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+				tCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 				rep := e.Tick(tCtx, "")
 				cancel()
 				e.recordTickReport(rep)
