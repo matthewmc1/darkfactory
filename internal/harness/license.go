@@ -395,12 +395,22 @@ func fileOrDirExists(p string) bool {
 }
 
 func runQuickCmd(parent context.Context, bin string, args ...string) string {
-	ctx, cancel := context.WithTimeout(parent, 2500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.WaitDelay = 500 * time.Millisecond
+	cmd.WaitDelay = 1 * time.Second
 	out, _ := cmd.Output()
-	return strings.TrimSpace(string(out))
+	trimmed := strings.TrimSpace(string(out))
+	if trimmed != "" || parent.Err() != nil {
+		return trimmed
+	}
+	// Single quick retry in case the host was under heavy test/build CPU contention.
+	ctx2, cancel2 := context.WithTimeout(parent, 6*time.Second)
+	defer cancel2()
+	cmd2 := exec.CommandContext(ctx2, bin, args...)
+	cmd2.WaitDelay = 1 * time.Second
+	out2, _ := cmd2.Output()
+	return strings.TrimSpace(string(out2))
 }
 
 func firstLine(s string) string {

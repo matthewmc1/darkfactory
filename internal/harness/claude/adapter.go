@@ -47,7 +47,10 @@ func (a *Adapter) BuildLaunchCmd(spec harness.LaunchSpec) []string {
 	if model != "" {
 		args = append(args, "--model", model)
 	}
-	args = append(args, "--permission-mode", "acceptEdits")
+	// Run in documented non-interactive print mode (`-p --verbose`) inside darkfactory's isolated
+	// worktree of an engineer-registered repository so autonomous tmux/herdr runs stream progress
+	// cleanly instead of blocking indefinitely on the interactive TUI workspace-trust dialog.
+	args = append(args, "-p", "--verbose", "--permission-mode", "acceptEdits")
 	mcpPath := filepath.Join(spec.WorktreePath, ".darkfactory", "state", spec.RunID, "mcp.json")
 	if _, err := os.Stat(mcpPath); err == nil {
 		args = append(args, "--mcp-config", mcpPath)

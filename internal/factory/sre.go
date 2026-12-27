@@ -172,6 +172,7 @@ func (e *Engine) TriageIncident(ctx context.Context, incidentID string, createGi
 
 	updated, err := e.Store.UpdateSREIncident(ctx, inc)
 	if err == nil {
+		e.RecordSRETriageSession(ctx, updated)
 		_, _ = e.Store.RecordWatchdogEvent(ctx, store.WatchdogEvent{
 			Kind:     "sre_incident_triaged",
 			Severity: "critical",

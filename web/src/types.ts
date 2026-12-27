@@ -647,6 +647,10 @@ export interface FactoryPipelineFunnel {
   auto_merged_today: number;
   auto_merged_total: number;
   open_incidents: number;
+  sessions_awaiting_review?: number;
+  sessions_delivered?: number;
+  jira_needs_human?: number;
+  jira_ai_ready?: number;
 }
 
 export interface AppKPI {
@@ -798,10 +802,83 @@ export interface WorkerJob {
   updated_at: string;
 }
 
+export interface WorkerChangedFile {
+  status: string;
+  path: string;
+}
+
+export interface VerifyCheckItem {
+  name: string;
+  status: 'running' | 'pass' | 'fail' | string;
+  duration_sec?: number;
+  log_file?: string;
+  size_bytes?: number;
+  updated_at?: string;
+  failure_summary?: string;
+  failure_excerpt?: string;
+}
+
+export interface VerifyAttemptSummary {
+  attempt: number;
+  max_attempts?: number;
+  started_at?: string;
+  command?: string;
+  passed_count: number;
+  failed_count: number;
+  failed_checks?: string[];
+  failure_excerpt?: string;
+  agent_fix_note?: string;
+}
+
+export interface WorkerVerificationLive {
+  command?: string;
+  attempt?: number;
+  max_attempts?: number;
+  started_at?: string;
+  elapsed_sec: number;
+  passed_count: number;
+  failed_count: number;
+  running_count: number;
+  total_seen: number;
+  active_check?: string;
+  active_sub_cmd?: string;
+  active_progress?: string;
+  active_log_tail?: string;
+  prior_attempts?: VerifyAttemptSummary[];
+  checks: VerifyCheckItem[];
+  log_dir?: string;
+}
+
+export interface WorkerJobLiveResp {
+  job: WorkerJob;
+  session?: AutomationSession;
+  stage: 'queued' | 'worktree' | 'coding' | 'verifying' | 'opening_pr' | 'completed' | 'failed' | 'cancelled' | string;
+  elapsed_sec: number;
+  worktree_path?: string;
+  branch?: string;
+  runner?: string;
+  changed_files: WorkerChangedFile[];
+  diff_stat?: string;
+  live_diff?: string;
+  live_log_tail?: string;
+  verification?: WorkerVerificationLive;
+  captured_at: string;
+}
+
 export interface PlannedTicketProposal {
   repo_name: string;
   app_name: string;
   workstream: string;
+  category?: 'growth_marketing' | 'product_improve' | 'product_prune' | 'engineering_ops' | string;
+  evolution_action?: 'distribute' | 'add' | 'improve' | 'simplify' | 'remove' | string;
+  execution_mode?: 'autonomous' | 'co_pilot' | string;
+  evidence?: string;
+  phase?: string;
+  pattern_kind?: string;
+  trend_label?: string;
+  value_hypothesis?: string;
+  funnel_events?: string[];
+  action_steps?: string[];
   title: string;
   body_markdown: string;
   expected_impact: string;
@@ -811,6 +888,98 @@ export interface PlannedTicketProposal {
   github_number?: number;
   github_url?: string;
   created: boolean;
+}
+
+export interface ProductToolAudit {
+  framework: string;
+  audience_kind: string;
+  route_count: number;
+  component_count: number;
+  source_file_count: number;
+  test_file_count: number;
+  has_demo_or_video: boolean;
+  has_growth_playbook: boolean;
+  has_social_meta: boolean;
+  has_sitemap_or_robots: boolean;
+  known_gaps?: string[];
+  unused_modules?: string[];
+  unused_dependencies?: string[];
+  oversized_files?: string[];
+  deprecated_files?: string[];
+  todo_count: number;
+}
+
+export interface UsageMetricSnapshot {
+  id: number;
+  repo_name: string;
+  app_name: string;
+  metric_id: string;
+  metric_label: string;
+  value: number;
+  target: number;
+  unit?: string;
+  direction?: string;
+  source: string;
+  note?: string;
+  captured_at: string;
+}
+
+export interface UsageMetricTrend {
+  metric_id: string;
+  label: string;
+  workstream?: string;
+  current: number;
+  previous?: number;
+  target: number;
+  unit?: string;
+  direction: string;
+  delta: number;
+  delta_text: string;
+  trend: 'improving' | 'regressing' | 'stagnant' | 'uninstrumented' | 'on_target' | string;
+  history: number[];
+  sample_count: number;
+  funnel_events?: string[];
+  meaning?: string;
+  latest_source?: string;
+  latest_note?: string;
+  updated_at?: string;
+}
+
+export interface UsagePatternInsight {
+  id: string;
+  kind:
+    | 'regression'
+    | 'emerging_traction'
+    | 'instrumentation_gap'
+    | 'activation_dropoff'
+    | 'retention_decay'
+    | 'conversion_friction'
+    | 'operator_observation'
+    | string;
+  severity: 'high' | 'medium' | 'opportunity' | string;
+  metric_id?: string;
+  title: string;
+  summary: string;
+  trend_label: string;
+  funnel_events?: string[];
+  recommended_action: string;
+}
+
+export interface ProductUsageEvolution {
+  repo_name: string;
+  app_name: string;
+  display_name: string;
+  analyzed_at: string;
+  summary: string;
+  value_delivered_count: number;
+  improving_metrics_count: number;
+  regressing_count: number;
+  uninstrumented_count: number;
+  tool_audit?: ProductToolAudit;
+  metric_trends: UsageMetricTrend[];
+  patterns: UsagePatternInsight[];
+  recent_observations: UsageMetricSnapshot[];
+  proposals: PlannedTicketProposal[];
 }
 
 export interface OrcaRepoInfo {
@@ -857,6 +1026,9 @@ export interface OrcaHandoffResult {
   workspace_path?: string;
   app_workspace_id?: string;
   app_workspace_name?: string;
+  product_name?: string;
+  product_dir?: string;
+  context_sections?: string[];
   repo_id?: string;
   session_id?: string;
   agent_id?: string;
@@ -869,6 +1041,146 @@ export interface OrcaSyncResult {
   repos_ensured: string[];
   workspaces_ensured: string[];
   errors: string[];
+}
+
+export interface AutomationSessionEntry {
+  ts: string;
+  stage: 'context_seeded' | 'execution' | 'verification' | 'adversarial_review' | 'orca_handoff' | 'delivery' | 'human_review' | 'error' | string;
+  actor: string;
+  summary: string;
+  detail?: string;
+}
+
+export interface DeliveryArtifact {
+  kind: 'pr' | 'issue' | 'orca_workspace' | 'branch' | 'commit' | 'incident' | string;
+  label: string;
+  url?: string;
+  ref?: string;
+}
+
+export interface AutomationSession {
+  id: string;
+  kind: 'worker_job' | 'pr_review' | 'planner' | 'sre_triage' | 'orca_handoff' | 'pillar_audit' | string;
+  repo_name: string;
+  app_name?: string;
+  title: string;
+  trigger_source: string;
+  runner?: string;
+  worker_id?: string;
+  job_id?: string;
+  pr_review_id?: string;
+  pr_number?: number;
+  pr_url?: string;
+  issue_number?: number;
+  issue_url?: string;
+  branch?: string;
+  orca_workspace_id?: string;
+  orca_session_id?: string;
+  context_prompt?: string;
+  objective_snapshot?: string;
+  transcript: AutomationSessionEntry[];
+  delivery_status: 'in_progress' | 'awaiting_review' | 'changes_requested' | 'delivered' | 'failed' | string;
+  delivery_summary?: string;
+  delivery_artifacts: DeliveryArtifact[];
+  review_state: 'pending' | 'approved' | 'changes_requested' | 'auto_delivered' | string;
+  reviewed_by?: string;
+  review_note?: string;
+  reviewed_at?: string;
+  started_at: string;
+  completed_at?: string;
+  updated_at: string;
+}
+
+export interface AuditFinding {
+  id: string;
+  pillar: 'performance' | 'security_auth' | 'cost_billing' | 'backlog_gap' | string;
+  severity: 'low' | 'medium' | 'high' | 'critical' | string;
+  title: string;
+  detail: string;
+  evidence?: string;
+  recommendation?: string;
+  expected_impact?: string;
+  action_steps?: string[];
+  workstream: string;
+  recommended_ticket_title: string;
+  scope_paths: string[];
+  ticket_created?: boolean;
+  github_issue_number?: number;
+  github_issue_url?: string;
+  workflow_state?: 'open' | 'needs_human' | 'ai_ready' | 'building' | 'delivered' | string;
+  worker_job_id?: string;
+  jira_key?: string;
+}
+
+export interface WorkstreamAudit {
+  id: string;
+  repo_name: string;
+  app_name: string;
+  performance_score: number;
+  performance_summary: string;
+  security_auth_score: number;
+  security_auth_summary: string;
+  cost_billing_score: number;
+  cost_billing_summary: string;
+  goal_alignment_score: number;
+  goal_alignment_summary: string;
+  overall_score: number;
+  findings: AuditFinding[];
+  audited_at: string;
+}
+
+export interface AuditRunReport {
+  audited_at: string;
+  audits: WorkstreamAudit[];
+  tickets_created: string[];
+  session_id?: string;
+}
+
+export interface JiraConfig {
+  enabled: boolean;
+  mode: 'auto' | 'orca' | 'rest' | string;
+  base_url: string;
+  email: string;
+  project_keys: string[];
+  default_repo: string;
+  jql_filter: string;
+  ai_ready_label: string;
+  ai_ready_status: string;
+  mirror_to_github: boolean;
+  sync_interval_min: number;
+  updated_at: string;
+}
+
+export interface JiraConnectionStatus {
+  connected: boolean;
+  mode: 'orca_jira' | 'jira_rest' | 'unconfigured' | string;
+  site_url?: string;
+  detail: string;
+  setup_hint?: string;
+}
+
+export interface JiraTicket {
+  key: string;
+  project_key: string;
+  repo_name: string;
+  app_name?: string;
+  workstream: string;
+  title: string;
+  body_markdown: string;
+  status: string;
+  priority: string;
+  labels: string[];
+  assignee?: string;
+  html_url?: string;
+  source: 'orca_jira' | 'jira_rest' | 'manual' | string;
+  workflow_state: 'needs_human' | 'ai_ready' | 'in_progress' | 'in_review' | 'delivered' | string;
+  github_issue_number?: number;
+  github_issue_url?: string;
+  pr_number?: number;
+  pr_url?: string;
+  worker_job_id?: string;
+  session_id?: string;
+  updated_at: string;
 }
 
 export interface FactoryStatusResponse {
@@ -896,4 +1208,9 @@ export interface FactoryStatusResponse {
   incidents: SREIncident[];
   workers: WorkerNode[];
   jobs: WorkerJob[];
+  automation_sessions?: AutomationSession[];
+  audits?: WorkstreamAudit[];
+  jira_tickets?: JiraTicket[];
+  jira_config?: JiraConfig;
+  jira_status?: JiraConnectionStatus;
 }

@@ -41,7 +41,7 @@ import (
 	"github.com/matthewmc1/darkfactory/internal/worker"
 )
 
-var version = "0.12.0"
+var version = "0.15.0"
 
 func main() {
 	if len(os.Args) < 2 {

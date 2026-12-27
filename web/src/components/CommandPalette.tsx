@@ -1,16 +1,30 @@
-import { Cpu, FolderGit2, Inbox, Plus, Rocket, Search, SlidersHorizontal, Target, X } from 'lucide-react';
+import {
+  CheckCircle2,
+  FolderGit2,
+  Layers,
+  Plus,
+  Rocket,
+  Search,
+  Settings,
+  Sparkles,
+  Target,
+  X,
+} from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { ChangeUnit, FactoryProject, Run, ServiceStatus, TaskItem } from '../types';
+import type { AppObjective, FactoryProject, Run, ServiceStatus, TaskItem } from '../types';
+
+export type NavTabKey = 'products' | 'review' | 'autopilot' | 'settings';
 
 interface CommandPaletteProps {
   projects: FactoryProject[];
-  changes?: ChangeUnit[];
+  objectives?: AppObjective[];
   tasks: TaskItem[];
   runs: Run[];
   services: ServiceStatus[];
   readOnly: boolean;
   onClose: () => void;
-  onNavigate: (tab: 'decisions' | 'apps' | 'fleet' | 'ops') => void;
+  onNavigate: (tab: NavTabKey) => void;
+  onSelectProduct?: (objectiveId: string) => void;
   onSelectTask: (taskId: string) => void;
   onSelectRun: (runId: string) => void;
   onNewProject: () => void;
@@ -23,23 +37,20 @@ interface PaletteItem {
   section: string;
   title: string;
   subtitle?: string;
-  icon: typeof Inbox;
+  icon: typeof Target;
   action: () => void;
 }
 
 export function CommandPalette({
   projects,
-  changes = [],
-  tasks,
+  objectives = [],
   runs,
-  services,
   readOnly,
   onClose,
   onNavigate,
-  onSelectTask,
+  onSelectProduct,
   onSelectRun,
   onNewProject,
-  onNewTask,
   onNewRun,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
@@ -57,53 +68,53 @@ export function CommandPalette({
 
   const items = useMemo<PaletteItem[]>(() => {
     const base: PaletteItem[] = [
-      { id: 'nav-decisions', section: 'Navigate', title: 'Go to Decisions (PRs, Tickets & SRE Alerts)', icon: Inbox, action: () => { onNavigate('decisions'); onClose(); } },
-      { id: 'nav-apps', section: 'Navigate', title: 'Go to Apps & Goals (objective.yaml & Planner)', icon: Target, action: () => { onNavigate('apps'); onClose(); } },
-      { id: 'nav-fleet', section: 'Navigate', title: 'Go to Live Fleet & SRE Observability', icon: Cpu, action: () => { onNavigate('fleet'); onClose(); } },
-      { id: 'nav-ops', section: 'Navigate', title: 'Go to Ops, Licenses & Anti-Sleep Setup', icon: SlidersHorizontal, action: () => { onNavigate('ops'); onClose(); } },
+      { id: 'nav-products', section: 'Navigate', title: 'Products Studio', subtitle: 'Portfolio goals, health & challenges', icon: Layers, action: () => { onNavigate('products'); onClose(); } },
+      { id: 'nav-review', section: 'Navigate', title: 'Review & Outputs', subtitle: 'Shippable PRs, Jira/GitHub backlog & session reviews', icon: CheckCircle2, action: () => { onNavigate('review'); onClose(); } },
+      { id: 'nav-autopilot', section: 'Navigate', title: 'Autopilot & Activity', subtitle: 'Self-planning, active builds & shipped log', icon: Sparkles, action: () => { onNavigate('autopilot'); onClose(); } },
+      { id: 'nav-settings', section: 'Navigate', title: 'Settings & Engine Room', subtitle: 'AI licenses, integrations, host shield & alerts', icon: Settings, action: () => { onNavigate('settings'); onClose(); } },
     ];
     if (!readOnly) {
       base.unshift(
-        { id: 'act-project', section: 'Actions', title: 'Start new factory project', subtitle: 'Bootstrap repo, ADRs, guardrails & parallel waves', icon: Rocket, action: () => { onClose(); onNewProject(); } },
-        { id: 'act-task', section: 'Actions', title: 'Create planned shared task', subtitle: 'Assign repo, scope locks & DAG dependencies', icon: Plus, action: () => { onClose(); onNewTask(); } },
-        { id: 'act-run', section: 'Actions', title: 'Launch isolated agent session', subtitle: 'Start Claude Pro Max or Gemini Ultra worktree run', icon: Plus, action: () => { onClose(); onNewRun(); } },
+        { id: 'act-project', section: 'Actions', title: 'Connect a repository', subtitle: 'Add a product repo & auto-discover apps', icon: Rocket, action: () => { onClose(); onNewProject(); } },
+        { id: 'act-run', section: 'Actions', title: 'Launch manual agent session', subtitle: 'Start an isolated build run in a worktree', icon: Plus, action: () => { onClose(); onNewRun(); } },
       );
     }
-    for (const p of projects) {
+    for (const obj of objectives) {
       base.push({
-        id: `proj-${p.id}`,
-        section: 'Projects',
-        title: p.display_name || p.name,
-        subtitle: `${p.github_repo || p.name} · ${p.adr_accepted} ADRs · ${p.ready_wave_task_ids.length} wave-ready`,
-        icon: FolderGit2,
-        action: () => {
-          onNavigate('apps');
-          onClose();
-        },
-      });
-    }
-    for (const r of runs) {
-      base.push({
-        id: `run-${r.id}`,
-        section: 'Sessions',
-        title: r.title,
-        subtitle: `${r.repo} · ${r.branch} · ${r.active_runner}`,
-        icon: Cpu,
-        action: () => {
-          onSelectRun(r.id);
-          onClose();
-        },
-      });
-    }
-    for (const s of services) {
-      base.push({
-        id: `svc-${s.id}`,
-        section: 'Health',
-        title: s.name,
-        subtitle: `${s.status} · ${s.compose_project || s.health_url || ''}`,
+        id: `obj-${obj.id}`,
+        section: 'Products',
+        title: obj.display_name,
+        subtitle: obj.mission,
         icon: Target,
         action: () => {
-          onNavigate('fleet');
+          onNavigate('products');
+          onSelectProduct?.(obj.id);
+          onClose();
+        },
+      });
+    }
+    for (const p of projects.filter((x) => !x.name.startsWith('org/'))) {
+      base.push({
+        id: `proj-${p.id}`,
+        section: 'Repos',
+        title: p.display_name || p.name,
+        subtitle: p.name,
+        icon: FolderGit2,
+        action: () => {
+          onNavigate('products');
+          onClose();
+        },
+      });
+    }
+    for (const r of runs.filter((x) => !x.repo.startsWith('org/') && !x.id.startsWith('run_pr_'))) {
+      base.push({
+        id: `run-${r.id}`,
+        section: 'Live Builds',
+        title: r.title,
+        subtitle: `${r.repo} · ${r.state}`,
+        icon: Sparkles,
+        action: () => {
+          onSelectRun(r.id);
           onClose();
         },
       });
@@ -113,7 +124,7 @@ export function CommandPalette({
     return base
       .filter((it) => `${it.title} ${it.subtitle ?? ''} ${it.section}`.toLowerCase().includes(q))
       .slice(0, 12);
-  }, [projects, changes, tasks, runs, services, readOnly, query, onNavigate, onSelectTask, onSelectRun, onNewProject, onNewTask, onNewRun, onClose]);
+  }, [projects, objectives, runs, readOnly, query, onNavigate, onSelectProduct, onSelectRun, onNewProject, onNewRun, onClose]);
 
   useEffect(() => {
     setActiveIndex(0);
@@ -121,11 +132,11 @@ export function CommandPalette({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-[#111110]/25 px-4 pt-20 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-[#111110]/25 px-4 pt-16 sm:pt-20 backdrop-blur-[2px]"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-xl overflow-hidden rounded-xl border border-[#d4d1c7] bg-white shadow-[0_20px_50px_rgba(17,17,16,0.14)]"
+        className="w-full max-w-xl overflow-hidden rounded-2xl border border-[#d4d1c7] bg-white shadow-[0_20px_50px_rgba(17,17,16,0.14)]"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center gap-2.5 border-b border-[#e5e3dc] px-4 py-3">
@@ -146,7 +157,7 @@ export function CommandPalette({
                 items[activeIndex].action();
               }
             }}
-            placeholder="Search tasks, sessions, services, or commands..."
+            placeholder="Jump to a product, review, build, or command…"
             className="w-full bg-transparent text-sm text-[#111110] placeholder:text-[#8a877f] focus:outline-none"
           />
           <button
@@ -169,15 +180,15 @@ export function CommandPalette({
                 type="button"
                 onMouseEnter={() => setActiveIndex(idx)}
                 onClick={item.action}
-                className={`flex w-full items-center justify-between gap-3 px-4 py-2 text-left text-sm transition ${
-                  selected ? 'bg-[#f3f2ec] text-[#111110]' : 'text-[#57554e] hover:bg-[#faf9f6]'
+                className={`flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-sm transition ${
+                  selected ? 'bg-[#f4f3ee] text-[#111110]' : 'text-[#57554e] hover:bg-[#faf9f6]'
                 }`}
               >
                 <span className="flex min-w-0 items-center gap-2.5">
                   <Icon className="h-3.5 w-3.5 shrink-0 text-[#8a877f]" />
                   <span className="truncate font-medium text-[#111110]">{item.title}</span>
                   {item.subtitle && (
-                    <span className="font-mono-code hidden truncate text-[11px] text-[#8a877f] sm:inline">
+                    <span className="hidden truncate text-xs text-[#8a877f] sm:inline">
                       {item.subtitle}
                     </span>
                   )}
@@ -189,7 +200,7 @@ export function CommandPalette({
             );
           })}
           {items.length === 0 && (
-            <p className="px-4 py-6 text-center text-xs text-[#8a877f]">No matching items.</p>
+            <p className="px-4 py-6 text-center text-xs text-[#8a877f]">No matching products or commands.</p>
           )}
         </div>
 

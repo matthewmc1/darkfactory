@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -759,6 +760,7 @@ func (s *Store) ListWorkerNodes(ctx context.Context) ([]WorkerNode, error) {
 	}
 	defer rows.Close()
 	out := []WorkerNode{}
+	seenHosts := map[string]bool{}
 	for rows.Next() {
 		var w WorkerNode
 		var capsJSON string
@@ -768,6 +770,13 @@ func (s *Store) ListWorkerNodes(ctx context.Context) ([]WorkerNode, error) {
 		_ = json.Unmarshal([]byte(capsJSON), &w.Capabilities)
 		if w.Capabilities == nil {
 			w.Capabilities = []string{}
+		}
+		hostKey := strings.ToLower(strings.TrimSpace(w.Hostname))
+		if hostKey != "" {
+			if seenHosts[hostKey] {
+				continue
+			}
+			seenHosts[hostKey] = true
 		}
 		out = append(out, w)
 	}
@@ -811,7 +820,18 @@ func (s *Store) LeaseNextWorkerJob(ctx context.Context, workerID string, capabil
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	rows, err := tx.QueryContext(ctx, workerJobSelect+` WHERE status = 'queued' ORDER BY created_at ASC LIMIT 20`)
+	// Prevent two worker slots from ever running the exact same GitHub issue concurrently.
+	rows, err := tx.QueryContext(ctx, workerJobSelect+`
+		WHERE status = 'queued'
+		  AND NOT (
+		    github_issue_number > 0 AND EXISTS (
+		      SELECT 1 FROM worker_jobs active
+		      WHERE active.repo_name = worker_jobs.repo_name
+		        AND active.github_issue_number = worker_jobs.github_issue_number
+		        AND active.status IN ('leased', 'running')
+		    )
+		  )
+		ORDER BY created_at ASC LIMIT 20`)
 	if err != nil {
 		return nil, err
 	}
@@ -883,6 +903,131 @@ func (s *Store) CompleteWorkerJob(ctx context.Context, jobID, status, runID stri
 	}
 	row := s.db.QueryRowContext(ctx, workerJobSelect+` WHERE id = ?`, jobID)
 	return scanWorkerJob(row)
+}
+
+// ReconcileWorkerActiveJobs resolves any phantom leased/running jobs belonging to `workerID`
+// that are no longer reported in the worker's live `activeJobIDs` heartbeat (e.g. if a job
+// completion POST was lost during a brief Hub restart). A 20s grace window protects freshly
+// leased jobs still spinning up.
+func (s *Store) ReconcileWorkerActiveJobs(ctx context.Context, workerID string, activeJobIDs []string) (int, error) {
+	workerID = strings.TrimSpace(workerID)
+	if workerID == "" {
+		return 0, nil
+	}
+	activeSet := map[string]bool{}
+	for _, id := range activeJobIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			activeSet[id] = true
+		}
+	}
+	jobs, err := s.ListWorkerJobs(ctx, "", 100)
+	if err != nil {
+		return 0, err
+	}
+	now := time.Now().UTC()
+	nowStr := now.Format(time.RFC3339Nano)
+	reconciled := 0
+	for _, j := range jobs {
+		if j.WorkerID != workerID || (j.Status != "running" && j.Status != "leased") {
+			continue
+		}
+		if activeSet[j.ID] {
+			continue
+		}
+		if ts, pErr := time.Parse(time.RFC3339Nano, j.UpdatedAt); pErr == nil && now.Sub(ts) < 20*time.Second {
+			continue
+		}
+		if _, uErr := s.db.ExecContext(ctx, `
+			UPDATE worker_jobs
+			SET status = 'failed',
+			    completed_at = ?,
+			    result_summary = 'Worker no longer executing job (completion report missed during hub reconnect). Re-label ai-ready or retry to run again.',
+			    updated_at = ?
+			WHERE id = ? AND status IN ('leased', 'running')
+		`, nowStr, nowStr, j.ID); uErr == nil {
+			reconciled++
+		}
+	}
+	return reconciled, nil
+}
+
+// RequeueOrphanedWorkerJobs resets any leased/running jobs belonging to a worker that just restarted
+// with 0 active slots so restarts never leave tasks orphaned until the 45-minute sweep.
+func (s *Store) RequeueOrphanedWorkerJobs(ctx context.Context, workerID string) (int, error) {
+	if strings.TrimSpace(workerID) == "" {
+		return 0, nil
+	}
+	now := NowUTC()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE worker_jobs
+		SET status = 'queued',
+		    worker_id = '',
+		    leased_at = '',
+		    result_summary = 'Re-queued automatically after worker restart',
+		    updated_at = ?
+		WHERE worker_id = ? AND status IN ('leased', 'running')
+	`, now, strings.TrimSpace(workerID))
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+// RequeueWorkerJob manually resets a stuck or failed job back to `queued` for immediate pickup.
+// Refuses to requeue a job that is actively running and updated within the last 5 minutes to prevent branch collisions.
+func (s *Store) RequeueWorkerJob(ctx context.Context, jobID string) (WorkerJob, error) {
+	id := strings.TrimSpace(jobID)
+	cur, err := scanWorkerJob(s.db.QueryRowContext(ctx, workerJobSelect+` WHERE id = ?`, id))
+	if err != nil {
+		return WorkerJob{}, err
+	}
+	if cur.Status == "running" || cur.Status == "leased" {
+		if ts, pErr := time.Parse(time.RFC3339Nano, cur.UpdatedAt); pErr == nil && time.Since(ts) < 5*time.Minute {
+			return cur, fmt.Errorf("job %s is actively %s (updated %s ago); wait for it to finish before retrying", id, cur.Status, time.Since(ts).Round(time.Second))
+		}
+	}
+	now := NowUTC()
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE worker_jobs
+		SET status = 'queued',
+		    worker_id = '',
+		    leased_at = '',
+		    completed_at = '',
+		    result_summary = 'Re-queued for autonomous pickup',
+		    updated_at = ?
+		WHERE id = ?
+	`, now, id)
+	if err != nil {
+		return WorkerJob{}, err
+	}
+	row := s.db.QueryRowContext(ctx, workerJobSelect+` WHERE id = ?`, id)
+	return scanWorkerJob(row)
+}
+
+func (s *Store) GetWorkerJob(ctx context.Context, jobID string) (WorkerJob, error) {
+	row := s.db.QueryRowContext(ctx, workerJobSelect+` WHERE id = ?`, strings.TrimSpace(jobID))
+	return scanWorkerJob(row)
+}
+
+func (s *Store) CancelWorkerJob(ctx context.Context, jobID, reason string) (WorkerJob, error) {
+	id := strings.TrimSpace(jobID)
+	if reason == "" {
+		reason = "Cancelled by operator"
+	}
+	now := NowUTC()
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE worker_jobs
+		SET status = 'cancelled',
+		    completed_at = ?,
+		    result_summary = ?,
+		    updated_at = ?
+		WHERE id = ?
+	`, now, reason, now, id)
+	if err != nil {
+		return WorkerJob{}, err
+	}
+	return s.GetWorkerJob(ctx, id)
 }
 
 func (s *Store) ListWorkerJobs(ctx context.Context, status string, limit int) ([]WorkerJob, error) {

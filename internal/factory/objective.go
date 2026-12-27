@@ -68,18 +68,28 @@ type AppObjectiveManifest struct {
 
 // PlannedTicketProposal is a structured ticket pitched by the Objective Planner (always starts as `needs-human`).
 type PlannedTicketProposal struct {
-	RepoName       string   `json:"repo_name"`
-	AppName        string   `json:"app_name"`
-	Workstream     string   `json:"workstream"`
-	Title          string   `json:"title"`
-	BodyMarkdown   string   `json:"body_markdown"`
-	ExpectedImpact string   `json:"expected_impact"`
-	ScopePaths     []string `json:"scope_paths"`
-	PredictedRisk  string   `json:"predicted_risk"`
-	Labels         []string `json:"labels"`
-	GitHubNumber   int      `json:"github_number,omitempty"`
-	GitHubURL      string   `json:"github_url,omitempty"`
-	Created        bool     `json:"created"`
+	RepoName        string   `json:"repo_name"`
+	AppName         string   `json:"app_name"`
+	Workstream      string   `json:"workstream"`
+	Category        string   `json:"category,omitempty"`         // growth_marketing | product_improve | product_prune | engineering_ops
+	EvolutionAction string   `json:"evolution_action,omitempty"` // distribute | add | improve | simplify | remove
+	ExecutionMode   string   `json:"execution_mode,omitempty"`   // autonomous | co_pilot
+	Evidence        string   `json:"evidence,omitempty"`         // concrete codebase / README / telemetry evidence
+	Phase           string   `json:"phase,omitempty"`            // 1 · Grow & Distribute | 1 · Protect Value | 2 · Build Product | 2 · Simplify & Prune | 3 · Compound Value
+	PatternKind     string   `json:"pattern_kind,omitempty"`     // growth_outreach | launch_video | seo_distribution | tool_known_gap | dead_code_bloat | surface_complexity | pre_pmf_focus | regression | emerging_traction | instrumentation_gap | activation_dropoff | retention_decay | conversion_friction | operator_observation
+	TrendLabel      string   `json:"trend_label,omitempty"`      // e.g. "↑ +8% vs prior" | "↓ -3% regression" | "○ awaiting funnel events"
+	ValueHypothesis string   `json:"value_hypothesis,omitempty"` // explicit product-value hypothesis
+	FunnelEvents    []string `json:"funnel_events,omitempty"`    // real event funnel from analytics/kpis.yaml
+	ActionSteps     []string `json:"action_steps,omitempty"`     // concrete implementation steps
+	Title           string   `json:"title"`
+	BodyMarkdown    string   `json:"body_markdown"`
+	ExpectedImpact  string   `json:"expected_impact"`
+	ScopePaths      []string `json:"scope_paths"`
+	PredictedRisk   string   `json:"predicted_risk"`
+	Labels          []string `json:"labels"`
+	GitHubNumber    int      `json:"github_number,omitempty"`
+	GitHubURL       string   `json:"github_url,omitempty"`
+	Created         bool     `json:"created"`
 }
 
 // LoadPortfolioManifest reads `.darkfactory/portfolio.yaml` if present.
@@ -301,12 +311,16 @@ func FormatObjectiveContext(obj store.AppObjective) string {
 	return b.String()
 }
 
-// GenerateObjectiveProposals inspects an app's KPI gaps and emits structured `needs-human` ticket proposals.
-// Per design policy, ALL planner-generated proposals start with `needs-human` (never directly `ai-ready`).
-func GenerateObjectiveProposals(obj store.AppObjective, existingTitles []string) []PlannedTicketProposal {
+// GenerateObjectiveProposals inspects an app's KPI gaps and emits structured, architecturally-grounded
+// `needs-human` ticket proposals aligned to the repository's portfolio mission (e.g. Exotherm Labs Studio Gates).
+func GenerateObjectiveProposals(obj store.AppObjective, existingTitles []string, portfolioGoal ...string) []PlannedTicketProposal {
 	seen := map[string]bool{}
 	for _, t := range existingTitles {
 		seen[strings.ToLower(strings.TrimSpace(t))] = true
+	}
+	studioGoal := ""
+	if len(portfolioGoal) > 0 {
+		studioGoal = strings.TrimSpace(portfolioGoal[0])
 	}
 
 	var proposals []PlannedTicketProposal
@@ -314,6 +328,9 @@ func GenerateObjectiveProposals(obj store.AppObjective, existingTitles []string)
 	if !strings.HasPrefix(obj.ManifestPath, "apps/") {
 		appScope = "**"
 	}
+	nsName := humanizeAuditMetric(nonEmpty(obj.NorthStarMetric, "North Star"))
+	nsCur := formatAuditMetricVal(obj.NorthStarCurrent, obj.NorthStarUnit)
+	nsTgt := formatAuditMetricVal(obj.NorthStarTarget, obj.NorthStarUnit)
 
 	for _, k := range obj.KPIs {
 		if k.Target <= 0 {
@@ -332,8 +349,10 @@ func GenerateObjectiveProposals(obj store.AppObjective, existingTitles []string)
 		if ws == "" {
 			ws = "product"
 		}
-		title := fmt.Sprintf("[%s][%s] Close %s gap (%.1f%s -> %.1f%s)",
-			obj.AppName, ws, k.Label, k.Current, k.Unit, k.Target, k.Unit)
+		curFmt := formatAuditMetricVal(k.Current, k.Unit)
+		tgtFmt := formatAuditMetricVal(k.Target, k.Unit)
+		title := fmt.Sprintf("[%s][%s] Architect & close %s (%s -> %s)",
+			obj.AppName, ws, k.Label, curFmt, tgtFmt)
 		if seen[strings.ToLower(title)] {
 			continue
 		}
@@ -342,27 +361,38 @@ func GenerateObjectiveProposals(obj store.AppObjective, existingTitles []string)
 		if ws == "growth" || ws == "sre" {
 			predictedRisk = RiskMedium
 		}
-		expectedImpact := fmt.Sprintf("Move `%s` from %.1f%s toward target %.1f%s (North Star: `%s`)",
-			k.ID, k.Current, k.Unit, k.Target, k.Unit, obj.NorthStarMetric)
+		expectedImpact := fmt.Sprintf("Move %s from %s toward %s to drive %s (%s -> %s)",
+			k.Label, curFmt, tgtFmt, nsName, nsCur, nsTgt)
 
-		body := fmt.Sprintf(`### Objective-Driven Proposal (%s)
+		archPlan := workstreamArchitectureSteps(ws, obj, k.Label, appScope)
+		portfolioSection := ""
+		if studioGoal != "" {
+			portfolioSection = fmt.Sprintf("- **Studio Portfolio Goal:** %s\n", studioGoal)
+		}
 
-- **App:** %s (%s)
-- **Workstream:** %s
-- **Target KPI:** %s — current **%.1f%s** vs target **%.1f%s**
-- **North Star:** %s (%.1f%s / %.1f%s)
-- **Predicted Risk:** %s
-- **Declared Scope:** %s
+		body := fmt.Sprintf(`### Architectural Goal Breakdown — %s
 
-#### Proposed Execution Plan
-1. Audit current implementation and telemetry/funnel signals in %s related to **%s**.
-2. Implement the smallest measurable improvement aligned with %s's mission: *"%s"*.
-3. Add or update automated tests and PostHog/OTel instrumentation to verify KPI movement without violating SLO guardrails (error <= %.2f%%, p95 <= %dms).
+%s- **Product:** %s (`+"`%s`"+`)
+- **Product Mission:** %s
+- **Workstream:** `+"`%s`"+`
+- **Target KPI:** **%s** (%s → **%s**)
+- **North Star:** **%s** (%s / %s)
+- **Predicted Risk:** `+"`%s`"+` · **Scope Lock:** `+"`%s`"+`
 
-> **Human Gate:** This ticket was proposed by the continuous Objective Planner. Review scope & expected impact, then replace `+"`needs-human`"+` with `+"`ai-ready`"+` to queue autonomous execution on the next loop.`,
-			obj.DisplayName, obj.DisplayName, obj.ManifestPath, ws, k.Label, k.Current, k.Unit, k.Target, k.Unit,
-			obj.NorthStarMetric, obj.NorthStarCurrent, obj.NorthStarUnit, obj.NorthStarTarget, obj.NorthStarUnit,
-			predictedRisk, appScope, appScope, k.Label, obj.DisplayName, obj.Mission, obj.SLO.ErrorRateMaxPct, obj.SLO.P95LatencyMs)
+#### Architectural & Engineering Breakdown
+%s
+
+#### Acceptance Criteria
+- [ ] Implementation stays strictly within `+"`%s`"+` and passes repository verification tests.
+- [ ] Instrumentation emits verifiable telemetry for **%s** (%s / %s).
+- [ ] Respects SLO & spend guardrails (error ≤ %.2f%%, p95 ≤ %dms, budget ≤ $%.0f/mo).
+- [ ] Cross-harness adversarial review confirms zero security, auth, or billing regressions.
+
+> **Autonomous Lifecycle:** Review architecture & acceptance criteria, then promote to `+"`ai-ready`"+` (or click **Approve & Build** in darkfactory) to dispatch an autonomous worker PR.`,
+			obj.DisplayName, portfolioSection, obj.DisplayName, obj.ManifestPath, obj.Mission, ws,
+			k.Label, curFmt, tgtFmt, nsName, nsCur, nsTgt, predictedRisk, appScope,
+			archPlan, appScope, k.Label, nonEmpty(obj.Observability.PostHogProjectTag, obj.AppName), nonEmpty(obj.Observability.OTelServiceName, obj.AppName),
+			obj.SLO.ErrorRateMaxPct, obj.SLO.P95LatencyMs, obj.SLO.MonthlySpendCapUSD)
 
 		labels := []string{
 			LabelNeedsHuman,
@@ -386,4 +416,25 @@ func GenerateObjectiveProposals(obj store.AppObjective, existingTitles []string)
 		})
 	}
 	return proposals
+}
+
+func workstreamArchitectureSteps(ws string, obj store.AppObjective, kpiLabel, appScope string) string {
+	switch ws {
+	case "growth":
+		return fmt.Sprintf(`1. **Funnel & Event Contract:** Audit entry-to-activation flow in `+"`%s`"+` and confirm PostHog/BigQuery events fire cleanly for **%s** under tag `+"`%s`"+`.
+2. **Conversion / Retention UX:** Remove friction in the primary user journey (first-value moment, share/trial CTA, or onboarding state) directly serving %s's mission.
+3. **Experiment Verification:** Add unit + mobile-viewport tests verifying event emission, zero layout shift, and clean fallback when analytics is blocked.`, appScope, kpiLabel, nonEmpty(obj.Observability.PostHogProjectTag, obj.AppName), obj.DisplayName)
+	case "sre":
+		return fmt.Sprintf(`1. **Reliability & Persistence Audit:** Inspect error paths, retries, persistence boundaries, and health checks in `+"`%s`"+` impacting **%s**.
+2. **Observability Wiring:** Ensure OTel spans/structured error logs propagate cleanly under `+"`%s`"+` and expose actionable failure diagnostics.
+3. **Regression Guard:** Add deterministic failure-mode tests verifying error rate stays ≤ %.2f%% and p95 latency stays ≤ %dms.`, appScope, kpiLabel, nonEmpty(obj.Observability.OTelServiceName, obj.AppName), obj.SLO.ErrorRateMaxPct, obj.SLO.P95LatencyMs)
+	case "platform":
+		return fmt.Sprintf(`1. **Shared Contract & Isolation:** Review shared skeleton, schema/warehouse parity, or build pipeline contracts in `+"`%s`"+` for **%s**.
+2. **Zero-Drift Implementation:** Refactor cleanly with strict module boundaries so changes scale across all Exotherm apps without brand coupling or CI cost spikes.
+3. **Automated Contract Check:** Add CI/test assertions preventing drift or regression on future PRs.`, appScope, kpiLabel)
+	default:
+		return fmt.Sprintf(`1. **Core Product Loop Audit:** Review the core user experience and state persistence inside `+"`%s`"+` driving **%s**.
+2. **Scoped Delivery:** Implement the highest-leverage product improvement toward %s's mission without touching out-of-scope services.
+3. **Verification:** Add unit/UI tests confirming the behavior end-to-end across desktop and mobile.`, appScope, kpiLabel, obj.DisplayName)
+	}
 }

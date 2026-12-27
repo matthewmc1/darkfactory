@@ -25,27 +25,36 @@ type FactoryPipelineFunnel struct {
 	ActiveJobs       int `json:"active_jobs"`
 	PendingPRReviews int `json:"pending_pr_reviews"`
 	EscalatedPRs     int `json:"escalated_prs"`
-	AutoMergedToday  int `json:"auto_merged_today"`
-	AutoMergedTotal  int `json:"auto_merged_total"`
-	OpenIncidents    int `json:"open_incidents"`
+	AutoMergedToday        int `json:"auto_merged_today"`
+	AutoMergedTotal        int `json:"auto_merged_total"`
+	OpenIncidents          int `json:"open_incidents"`
+	SessionsAwaitingReview int `json:"sessions_awaiting_review"`
+	SessionsDelivered      int `json:"sessions_delivered"`
+	JiraNeedsHuman         int `json:"jira_needs_human"`
+	JiraAIReady            int `json:"jira_ai_ready"`
 }
 
 // FactoryStatusResponse is the unified snapshot backing the Factory Loop, Objectives, SRE & Worker Fleet UI.
 type FactoryStatusResponse struct {
-	Config                  store.FactoryLoopConfig `json:"config"`
-	Funnel                  FactoryPipelineFunnel   `json:"funnel"`
-	LastTick                *factory.LoopTickReport `json:"last_tick,omitempty"`
-	GitHubWebhookConfigured bool                    `json:"github_webhook_configured"`
-	OrcaInstalled           bool                    `json:"orca_installed"`
-	ProjectV2Ready          bool                    `json:"project_v2_ready"`
-	ProjectV2Detail         string                  `json:"project_v2_detail"`
-	Objectives              []store.AppObjective    `json:"objectives"`
-	PRReviews               []store.PRReview        `json:"pr_reviews"`
-	NeedsHumanIssues        []store.ProjectIssue    `json:"needs_human_issues"`
-	AIReadyIssues           []store.ProjectIssue    `json:"ai_ready_issues"`
-	Incidents               []store.SREIncident     `json:"incidents"`
-	Workers                 []store.WorkerNode      `json:"workers"`
-	Jobs                    []store.WorkerJob       `json:"jobs"`
+	Config                  store.FactoryLoopConfig      `json:"config"`
+	Funnel                  FactoryPipelineFunnel        `json:"funnel"`
+	LastTick                *factory.LoopTickReport      `json:"last_tick,omitempty"`
+	GitHubWebhookConfigured bool                         `json:"github_webhook_configured"`
+	OrcaInstalled           bool                         `json:"orca_installed"`
+	ProjectV2Ready          bool                         `json:"project_v2_ready"`
+	ProjectV2Detail         string                       `json:"project_v2_detail"`
+	Objectives              []store.AppObjective         `json:"objectives"`
+	PRReviews               []store.PRReview             `json:"pr_reviews"`
+	NeedsHumanIssues        []store.ProjectIssue         `json:"needs_human_issues"`
+	AIReadyIssues           []store.ProjectIssue         `json:"ai_ready_issues"`
+	Incidents               []store.SREIncident          `json:"incidents"`
+	Workers                 []store.WorkerNode           `json:"workers"`
+	Jobs                    []store.WorkerJob            `json:"jobs"`
+	AutomationSessions      []store.AutomationSession    `json:"automation_sessions"`
+	Audits                  []store.WorkstreamAudit      `json:"audits"`
+	JiraTickets             []store.JiraTicket           `json:"jira_tickets"`
+	JiraConfig              store.JiraConfig             `json:"jira_config"`
+	JiraStatus              factory.JiraConnectionStatus `json:"jira_status"`
 }
 
 func (s *Server) factoryEngine(p auth.Principal) *factory.Engine {
@@ -69,6 +78,7 @@ func (s *Server) registerFactoryRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/factory/objectives/scan", s.withWriteAuth(s.handleScanObjectives))
 	mux.HandleFunc("POST /api/v1/factory/objectives/{id}/metrics", s.withSREAuth(s.handleIngestObjectiveMetrics))
 	mux.HandleFunc("POST /api/v1/factory/planner/run", s.withWriteAuth(s.handleRunPlanner))
+	mux.HandleFunc("POST /api/v1/factory/planner/dispatch", s.withWriteAuth(s.handleDispatchPlannerProposal))
 
 	// Stage 2 Real-Time GitHub App Webhook Receiver (authenticated strictly via HMAC-SHA256).
 	mux.HandleFunc("POST /api/v1/webhooks/github", s.handleGitHubWebhook)
@@ -85,6 +95,17 @@ func (s *Server) registerFactoryRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/workers/register", s.withWriteAuth(s.handleRegisterWorker))
 	mux.HandleFunc("POST /api/v1/workers/jobs/lease", s.withWriteAuth(s.handleLeaseWorkerJob))
 	mux.HandleFunc("POST /api/v1/workers/jobs/{id}/complete", s.withWriteAuth(s.handleCompleteWorkerJob))
+	mux.HandleFunc("POST /api/v1/workers/jobs/{id}/requeue", s.withWriteAuth(s.handleRequeueWorkerJob))
+	s.registerWorkerLiveRoutes(mux)
+
+	// Unified Automation Context Sessions & Delivery Review Trail (Desktop + Mobile).
+	s.registerSessionRoutes(mux)
+
+	// Periodic Pillar Audits (Perf / Security & Auth / Cost & Billing / Goals) & Jira Ticket Workflow.
+	s.registerAuditAndJiraRoutes(mux)
+
+	// Longitudinal Product Usage Evolution & Pattern-Driven Objective Breakdown.
+	s.registerUsageEvolutionRoutes(mux)
 }
 
 // withSREAuth allows SRE, engineer, and admin principals (blocking read-only share links).
@@ -107,6 +128,11 @@ func (s *Server) buildFactoryStatus(ctx context.Context, p auth.Principal) Facto
 	workers, _ := s.Store.ListWorkerNodes(ctx)
 	jobs, _ := s.Store.ListWorkerJobs(ctx, "", 80)
 	issues, _ := s.Store.ListProjectIssues(ctx, "")
+	sessions, _ := s.Store.ListAutomationSessions(ctx, "", "", "", "", 40)
+	audits, _ := s.Store.ListWorkstreamAudits(ctx, "")
+	jiraCfg, _ := s.Store.GetJiraConfig(ctx)
+	jiraTickets, _ := s.Store.ListJiraTickets(ctx, "", "", 80)
+	jiraStatus := s.jiraBridge().ConnectionStatus(ctx, jiraCfg)
 
 	if objs == nil {
 		objs = []store.AppObjective{}
@@ -122,6 +148,15 @@ func (s *Server) buildFactoryStatus(ctx context.Context, p auth.Principal) Facto
 	}
 	if jobs == nil {
 		jobs = []store.WorkerJob{}
+	}
+	if sessions == nil {
+		sessions = []store.AutomationSession{}
+	}
+	if audits == nil {
+		audits = []store.WorkstreamAudit{}
+	}
+	if jiraTickets == nil {
+		jiraTickets = []store.JiraTicket{}
 	}
 
 	needsHuman := []store.ProjectIssue{}
@@ -180,6 +215,22 @@ func (s *Server) buildFactoryStatus(ctx context.Context, p auth.Principal) Facto
 			funnel.OpenIncidents++
 		}
 	}
+	for _, sess := range sessions {
+		switch sess.DeliveryStatus {
+		case "awaiting_review":
+			funnel.SessionsAwaitingReview++
+		case "delivered":
+			funnel.SessionsDelivered++
+		}
+	}
+	for _, jt := range jiraTickets {
+		switch jt.WorkflowState {
+		case "needs_human":
+			funnel.JiraNeedsHuman++
+		case "ai_ready", "in_progress", "in_review":
+			funnel.JiraAIReady++
+		}
+	}
 
 	projReady, projDetail := false, "GitHub CLI not checked"
 	if eng.GitHub != nil {
@@ -208,6 +259,11 @@ func (s *Server) buildFactoryStatus(ctx context.Context, p auth.Principal) Facto
 		Incidents:               incidents,
 		Workers:                 workers,
 		Jobs:                    jobs,
+		AutomationSessions:      sessions,
+		Audits:                  audits,
+		JiraTickets:             jiraTickets,
+		JiraConfig:              jiraCfg,
+		JiraStatus:              jiraStatus,
 	}
 }
 
@@ -485,11 +541,12 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRunPlanner(w http.ResponseWriter, r *http.Request, p auth.Principal) {
 	var body struct {
 		Repo         string `json:"repo"`
+		App          string `json:"app"`
 		CreateGitHub bool   `json:"create_github"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	eng := s.factoryEngine(p)
-	proposals, err := eng.RunPlanner(r.Context(), strings.TrimSpace(body.Repo), body.CreateGitHub)
+	proposals, err := eng.RunPlannerForApp(r.Context(), strings.TrimSpace(body.Repo), strings.TrimSpace(body.App), body.CreateGitHub)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -498,6 +555,30 @@ func (s *Server) handleRunPlanner(w http.ResponseWriter, r *http.Request, p auth
 		"ok":        true,
 		"proposals": proposals,
 		"status":    s.buildFactoryStatus(r.Context(), p),
+	})
+}
+
+func (s *Server) handleDispatchPlannerProposal(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	var body struct {
+		Proposal factory.PlannedTicketProposal `json:"proposal"`
+		AIReady  bool                          `json:"ai_ready"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	actor := nonEmptyString(p.TailscaleLogin, p.Username, "operator")
+	prop, job, sess, err := s.factoryEngine(p).DispatchProposal(r.Context(), body.Proposal, body.AIReady, actor)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"proposal": prop,
+		"job":      job,
+		"session":  sess,
+		"status":   s.buildFactoryStatus(r.Context(), p),
 	})
 }
 
@@ -599,7 +680,11 @@ func (s *Server) handleListWorkers(w http.ResponseWriter, r *http.Request, _ aut
 }
 
 func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
-	var body store.WorkerNode
+	var body struct {
+		store.WorkerNode
+		ReclaimOrphans bool     `json:"reclaim_orphans"`
+		ActiveJobIDs   []string `json:"active_job_ids"`
+	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
@@ -613,12 +698,49 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request, _ 
 	if body.Arch == "" {
 		body.Arch = runtime.GOARCH
 	}
-	saved, err := s.Store.UpsertWorkerNode(r.Context(), body)
+	saved, err := s.Store.UpsertWorkerNode(r.Context(), body.WorkerNode)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "worker": saved})
+	requeued := 0
+	if body.ReclaimOrphans && saved.ActiveSlots == 0 {
+		if n, rErr := s.Store.RequeueOrphanedWorkerJobs(r.Context(), saved.ID); rErr == nil && n > 0 {
+			requeued = n
+			_, _ = s.Store.RecordWatchdogEvent(r.Context(), store.WatchdogEvent{
+				Kind:     "worker_orphan_requeued",
+				Severity: "info",
+				Summary:  "Re-queued " + strconv.Itoa(n) + " orphaned job(s) after worker " + saved.ID + " restarted",
+			})
+		}
+	} else if body.ActiveJobIDs != nil {
+		if n, rErr := s.Store.ReconcileWorkerActiveJobs(r.Context(), saved.ID, body.ActiveJobIDs); rErr == nil && n > 0 {
+			_, _ = s.Store.RecordWatchdogEvent(r.Context(), store.WatchdogEvent{
+				Kind:     "worker_phantom_reconciled",
+				Severity: "warn",
+				Summary:  "Cleared " + strconv.Itoa(n) + " phantom running job(s) no longer active on worker " + saved.ID,
+			})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "worker": saved, "requeued_orphans": requeued})
+}
+
+func (s *Server) handleRequeueWorkerJob(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing job id"})
+		return
+	}
+	job, err := s.Store.RequeueWorkerJob(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"job":    job,
+		"status": s.buildFactoryStatus(r.Context(), p),
+	})
 }
 
 func (s *Server) handleLeaseWorkerJob(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
@@ -635,17 +757,24 @@ func (s *Server) handleLeaseWorkerJob(w http.ResponseWriter, r *http.Request, _ 
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	if job != nil {
+		s.recordWorkerJobSessionStart(r.Context(), job, strings.TrimSpace(body.WorkerID))
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job": job})
 }
 
 func (s *Server) handleCompleteWorkerJob(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	var body struct {
-		Status        string `json:"status"`
-		RunID         string `json:"run_id"`
-		PRNumber      int    `json:"pr_number"`
-		PRURL         string `json:"pr_url"`
-		ResultSummary string `json:"result_summary"`
+		Status          string `json:"status"`
+		RunID           string `json:"run_id"`
+		Runner          string `json:"runner"`
+		Branch          string `json:"branch"`
+		PRNumber        int    `json:"pr_number"`
+		PRURL           string `json:"pr_url"`
+		ResultSummary   string `json:"result_summary"`
+		ExecutionOutput string `json:"execution_output"`
+		VerifyOutput    string `json:"verify_output"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -656,5 +785,17 @@ func (s *Server) handleCompleteWorkerJob(w http.ResponseWriter, r *http.Request,
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	s.recordWorkerJobSessionProgress(
+		r.Context(),
+		updated,
+		body.Status,
+		body.Runner,
+		body.Branch,
+		body.ExecutionOutput,
+		body.VerifyOutput,
+		body.ResultSummary,
+		body.PRNumber,
+		body.PRURL,
+	)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job": updated})
 }

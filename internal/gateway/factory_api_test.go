@@ -24,11 +24,33 @@ import (
 
 type stubDiffGitHub struct {
 	factory.GHCLIClient
-	diffs map[int]string
+	diffs         map[int]string
+	closedIssues  map[int]string
+	closeIssueErr error
+	removedLabels map[int][]string
 }
 
 func (s *stubDiffGitHub) GetPRDiff(_ context.Context, _ string, number int) (string, error) {
 	return s.diffs[number], nil
+}
+
+func (s *stubDiffGitHub) CloseIssue(_ context.Context, _ string, number int, comment string) error {
+	if s.closeIssueErr != nil {
+		return s.closeIssueErr
+	}
+	if s.closedIssues == nil {
+		s.closedIssues = map[int]string{}
+	}
+	s.closedIssues[number] = comment
+	return nil
+}
+
+func (s *stubDiffGitHub) EditIssueLabels(_ context.Context, _ string, number int, _, remove []string) error {
+	if s.removedLabels == nil {
+		s.removedLabels = map[int][]string{}
+	}
+	s.removedLabels[number] = append(s.removedLabels[number], remove...)
+	return nil
 }
 
 func (s *stubDiffGitHub) CheckProjectV2Scope(_ context.Context) (bool, string) {
@@ -326,6 +348,8 @@ func TestOrcaStatusSyncAndHandoffAPI(t *testing.T) {
 	defer st.Close()
 	eng := tasks.NewEngine(st, 0)
 	fEng := factory.NewEngine(st, eng, nil, 1001)
+	stubGH := &stubDiffGitHub{}
+	fEng.GitHub = stubGH
 	repoDir := t.TempDir()
 	if err := st.UpsertRepo(t.Context(), &store.RegisteredRepo{
 		Name:      "acme/monorepo",
@@ -390,5 +414,180 @@ func TestOrcaStatusSyncAndHandoffAPI(t *testing.T) {
 	rr = doReq(http.MethodPost, "/api/v1/orca/handoff", `{"kind":"app","repo_name":"acme/monorepo","app_name":"constellation"}`)
 	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"continued_thread"`) {
 		t.Fatalf("POST /api/v1/orca/handoff => %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// Verify handoff automatically recorded an AutomationSession linked to the Orca workspace/session!
+	rr = doReq(http.MethodGet, "/api/v1/factory/sessions?repo=acme/monorepo&app=constellation", "")
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"orca_handoff"`) || !strings.Contains(rr.Body.String(), `"orca_session_id:s1"`) {
+		t.Fatalf("expected Orca handoff context session recorded, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// Verify full Worker Job -> Context Session -> Delivery Review flow (mobile + desktop).
+	job, err := st.EnqueueWorkerJob(t.Context(), store.WorkerJob{
+		RepoName:          "acme/monorepo",
+		AppName:           "constellation",
+		GitHubIssueNumber: 77,
+		Title:             "Add streak reminder banner",
+		Prompt:            "Implement nightly streak banner inside apps/constellation",
+		PreferredRunner:   "claude-max",
+		ScopePaths:        []string{"apps/constellation/**"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr = doReq(http.MethodPost, "/api/v1/workers/jobs/lease", `{"worker_id":"mac-1","capabilities":["claude-max"]}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("lease => %d: %s", rr.Code, rr.Body.String())
+	}
+	rr = doReq(http.MethodPost, "/api/v1/workers/jobs/"+job.ID+"/complete", `{"status":"completed","runner":"claude-max","branch":"agent/gh-77-banner","pr_number":88,"pr_url":"https://github.com/acme/monorepo/pull/88","result_summary":"Opened PR #88","execution_output":"Edited StreakBanner.tsx","verify_output":"vitest: 12 passed"}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("complete => %d: %s", rr.Code, rr.Body.String())
+	}
+
+	rr = doReq(http.MethodGet, "/api/v1/factory/sessions?delivery_status=awaiting_review", "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("list sessions => %d: %s", rr.Code, rr.Body.String())
+	}
+	var listResp struct {
+		Sessions []store.AutomationSession `json:"sessions"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &listResp); err != nil || len(listResp.Sessions) == 0 {
+		t.Fatalf("expected awaiting_review worker context session, got %s", rr.Body.String())
+	}
+	wsess := listResp.Sessions[0]
+	if wsess.JobID != job.ID || wsess.PRNumber != 88 || len(wsess.Transcript) < 3 {
+		t.Fatalf("unexpected worker session transcript/delivery: %+v", wsess)
+	}
+
+	// Mobile/desktop reviewer reviews and marks the automation session delivered (closing linked issue #77).
+	rr = doReq(http.MethodPost, "/api/v1/factory/sessions/"+wsess.ID+"/review", `{"decision":"delivered","note":"Reviewed diff and tests on mobile"}`)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"delivery_status":"delivered"`) || !strings.Contains(rr.Body.String(), `"review_state":"approved"`) || !strings.Contains(rr.Body.String(), `"closed_issue_number":77`) {
+		t.Fatalf("review session => %d: %s", rr.Code, rr.Body.String())
+	}
+	if _, closed := stubGH.closedIssues[77]; !closed {
+		t.Fatalf("expected linked GitHub issue #77 closed on session delivery, got %+v", stubGH.closedIssues)
+	}
+}
+
+func TestReviewAutomationSessionClosesLinkedGitHubIssue(t *testing.T) {
+	st, err := store.Open(":memory:", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := tasks.NewEngine(st, 0)
+	fEng := factory.NewEngine(st, eng, nil, 1001)
+	stubGH := &stubDiffGitHub{}
+	fEng.GitHub = stubGH
+
+	if err := st.UpsertRepo(t.Context(), &store.RegisteredRepo{
+		Name:      "hello-d-lee/substrate",
+		LocalPath: t.TempDir(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	repo, err := st.GetRepoByName(t.Context(), "hello-d-lee/substrate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertProjectIssue(t.Context(), &store.ProjectIssue{
+		RepoID:       repo.ID,
+		RepoName:     "hello-d-lee/substrate",
+		Source:       "github",
+		GitHubNumber: 614,
+		Title:        "Mochi Pals scrolling",
+		State:        "open",
+		Labels:       []string{factory.LabelAIInProgress},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.CreateTask(t.Context(), tasks.Caller{UID: 1001, Login: "github-loop"}, tasks.CreateTaskReq{
+		ID:                "GH-614",
+		Repo:              "hello-d-lee/substrate",
+		Title:             "Mochi Pals scrolling",
+		GitHubIssueNumber: 614,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := st.UpsertAutomationSession(t.Context(), store.AutomationSession{
+		Kind:            "worker_job",
+		RepoName:        "hello-d-lee/substrate",
+		Title:           "Mochi Pals scrolling",
+		IssueNumber:     614,
+		DeliveryStatus:  "awaiting_review",
+		DeliverySummary: "Completed cleanly (no repository changes needed — already fixed in PR #615).",
+		ReviewState:     "pending",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{
+		Config:  config.DefaultHostConfig(),
+		Store:   st,
+		Tasks:   eng,
+		Factory: fEng,
+		Auth: &auth.DevLoopbackAuth{
+			Principal: auth.Principal{UID: 1001, Username: "matthew", TailscaleLogin: "matthew@local.dev", Role: "admin"},
+			Store:     st,
+		},
+	}
+	h := srv.Handler()
+	postReview := func(sessID, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/factory/sessions/"+sessID+"/review", bytes.NewBufferString(body))
+		r.RemoteAddr = "127.0.0.1:44123"
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, r)
+		return rr
+	}
+
+	// 1. If GitHub close fails, endpoint returns 502 and leaves session awaiting_review so user can retry.
+	stubGH.closeIssueErr = os.ErrPermission
+	rr := postReview(sess.ID, `{"decision":"delivered"}`)
+	if rr.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 when GitHub close fails, got %d: %s", rr.Code, rr.Body.String())
+	}
+	stillPending, err := st.GetAutomationSession(t.Context(), sess.ID)
+	if err != nil || stillPending.DeliveryStatus != "awaiting_review" {
+		t.Fatalf("session should stay awaiting_review on GitHub close error, got %+v err=%v", stillPending, err)
+	}
+
+	// 2. When GitHub close succeeds, issue #614 is closed, local ProjectIssue + GH-614 task updated, and transcript records closure.
+	stubGH.closeIssueErr = nil
+	rr = postReview(sess.ID, `{"decision":"delivered"}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 on session delivery review, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var resp struct {
+		OK                bool                    `json:"ok"`
+		ClosedIssueNumber int                     `json:"closed_issue_number"`
+		Session           store.AutomationSession `json:"session"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.OK || resp.ClosedIssueNumber != 614 || resp.Session.DeliveryStatus != "delivered" {
+		t.Fatalf("unexpected delivery review response: %+v", resp)
+	}
+	if comment, ok := stubGH.closedIssues[614]; !ok || !strings.Contains(comment, "PR #615") {
+		t.Fatalf("expected GitHub issue #614 closed with delivery summary comment, got %q (ok=%v)", comment, ok)
+	}
+	hasClosedStep := false
+	for _, entry := range resp.Session.Transcript {
+		if strings.Contains(entry.Summary, "Closed GitHub issue hello-d-lee/substrate#614 as completed") {
+			hasClosedStep = true
+			break
+		}
+	}
+	if !hasClosedStep {
+		t.Fatalf("expected closed-issue transcript entry, got %+v", resp.Session.Transcript)
+	}
+	issues, _ := st.ListProjectIssues(t.Context(), "hello-d-lee/substrate")
+	if len(issues) != 1 || issues[0].State != "closed" {
+		t.Fatalf("expected local ProjectIssue #614 closed, got %+v", issues)
+	}
+	tk, err := eng.GetTask(t.Context(), "GH-614")
+	if err != nil || tk.Status != tasks.StatusDone {
+		t.Fatalf("expected GH-614 task done, got %+v err=%v", tk, err)
 	}
 }

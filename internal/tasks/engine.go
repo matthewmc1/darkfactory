@@ -1451,8 +1451,19 @@ func TasksScopeOverlap(a, b Task) bool {
 	return false
 }
 
+func taskRequiresHumanTriage(t Task) bool {
+	for _, l := range t.Labels {
+		low := strings.ToLower(strings.TrimSpace(l))
+		if low == "needs-human" || low == "owner-review" {
+			return true
+		}
+	}
+	return false
+}
+
 // ComputeParallelWave selects a greedy maximal conflict-free set of ready tasks that can be
 // launched simultaneously in isolated herdr/tmux worktrees with zero scope-lock collisions.
+// Tasks labeled `needs-human` or `owner-review` are excluded until a human approves them.
 func (e *Engine) ComputeParallelWave(ctx context.Context, repo string, maxTasks int) ([]Task, error) {
 	ready, err := e.ListReadyTasks(ctx, repo, nil)
 	if err != nil {
@@ -1465,6 +1476,9 @@ func (e *Engine) ComputeParallelWave(ctx context.Context, repo string, maxTasks 
 	for _, cand := range ready {
 		if len(wave) >= maxTasks {
 			break
+		}
+		if taskRequiresHumanTriage(cand) {
+			continue
 		}
 		conflict := false
 		for _, chosen := range wave {

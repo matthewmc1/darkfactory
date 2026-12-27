@@ -13,6 +13,7 @@ type loopRuntime struct {
 	mu          sync.RWMutex
 	lastReport  *LoopTickReport
 	lastTickAt  time.Time
+	lastAuditAt time.Time
 	staleSweeps int
 }
 
@@ -63,6 +64,9 @@ func (e *Engine) StartLoop(ctx context.Context) {
 	if rt.lastTickAt.IsZero() {
 		rt.lastTickAt = time.Now().UTC()
 	}
+	if rt.lastAuditAt.IsZero() {
+		rt.lastAuditAt = time.Now().UTC()
+	}
 	rt.mu.Unlock()
 
 	go func() {
@@ -100,7 +104,21 @@ func (e *Engine) StartLoop(ctx context.Context) {
 				rt := e.runtimeState()
 				rt.mu.RLock()
 				due := rt.lastTickAt.IsZero() || time.Since(rt.lastTickAt) >= interval
+				auditInterval := time.Duration(cfg.PlannerIntervalMin) * time.Minute
+				if auditInterval < 15*time.Minute {
+					auditInterval = 60 * time.Minute
+				}
+				auditDue := rt.lastAuditAt.IsZero() || time.Since(rt.lastAuditAt) >= auditInterval
 				rt.mu.RUnlock()
+
+				if auditDue {
+					aCtx, aCancel := context.WithTimeout(ctx, 20*time.Second)
+					_, _ = e.RunPillarAudits(aCtx, "", false)
+					aCancel()
+					rt.mu.Lock()
+					rt.lastAuditAt = time.Now().UTC()
+					rt.mu.Unlock()
+				}
 				if !due {
 					continue
 				}

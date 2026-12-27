@@ -307,11 +307,20 @@ func (s *Server) buildOpsStatusFresh(ctx context.Context, forceFresh bool) OpsSt
 	if awakeOK {
 		score += 20
 	}
+	awakeDetail := fmt.Sprintf("Awake shield on (%s mode) · %dm stall guard", opsCfg.KeepAwakeMode, opsCfg.StallTimeoutMin)
+	if opsCfg.AutoNudgeOnStall {
+		awakeDetail += " with automatic wake nudge."
+	} else {
+		awakeDetail += "."
+	}
+	if !awakeOK {
+		awakeDetail = "Host sleep protection is paused — long autonomous runs may stall when the lid closes."
+	}
 	items = append(items, ReadinessCheckItem{
 		ID:     "anti_sleep",
 		Label:  "Anti-Sleep Shield & Stall Watchdog Armed",
 		OK:     awakeOK,
-		Detail: fmt.Sprintf("Mode: %s (%s) · Stall timeout: %dm with auto-nudge=%v.", opsCfg.KeepAwakeMode, keepAwake.Tool, opsCfg.StallTimeoutMin, opsCfg.AutoNudgeOnStall),
+		Detail: awakeDetail,
 	})
 
 	// 3. Session isolation (`tmux` or `herdr`) (20 pts)
@@ -324,17 +333,21 @@ func (s *Server) buildOpsStatusFresh(ctx context.Context, forceFresh bool) OpsSt
 	if isoOK {
 		score += 20
 	}
+	isoCmd := ""
+	if !isoOK {
+		isoCmd = "brew install tmux"
+	}
 	items = append(items, ReadinessCheckItem{
 		ID:      "session_mux",
-		Label:   "Isolated PTY Multiplexer (tmux / herdr)",
+		Label:   "Isolated Workspace Sessions (tmux / herdr)",
 		OK:      isoOK,
-		Detail:  "Persistent worktree terminal sessions survive disconnects and support live attach.",
-		Command: "brew install tmux",
+		Detail:  "Persistent agent worktree sessions survive disconnects and support live terminal attach.",
+		Command: isoCmd,
 	})
 
 	// 4. GitHub CLI authenticated (15 pts)
 	ghOK := false
-	ghDetail := "Run `gh auth login` to enable live GitHub issue sync and PR monitoring."
+	ghDetail := "Sign in with GitHub CLI to enable live issue sync and autonomous pull request delivery."
 	for _, ig := range integrations {
 		if ig.ID == "github" {
 			ghOK = ig.Connected
@@ -346,12 +359,16 @@ func (s *Server) buildOpsStatusFresh(ctx context.Context, forceFresh bool) OpsSt
 	if ghOK {
 		score += 15
 	}
+	ghCmd := ""
+	if !ghOK {
+		ghCmd = "gh auth login"
+	}
 	items = append(items, ReadinessCheckItem{
 		ID:      "github",
-		Label:   "GitHub Integration (gh CLI)",
+		Label:   "GitHub Integration",
 		OK:      ghOK,
 		Detail:  ghDetail,
-		Command: "gh auth login",
+		Command: ghCmd,
 	})
 
 	// 5. Remote access / alerts configured (15 pts)
@@ -369,14 +386,26 @@ func (s *Server) buildOpsStatusFresh(ctx context.Context, forceFresh bool) OpsSt
 	}
 	if tsOK && alertOK {
 		score += 15
+		tsCmd = ""
 	} else if tsOK || alertOK {
 		score += 8
 	}
+	remoteParts := []string{}
+	if tsOK {
+		remoteParts = append(remoteParts, "Tailscale remote access connected")
+	} else {
+		remoteParts = append(remoteParts, "Connect Tailscale for remote mobile access outside LAN")
+	}
+	if alertOK {
+		remoteParts = append(remoteParts, "Alerts ready")
+	} else {
+		remoteParts = append(remoteParts, "Configure mobile/desktop notifications")
+	}
 	items = append(items, ReadinessCheckItem{
 		ID:      "remote_alerts",
-		Label:   "Remote Tailscale & Phone Alerts",
+		Label:   "Remote Access & Mobile Alerts",
 		OK:      tsOK && alertOK,
-		Detail:  fmt.Sprintf("Tailscale connected=%v · Alerts active=%v.", tsOK, alertOK),
+		Detail:  strings.Join(remoteParts, " · ") + ".",
 		Command: tsCmd,
 	})
 
@@ -640,10 +669,14 @@ func (s *Server) handleTestAlerts(w http.ResponseWriter, r *http.Request, p auth
 			opts,
 		)
 	}
+	parts := make([]string, 0, len(results))
+	for ch, st := range results {
+		parts = append(parts, fmt.Sprintf("%s: %s", ch, st))
+	}
 	_, _ = s.Store.RecordWatchdogEvent(r.Context(), store.WatchdogEvent{
 		Kind:     "alert_test",
 		Severity: "info",
-		Summary:  fmt.Sprintf("Test alert dispatched: %v", results),
+		Summary:  "Test alert dispatched (" + strings.Join(parts, " · ") + ")",
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,

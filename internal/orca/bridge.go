@@ -65,46 +65,57 @@ type RuntimeStatus struct {
 	CheckedAt        string           `json:"checked_at"`
 }
 
-// HandoffRequest carries full ticket/PR/app context so Orca either continues an existing
-// agent thread or spins up the repo + app workspace + git worktree + chat session cleanly.
+// HandoffRequest carries full product + ticket/PR/audit/proposal context so Orca either continues
+// an existing agent thread or spins up the repo + product workspace + git worktree + chat session cleanly.
 type HandoffRequest struct {
-	Kind             string   `json:"kind"` // pr | issue | app | task
-	RepoName         string   `json:"repo_name"`
-	RepoLocalPath    string   `json:"repo_local_path"`
-	DefaultBranch    string   `json:"default_branch,omitempty"`
-	AppName          string   `json:"app_name,omitempty"`
-	AppDisplayName   string   `json:"app_display_name,omitempty"`
-	AppMission       string   `json:"app_mission,omitempty"`
-	ManifestPath     string   `json:"manifest_path,omitempty"`
-	Title            string   `json:"title"`
-	GitHubURL        string   `json:"github_url,omitempty"`
-	PRNumber         int      `json:"pr_number,omitempty"`
-	IssueNumber      int      `json:"issue_number,omitempty"`
-	TaskID           string   `json:"task_id,omitempty"`
-	Branch           string   `json:"branch,omitempty"`
-	Body             string   `json:"body,omitempty"`
-	ThreadComments   []string `json:"thread_comments,omitempty"`
-	ReviewSummary    string   `json:"review_summary,omitempty"`
-	ReviewFindings   []string `json:"review_findings,omitempty"`
-	ObjectiveContext string   `json:"objective_context,omitempty"`
-	ScopePaths       []string `json:"scope_paths,omitempty"`
-	PreferredRunner  string   `json:"preferred_runner,omitempty"`
+	Kind                  string   `json:"kind"` // pr | issue | app | task | audit_finding | proposal
+	RepoName              string   `json:"repo_name"`
+	RepoLocalPath         string   `json:"repo_local_path"`
+	DefaultBranch         string   `json:"default_branch,omitempty"`
+	PortfolioGoal         string   `json:"portfolio_goal,omitempty"`
+	AppName               string   `json:"app_name,omitempty"`
+	AppDisplayName        string   `json:"app_display_name,omitempty"`
+	AppMission            string   `json:"app_mission,omitempty"`
+	ProductDir            string   `json:"product_dir,omitempty"` // e.g. "apps/constellation" or "."
+	ManifestPath          string   `json:"manifest_path,omitempty"`
+	Title                 string   `json:"title"`
+	GitHubURL             string   `json:"github_url,omitempty"`
+	PRNumber              int      `json:"pr_number,omitempty"`
+	IssueNumber           int      `json:"issue_number,omitempty"`
+	TaskID                string   `json:"task_id,omitempty"`
+	Branch                string   `json:"branch,omitempty"`
+	Body                  string   `json:"body,omitempty"`
+	ThreadComments        []string `json:"thread_comments,omitempty"`
+	ReviewSummary         string   `json:"review_summary,omitempty"`
+	ReviewFindings        []string `json:"review_findings,omitempty"`
+	ObjectiveContext      string   `json:"objective_context,omitempty"`
+	HealthScoreSummary    string   `json:"health_score_summary,omitempty"`
+	AuditRecommendations  []string `json:"audit_recommendations,omitempty"`
+	UsageEvolutionSummary string   `json:"usage_evolution_summary,omitempty"`
+	UsagePatterns         []string `json:"usage_patterns,omitempty"`
+	OpenProductWork       []string `json:"open_product_work,omitempty"`
+	FocusPillar           string   `json:"focus_pillar,omitempty"`
+	ScopePaths            []string `json:"scope_paths,omitempty"`
+	PreferredRunner       string   `json:"preferred_runner,omitempty"`
 }
 
 // HandoffResult reports the exact Orca workspace and agent session activated or created.
 type HandoffResult struct {
-	OK                bool   `json:"ok"`
-	Action            string `json:"action"` // continued_thread | launched_agent_in_workspace | created_workspace | activated_workspace | fallback_deeplink
-	WorkspaceID       string `json:"workspace_id,omitempty"`
-	WorkspaceName     string `json:"workspace_name,omitempty"`
-	WorkspacePath     string `json:"workspace_path,omitempty"`
-	AppWorkspaceID    string `json:"app_workspace_id,omitempty"`
-	AppWorkspaceName  string `json:"app_workspace_name,omitempty"`
-	RepoID            string `json:"repo_id,omitempty"`
-	SessionID         string `json:"session_id,omitempty"`
-	AgentID           string `json:"agent_id,omitempty"`
-	FallbackDeepLink  string `json:"fallback_deeplink"`
-	Message           string `json:"message"`
+	OK               bool     `json:"ok"`
+	Action           string   `json:"action"` // continued_thread | launched_agent_in_workspace | created_workspace | activated_workspace | fallback_deeplink
+	WorkspaceID      string   `json:"workspace_id,omitempty"`
+	WorkspaceName    string   `json:"workspace_name,omitempty"`
+	WorkspacePath    string   `json:"workspace_path,omitempty"`
+	AppWorkspaceID   string   `json:"app_workspace_id,omitempty"`
+	AppWorkspaceName string   `json:"app_workspace_name,omitempty"`
+	ProductName      string   `json:"product_name,omitempty"`
+	ProductDir       string   `json:"product_dir,omitempty"`
+	ContextSections  []string `json:"context_sections,omitempty"`
+	RepoID           string   `json:"repo_id,omitempty"`
+	SessionID        string   `json:"session_id,omitempty"`
+	AgentID          string   `json:"agent_id,omitempty"`
+	FallbackDeepLink string   `json:"fallback_deeplink"`
+	Message          string   `json:"message"`
 }
 
 // SyncTarget represents one registered repository and its per-app workspaces to ensure inside Orca.
@@ -485,14 +496,18 @@ func (b *Bridge) EnsureRepo(ctx context.Context, localPath, defaultBranch string
 	return repoID, nil
 }
 
-// EnsureAppWorkspace ensures a dedicated durable Orca workspace exists for an app (`apps/<app>`).
+// EnsureAppWorkspace ensures a dedicated durable Orca workspace exists for an app (`apps/<app>` or root product).
 func (b *Bridge) EnsureAppWorkspace(ctx context.Context, repoID, repoLocalPath, defaultBranch string, app AppWorkspaceSpec) (WorkspaceInfo, bool, error) {
 	appSlug := SanitizeSlug("app-" + app.AppName)
 	displayLabel := strings.TrimSpace(app.DisplayName)
 	if displayLabel == "" {
 		displayLabel = app.AppName
 	}
-	fullDisplay := fmt.Sprintf("%s · apps/%s", displayLabel, app.AppName)
+	isMonorepoApp := strings.HasPrefix(strings.TrimSpace(app.ManifestPath), "apps/")
+	fullDisplay := displayLabel
+	if isMonorepoApp {
+		fullDisplay = fmt.Sprintf("%s · apps/%s", displayLabel, app.AppName)
+	}
 
 	workspaces, err := b.ListWorkspaces(ctx, "id:"+repoID)
 	if err == nil {
@@ -507,7 +522,11 @@ func (b *Bridge) EnsureAppWorkspace(ctx context.Context, repoID, repoLocalPath, 
 	if baseBranch == "" {
 		baseBranch = "main"
 	}
-	comment := fmt.Sprintf("App workspace for apps/%s (%s)", app.AppName, strings.TrimSpace(app.Mission))
+	dirLabel := "apps/" + app.AppName
+	if !isMonorepoApp {
+		dirLabel = app.AppName
+	}
+	comment := fmt.Sprintf("Product workspace for %s (%s)", dirLabel, strings.TrimSpace(app.Mission))
 	if len(comment) > 280 {
 		comment = comment[:280] + "..."
 	}
@@ -578,11 +597,16 @@ func (b *Bridge) SyncAll(ctx context.Context, targets []SyncTarget) SyncResult {
 	return res
 }
 
-// Handoff opens or continues a ticket/PR/app thread inside Orca with full repository,
-// per-app workspace lineage, GitHub references, Monaco diff tabs, and agent chat context.
+// Handoff opens or continues a product/ticket/PR/audit thread inside Orca with full product context,
+// per-app workspace lineage, GitHub references, editor tabs, and agent chat context.
 func (b *Bridge) Handoff(ctx context.Context, req HandoffRequest) (HandoffResult, error) {
 	fallback := BuildFallbackDeepLink(req)
-	res := HandoffResult{FallbackDeepLink: fallback}
+	res := HandoffResult{
+		FallbackDeepLink: fallback,
+		ProductName:      nonEmptyStr(req.AppDisplayName, req.AppName),
+		ProductDir:       req.ProductDir,
+		ContextSections:  collectContextSections(req),
+	}
 
 	if err := b.EnsureRunning(ctx); err != nil {
 		res.Action = "fallback_deeplink"
@@ -691,13 +715,18 @@ func (b *Bridge) Handoff(ctx context.Context, req HandoffRequest) (HandoffResult
 
 		if req.Kind == "pr" {
 			_, _ = b.run(ctx, 8*time.Second, "file", "open-changed", "--mode", "diff", "--worktree", sel, "--json")
+		} else {
+			b.openProductFiles(ctx, sel, req)
+		}
+		if res.ProductName != "" {
+			res.Message = fmt.Sprintf("%s [Product context: %s%s]", strings.TrimSuffix(res.Message, "."), res.ProductName, formatDirTag(res.ProductDir))
 		}
 		b.InvalidateCache()
 		return res, nil
 	}
 
 	// 4. No existing workspace found -> spin up a new Orca worktree nested under the App Workspace (if any)
-	// with setup hooks, GitHub reference, and an active chat agent pre-seeded with the full ticket/PR thread!
+	// with setup hooks, GitHub reference, and an active chat agent pre-seeded with the full product + ticket/PR thread!
 	wsSlug := workspaceSlugForRequest(req)
 	displayTitle := workspaceDisplayForRequest(req)
 
@@ -725,14 +754,16 @@ func (b *Bridge) Handoff(ctx context.Context, req HandoffRequest) (HandoffResult
 	if strings.TrimSpace(req.Branch) != "" {
 		createArgs = append(createArgs, "--branch", strings.TrimSpace(req.Branch))
 	}
+	// Orca forbids combining `--reference` with legacy `--pr`/`--issue` link flags on `worktree create`.
 	if strings.TrimSpace(req.GitHubURL) != "" {
 		createArgs = append(createArgs, "--reference", strings.TrimSpace(req.GitHubURL))
-	}
-	if req.PRNumber > 0 {
-		createArgs = append(createArgs, "--pr", strconv.Itoa(req.PRNumber))
-	}
-	if req.IssueNumber > 0 {
-		createArgs = append(createArgs, "--issue", strconv.Itoa(req.IssueNumber))
+	} else {
+		if req.PRNumber > 0 {
+			createArgs = append(createArgs, "--pr", strconv.Itoa(req.PRNumber))
+		}
+		if req.IssueNumber > 0 {
+			createArgs = append(createArgs, "--issue", strconv.Itoa(req.IssueNumber))
+		}
 	}
 	if comment := buildWorkspaceComment(req); comment != "" {
 		createArgs = append(createArgs, "--comment", comment)
@@ -759,6 +790,8 @@ func (b *Bridge) Handoff(ctx context.Context, req HandoffRequest) (HandoffResult
 		_, _ = b.run(ctx, 8*time.Second, "worktree", "set", "--worktree", sel, "--display-name", displayTitle, "--json")
 		if req.Kind == "pr" {
 			_, _ = b.run(ctx, 8*time.Second, "file", "open-changed", "--mode", "diff", "--worktree", sel, "--json")
+		} else {
+			b.openProductFiles(ctx, sel, req)
 		}
 	}
 
@@ -766,13 +799,53 @@ func (b *Bridge) Handoff(ctx context.Context, req HandoffRequest) (HandoffResult
 	if appWorkspace != nil && appWorkspace.DisplayName != "" && req.Kind != "app" {
 		parentNote = fmt.Sprintf(" under %s", appWorkspace.DisplayName)
 	}
-	res.Message = fmt.Sprintf("Created Orca workspace %q%s with %s thread and full ticket context.", displayTitle, parentNote, agentID)
+	productSuffix := ""
+	if res.ProductName != "" {
+		productSuffix = fmt.Sprintf(" [Product context: %s%s]", res.ProductName, formatDirTag(res.ProductDir))
+	}
+	res.Message = fmt.Sprintf("Created Orca workspace %q%s with %s thread.%s", displayTitle, parentNote, agentID, productSuffix)
 	return res, nil
 }
 
+func (b *Bridge) openProductFiles(ctx context.Context, worktreeSel string, req HandoffRequest) {
+	if strings.TrimSpace(req.ManifestPath) != "" {
+		_, _ = b.run(ctx, 6*time.Second, "file", "open", req.ManifestPath, "--worktree", worktreeSel, "--json")
+	}
+}
+
+func formatDirTag(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" || dir == "." {
+		return ""
+	}
+	return " · " + dir
+}
+
+func collectContextSections(req HandoffRequest) []string {
+	var out []string
+	if strings.TrimSpace(req.ObjectiveContext) != "" {
+		out = append(out, "objective")
+	}
+	if strings.TrimSpace(req.UsageEvolutionSummary) != "" || len(req.UsagePatterns) > 0 {
+		out = append(out, "usage_evolution")
+	}
+	if strings.TrimSpace(req.HealthScoreSummary) != "" || len(req.AuditRecommendations) > 0 {
+		out = append(out, "health_audit")
+	}
+	if len(req.OpenProductWork) > 0 {
+		out = append(out, "open_work")
+	}
+	if strings.TrimSpace(req.ReviewSummary) != "" || len(req.ReviewFindings) > 0 {
+		out = append(out, "pr_review")
+	}
+	return out
+}
+
 func (b *Bridge) findExistingWorkspace(ctx context.Context, repoID string, req HandoffRequest, appWorkspace *WorkspaceInfo) *WorkspaceInfo {
-	// If handing off an App Workspace itself, reuse the app workspace directly.
-	if req.Kind == "app" && appWorkspace != nil && appWorkspace.ID != "" {
+	// If handing off an App Workspace, Audit Finding, or Proposal scoped to a product (without its own branch/PR/issue),
+	// reuse the product's dedicated durable App Workspace directly so work stays consolidated in product context!
+	if (req.Kind == "app" || req.Kind == "audit_finding" || req.Kind == "proposal") &&
+		req.PRNumber == 0 && req.IssueNumber == 0 && appWorkspace != nil && appWorkspace.ID != "" {
 		return appWorkspace
 	}
 
@@ -884,17 +957,33 @@ func (b *Bridge) resolveAgentID(ctx context.Context, preferredRunner string) str
 	return "claude"
 }
 
-// BuildContextPrompt constructs a crisp, high-signal continuation or initial prompt for Orca chat agents.
+// BuildContextPrompt constructs a crisp, high-signal product-grounded continuation or initial prompt for Orca chat agents.
 func BuildContextPrompt(req HandoffRequest, isContinuation bool) string {
 	var b strings.Builder
+	productLabel := nonEmptyStr(req.AppDisplayName, req.AppName)
 	if isContinuation {
-		b.WriteString("## darkfactory Thread Continuation\n")
+		if productLabel != "" {
+			fmt.Fprintf(&b, "## darkfactory Product Context Continuation — %s\n", productLabel)
+		} else {
+			b.WriteString("## darkfactory Thread Continuation\n")
+		}
 	} else {
-		b.WriteString("## darkfactory Workspace Handoff\n")
+		if productLabel != "" {
+			fmt.Fprintf(&b, "## darkfactory Product Workspace Handoff — %s\n", productLabel)
+		} else {
+			b.WriteString("## darkfactory Workspace Handoff\n")
+		}
 	}
 	fmt.Fprintf(&b, "- **Repository:** `%s`\n", req.RepoName)
-	if req.AppName != "" {
-		fmt.Fprintf(&b, "- **App Workspace:** `apps/%s` (%s)\n", req.AppName, nonEmptyStr(req.AppDisplayName, req.AppName))
+	if productLabel != "" {
+		dirHint := nonEmptyStr(req.ProductDir, "apps/"+req.AppName)
+		if req.ManifestPath != "" && !strings.HasPrefix(req.ManifestPath, "apps/") && req.ProductDir == "." {
+			dirHint = "."
+		}
+		fmt.Fprintf(&b, "- **Product:** **%s** (`%s` · manifest: `%s`)\n", productLabel, dirHint, nonEmptyStr(req.ManifestPath, "objective.yaml"))
+	}
+	if strings.TrimSpace(req.PortfolioGoal) != "" {
+		fmt.Fprintf(&b, "- **Studio Portfolio Goal:** %s\n", strings.TrimSpace(req.PortfolioGoal))
 	}
 	switch req.Kind {
 	case "pr":
@@ -904,29 +993,60 @@ func BuildContextPrompt(req HandoffRequest, isContinuation bool) string {
 		}
 	case "issue":
 		fmt.Fprintf(&b, "- **GitHub Ticket:** #%d — %s\n", req.IssueNumber, req.Title)
+	case "audit_finding":
+		fmt.Fprintf(&b, "- **Audit Recommendation Focus:** %s\n", req.Title)
+	case "proposal":
+		fmt.Fprintf(&b, "- **Objective Task Breakdown Focus:** %s\n", req.Title)
 	case "app":
-		fmt.Fprintf(&b, "- **App Objective Focus:** %s\n", nonEmptyStr(req.AppDisplayName, req.AppName, req.Title))
+		fmt.Fprintf(&b, "- **Product Studio Focus:** %s\n", nonEmptyStr(productLabel, req.Title))
 	default:
 		fmt.Fprintf(&b, "- **Task:** %s\n", req.Title)
+	}
+	if strings.TrimSpace(req.FocusPillar) != "" {
+		fmt.Fprintf(&b, "- **Active Focus Pillar:** `%s`\n", strings.TrimSpace(req.FocusPillar))
 	}
 	if req.GitHubURL != "" {
 		fmt.Fprintf(&b, "- **GitHub Link:** %s\n", req.GitHubURL)
 	}
 	if len(req.ScopePaths) > 0 {
-		fmt.Fprintf(&b, "- **Scope Paths (stay inside):** `%s`\n", strings.Join(req.ScopePaths, "`, `"))
+		fmt.Fprintf(&b, "- **Scope Paths (stay strictly inside):** `%s`\n", strings.Join(req.ScopePaths, "`, `"))
 	}
 
 	if strings.TrimSpace(req.ObjectiveContext) != "" {
-		b.WriteString("\n### App Objective & KPI Guardrails\n")
+		b.WriteString("\n### Product Objective, North Star & SLO Guardrails\n")
 		b.WriteString(strings.TrimSpace(req.ObjectiveContext))
 		b.WriteString("\n")
+	}
+	if strings.TrimSpace(req.UsageEvolutionSummary) != "" || len(req.UsagePatterns) > 0 {
+		b.WriteString("\n### Evolving Usage Patterns & Funnel Signals\n")
+		if strings.TrimSpace(req.UsageEvolutionSummary) != "" {
+			b.WriteString(strings.TrimSpace(req.UsageEvolutionSummary) + "\n")
+		}
+		for _, p := range req.UsagePatterns {
+			b.WriteString("- " + strings.TrimSpace(p) + "\n")
+		}
+	}
+	if strings.TrimSpace(req.HealthScoreSummary) != "" || len(req.AuditRecommendations) > 0 {
+		b.WriteString("\n### 4-Pillar Product Health & Open Recommendations\n")
+		if strings.TrimSpace(req.HealthScoreSummary) != "" {
+			b.WriteString(strings.TrimSpace(req.HealthScoreSummary) + "\n")
+		}
+		for _, rec := range req.AuditRecommendations {
+			b.WriteString("- " + strings.TrimSpace(rec) + "\n")
+		}
+	}
+	if len(req.OpenProductWork) > 0 {
+		b.WriteString("\n### Active Product PRs, Backlog & Builds\n")
+		for _, w := range req.OpenProductWork {
+			b.WriteString("- " + strings.TrimSpace(w) + "\n")
+		}
 	}
 	if strings.TrimSpace(req.Body) != "" {
 		body := strings.TrimSpace(req.Body)
 		if len(body) > 1800 {
 			body = body[:1800] + "\n...[truncated]"
 		}
-		b.WriteString("\n### Ticket / PR Specification\n")
+		b.WriteString("\n### Specific Focus / Specification\n")
 		b.WriteString(body)
 		b.WriteString("\n")
 	}
@@ -946,16 +1066,27 @@ func BuildContextPrompt(req HandoffRequest, isContinuation bool) string {
 		}
 	}
 
-	b.WriteString("\n### Next Action\n")
+	b.WriteString("\n### Working Directory & Next Action\n")
+	if req.ProductDir != "" && req.ProductDir != "." {
+		fmt.Fprintf(&b, "Operate primarily inside `%s` (respecting `AGENTS.md`, `CLAUDE.md`, and `%s`).\n", req.ProductDir, nonEmptyStr(req.ManifestPath, "objective.yaml"))
+	}
 	switch req.Kind {
 	case "pr":
-		b.WriteString("Review the diff and adversarial findings above, fix any valid issues inside the declared scope paths, run local build/tests, and push clean updates to the PR branch.\n")
+		b.WriteString("Review the diff and adversarial findings above in the context of this product's objective & SLO guardrails, fix any valid issues inside the declared scope paths, run local build/tests, and push clean updates to the PR branch.\n")
 	case "issue":
-		b.WriteString("Continue work on this ticket inside the app workspace, follow AGENTS.md and objective guardrails, run tests, and prepare a clean PR.\n")
+		b.WriteString("Continue work on this ticket inside the product workspace, align implementation to the product's North Star KPIs and usage funnel events, run tests, and prepare a clean PR.\n")
+	case "audit_finding":
+		b.WriteString("Implement the recommended product audit fix above inside the declared scope paths, verify local tests/checks pass cleanly, and prepare a reviewable PR.\n")
+	case "proposal":
+		b.WriteString("Execute this phased objective breakdown task inside the product workspace, instrument or verify the linked usage funnel events, run tests, and prepare a clean PR.\n")
 	case "app":
-		b.WriteString("Inspect open tickets, KPI gaps, and SLO guardrails for this app workspace and summarize the highest-impact next change.\n")
+		if strings.TrimSpace(req.FocusPillar) != "" {
+			fmt.Fprintf(&b, "Focus on the `%s` pillar for %s: inspect the open recommendations and usage patterns above, confirm the highest-impact change inside scope, and propose or begin implementing the fix.\n", req.FocusPillar, nonEmptyStr(productLabel, "this product"))
+		} else {
+			fmt.Fprintf(&b, "You are operating inside %s's dedicated product workspace. Review the evolving usage patterns, KPI gaps, and open health recommendations above, then propose or begin the highest-leverage next change.\n", nonEmptyStr(productLabel, "this product"))
+		}
 	default:
-		b.WriteString("Continue executing this task cleanly inside the workspace and verify tests.\n")
+		b.WriteString("Continue executing this task cleanly inside the product workspace and verify tests.\n")
 	}
 	return b.String()
 }
@@ -1021,7 +1152,7 @@ func workspaceSlugForRequest(req HandoffRequest) string {
 func workspaceDisplayForRequest(req HandoffRequest) string {
 	appTag := ""
 	if req.AppName != "" {
-		appTag = "[" + req.AppName + "] "
+		appTag = "[" + nonEmptyStr(req.AppDisplayName, req.AppName) + "] "
 	}
 	switch req.Kind {
 	case "pr":
@@ -1029,7 +1160,10 @@ func workspaceDisplayForRequest(req HandoffRequest) string {
 	case "issue":
 		return fmt.Sprintf("%s#%d · %s", appTag, req.IssueNumber, truncateStr(req.Title, 52))
 	case "app":
-		return fmt.Sprintf("%s · apps/%s", nonEmptyStr(req.AppDisplayName, req.AppName), req.AppName)
+		if strings.HasPrefix(req.ManifestPath, "apps/") {
+			return fmt.Sprintf("%s · apps/%s", nonEmptyStr(req.AppDisplayName, req.AppName), req.AppName)
+		}
+		return nonEmptyStr(req.AppDisplayName, req.AppName)
 	default:
 		return appTag + truncateStr(req.Title, 56)
 	}
