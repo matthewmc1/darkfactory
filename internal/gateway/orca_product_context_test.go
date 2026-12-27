@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/matthewmc1/darkfactory/internal/auth"
@@ -73,10 +74,13 @@ slo_guardrails:
 		t.Fatal(err)
 	}
 
+	var capturedMu sync.Mutex
 	var capturedCmds [][]string
 	mockOrca := &orca.Bridge{
 		RunExec: func(_ context.Context, args ...string) ([]byte, error) {
+			capturedMu.Lock()
 			capturedCmds = append(capturedCmds, append([]string(nil), args...))
+			capturedMu.Unlock()
 			cmd := strings.Join(args[:min(2, len(args))], " ")
 			switch cmd {
 			case "status":
@@ -187,7 +191,10 @@ slo_guardrails:
 
 	var createCmd []string
 	var openedObjective bool
-	for _, c := range capturedCmds {
+	capturedMu.Lock()
+	cmdsSnapshot := append([][]string(nil), capturedCmds...)
+	capturedMu.Unlock()
+	for _, c := range cmdsSnapshot {
 		joined := strings.Join(c, " ")
 		if strings.HasPrefix(joined, "worktree create ") {
 			createCmd = c
