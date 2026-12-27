@@ -663,7 +663,44 @@ func enrichedWorkerEnv() []string {
 	if strings.TrimSpace(os.Getenv("UV_PYTHON_PREFERENCE")) == "" {
 		out = append(out, "UV_PYTHON_PREFERENCE=only-managed")
 	}
+	// On macOS, /usr/bin/python3 is an xcrun shim that can fail when Xcode.app is mid-update or mismatched
+	// while CommandLineTools is intact; automatically point DEVELOPER_DIR at CommandLineTools in that case.
+	if strings.TrimSpace(os.Getenv("DEVELOPER_DIR")) == "" {
+		if clt := resolveDarwinDeveloperDirFallback(); clt != "" {
+			out = append(out, "DEVELOPER_DIR="+clt)
+		}
+	}
 	return out
+}
+
+var (
+	macosCLTFallbackOnce sync.Once
+	macosCLTFallbackDir  string
+)
+
+func resolveDarwinDeveloperDirFallback() string {
+	macosCLTFallbackOnce.Do(func() {
+		if runtime.GOOS != "darwin" {
+			return
+		}
+		const cltDir = "/Library/Developer/CommandLineTools"
+		if _, err := os.Stat(filepath.Join(cltDir, "usr", "bin", "python3")); err != nil {
+			return
+		}
+		probe := func(extraEnv []string) bool {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "/usr/bin/python3", "--version")
+			if len(extraEnv) > 0 {
+				cmd.Env = append(os.Environ(), extraEnv...)
+			}
+			return cmd.Run() == nil
+		}
+		if !probe(nil) && probe([]string{"DEVELOPER_DIR=" + cltDir}) {
+			macosCLTFallbackDir = cltDir
+		}
+	})
+	return macosCLTFallbackDir
 }
 
 func prepareWorkerVerifyDir(jobID string) string {
