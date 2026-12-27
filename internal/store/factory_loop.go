@@ -90,6 +90,15 @@ type PRReviewFinding struct {
 	Message  string `json:"message"`
 }
 
+// PRCheckItem captures a single GitHub Actions CheckRun or CommitStatus from statusCheckRollup.
+type PRCheckItem struct {
+	Name       string `json:"name"`
+	Workflow   string `json:"workflow,omitempty"`
+	Status     string `json:"status"`     // completed | in_progress | queued
+	Conclusion string `json:"conclusion"` // success | failure | skipped | cancelled | timed_out | action_required | neutral | pending
+	DetailsURL string `json:"details_url,omitempty"`
+}
+
 // PRReview tracks one GitHub PR through static risk floor + cross-harness adversarial review + merge/escalation.
 type PRReview struct {
 	ID              string            `json:"id"`
@@ -117,6 +126,7 @@ type PRReview struct {
 	Findings        []PRReviewFinding `json:"findings"`
 	ReviewSummary   string            `json:"review_summary"`
 	CIStatus        string            `json:"ci_status"` // pending | passing | failing
+	CIChecks        []PRCheckItem     `json:"ci_checks"`
 	CIRetryCount    int               `json:"ci_retry_count"`
 	State           string            `json:"state"` // pending_review | auto_merged | escalated_human | approved_merged | changes_requested | closed
 	ApprovalID      string            `json:"approval_id,omitempty"`
@@ -467,9 +477,13 @@ func (s *Store) UpsertPRReview(ctx context.Context, r PRReview) (PRReview, error
 	if r.Findings == nil {
 		r.Findings = []PRReviewFinding{}
 	}
+	if r.CIChecks == nil {
+		r.CIChecks = []PRCheckItem{}
+	}
 	pathsJSON, _ := json.Marshal(r.TouchedPaths)
 	reasonsJSON, _ := json.Marshal(r.StaticReasons)
 	findingsJSON, _ := json.Marshal(r.Findings)
+	checksJSON, _ := json.Marshal(r.CIChecks)
 
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO pr_reviews(
@@ -477,9 +491,9 @@ func (s *Store) UpsertPRReview(ctx context.Context, r PRReview) (PRReview, error
 			task_id, app_name, workstream, builder_runner, reviewer_runner,
 			files_changed, lines_changed, touched_paths_json, static_risk_floor,
 			static_reasons_json, ai_risk_level, ai_verdict, effective_risk,
-			objective_score, findings_json, review_summary, ci_status, ci_retry_count,
+			objective_score, findings_json, review_summary, ci_status, ci_checks_json, ci_retry_count,
 			state, approval_id, merged_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(repo_name, pr_number) DO UPDATE SET
 			pr_url = excluded.pr_url,
 			title = excluded.title,
@@ -503,6 +517,7 @@ func (s *Store) UpsertPRReview(ctx context.Context, r PRReview) (PRReview, error
 			findings_json = excluded.findings_json,
 			review_summary = excluded.review_summary,
 			ci_status = excluded.ci_status,
+			ci_checks_json = excluded.ci_checks_json,
 			ci_retry_count = excluded.ci_retry_count,
 			state = excluded.state,
 			approval_id = CASE WHEN excluded.approval_id != '' THEN excluded.approval_id ELSE pr_reviews.approval_id END,
@@ -512,7 +527,7 @@ func (s *Store) UpsertPRReview(ctx context.Context, r PRReview) (PRReview, error
 		r.TaskID, r.AppName, r.Workstream, r.BuilderRunner, r.ReviewerRunner,
 		r.FilesChanged, r.LinesChanged, string(pathsJSON), r.StaticRiskFloor,
 		string(reasonsJSON), r.AIRiskLevel, r.AIVerdict, r.EffectiveRisk,
-		r.ObjectiveScore, string(findingsJSON), r.ReviewSummary, r.CIStatus, r.CIRetryCount,
+		r.ObjectiveScore, string(findingsJSON), r.ReviewSummary, r.CIStatus, string(checksJSON), r.CIRetryCount,
 		r.State, r.ApprovalID, r.MergedAt, r.CreatedAt, r.UpdatedAt)
 	if err != nil {
 		return r, err
@@ -577,19 +592,19 @@ const prReviewSelect = `
 	       task_id, app_name, workstream, builder_runner, reviewer_runner,
 	       files_changed, lines_changed, touched_paths_json, static_risk_floor,
 	       static_reasons_json, ai_risk_level, ai_verdict, effective_risk,
-	       objective_score, findings_json, review_summary, ci_status, ci_retry_count,
+	       objective_score, findings_json, review_summary, ci_status, ci_checks_json, ci_retry_count,
 	       state, approval_id, merged_at, created_at, updated_at
 	FROM pr_reviews`
 
 func scanPRReview(scanner interface{ Scan(...any) error }) (PRReview, error) {
 	var r PRReview
-	var pathsJSON, reasonsJSON, findingsJSON string
+	var pathsJSON, reasonsJSON, findingsJSON, checksJSON string
 	if err := scanner.Scan(
 		&r.ID, &r.RepoName, &r.PRNumber, &r.PRURL, &r.Title, &r.Branch, &r.HeadSHA, &r.IssueNumber,
 		&r.TaskID, &r.AppName, &r.Workstream, &r.BuilderRunner, &r.ReviewerRunner,
 		&r.FilesChanged, &r.LinesChanged, &pathsJSON, &r.StaticRiskFloor,
 		&reasonsJSON, &r.AIRiskLevel, &r.AIVerdict, &r.EffectiveRisk,
-		&r.ObjectiveScore, &findingsJSON, &r.ReviewSummary, &r.CIStatus, &r.CIRetryCount,
+		&r.ObjectiveScore, &findingsJSON, &r.ReviewSummary, &r.CIStatus, &checksJSON, &r.CIRetryCount,
 		&r.State, &r.ApprovalID, &r.MergedAt, &r.CreatedAt, &r.UpdatedAt,
 	); err != nil {
 		return r, err
@@ -597,6 +612,7 @@ func scanPRReview(scanner interface{ Scan(...any) error }) (PRReview, error) {
 	_ = json.Unmarshal([]byte(pathsJSON), &r.TouchedPaths)
 	_ = json.Unmarshal([]byte(reasonsJSON), &r.StaticReasons)
 	_ = json.Unmarshal([]byte(findingsJSON), &r.Findings)
+	_ = json.Unmarshal([]byte(checksJSON), &r.CIChecks)
 	if r.TouchedPaths == nil {
 		r.TouchedPaths = []string{}
 	}
@@ -605,6 +621,9 @@ func scanPRReview(scanner interface{ Scan(...any) error }) (PRReview, error) {
 	}
 	if r.Findings == nil {
 		r.Findings = []PRReviewFinding{}
+	}
+	if r.CIChecks == nil {
+		r.CIChecks = []PRCheckItem{}
 	}
 	return r, nil
 }

@@ -594,6 +594,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ repo, pr_number: prNumber }),
     }),
+  refreshPRChecks: (id: string) =>
+    request<{ ok: boolean; pr_review: PRReview; status: FactoryStatusResponse }>(
+      `/api/v1/factory/prs/${encodeURIComponent(id)}/refresh-checks`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
   getPRDiff: (id: string) =>
     request<{ pr_review: PRReview; diff: string; truncated: boolean; orca_worktree_url: string }>(
       `/api/v1/factory/prs/${encodeURIComponent(id)}/diff`,

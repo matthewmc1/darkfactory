@@ -72,6 +72,7 @@ func (s *Server) registerFactoryRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/factory/labels/init", s.withWriteAuth(s.handleFactoryLabelsInit))
 	mux.HandleFunc("POST /api/v1/factory/issues/approve-ai-ready", s.withWriteAuth(s.handleApproveIssueAIReady))
 	mux.HandleFunc("POST /api/v1/factory/prs/review", s.withWriteAuth(s.handleReviewSinglePR))
+	mux.HandleFunc("POST /api/v1/factory/prs/{id}/refresh-checks", s.withWriteAuth(s.handleRefreshPRChecks))
 	mux.HandleFunc("GET /api/v1/factory/prs/{id}/diff", s.withAuth(s.handleGetPRDiff))
 	mux.HandleFunc("POST /api/v1/factory/prs/{id}/approve-merge", s.withWriteAuth(s.handleApproveAndMergePR))
 	mux.HandleFunc("GET /api/v1/factory/objectives", s.withAuth(s.handleListObjectives))
@@ -406,6 +407,25 @@ func (s *Server) handleReviewSinglePR(w http.ResponseWriter, r *http.Request, p 
 		"pr_review":   pr,
 		"disposition": disp,
 		"status":      s.buildFactoryStatus(r.Context(), p),
+	})
+}
+
+func (s *Server) handleRefreshPRChecks(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing pr review id"})
+		return
+	}
+	eng := s.factoryEngine(p)
+	pr, err := eng.RefreshPRChecks(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"pr_review": pr,
+		"status":    s.buildFactoryStatus(r.Context(), p),
 	})
 }
 

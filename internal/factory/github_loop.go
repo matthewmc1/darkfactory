@@ -67,11 +67,12 @@ type GitHubPR struct {
 	Branch       string   `json:"branch"`
 	HeadSHA      string   `json:"head_sha"`
 	Labels       []string `json:"labels"`
-	FilesChanged int      `json:"files_changed"`
-	LinesChanged int      `json:"lines_changed"`
-	TouchedPaths []string `json:"touched_paths"`
-	CIStatus     string   `json:"ci_status"` // passing | failing | pending
-	Draft        bool     `json:"draft"`
+	FilesChanged int                 `json:"files_changed"`
+	LinesChanged int                 `json:"lines_changed"`
+	TouchedPaths []string            `json:"touched_paths"`
+	CIStatus     string              `json:"ci_status"` // passing | failing | pending
+	CIChecks     []store.PRCheckItem `json:"ci_checks,omitempty"`
+	Draft        bool                `json:"draft"`
 }
 
 // GitHubClient abstracts gh CLI (Stage 1) and GitHub App REST/GraphQL webhooks (Stage 2).
@@ -424,6 +425,65 @@ func (c *GHCLIClient) EditIssueLabels(ctx context.Context, repo string, number i
 	return err
 }
 
+type rawRollupCheck struct {
+	Name         string `json:"name"`
+	Context      string `json:"context"`
+	WorkflowName string `json:"workflowName"`
+	Conclusion   string `json:"conclusion"`
+	Status       string `json:"status"`
+	State        string `json:"state"`
+	DetailsURL   string `json:"detailsUrl"`
+	TargetURL    string `json:"targetUrl"`
+}
+
+type rawGHPR struct {
+	Number      int    `json:"number"`
+	Title       string `json:"title"`
+	Body        string `json:"body"`
+	URL         string `json:"url"`
+	State       string `json:"state"`
+	MergedAt    string `json:"mergedAt"`
+	HeadRefName string `json:"headRefName"`
+	HeadRefOid  string `json:"headRefOid"`
+	Additions   int    `json:"additions"`
+	Deletions   int    `json:"deletions"`
+	IsDraft     bool   `json:"isDraft"`
+	Labels      []struct {
+		Name string `json:"name"`
+	} `json:"labels"`
+	Files []struct {
+		Path string `json:"path"`
+	} `json:"files"`
+	StatusCheckRollup []rawRollupCheck `json:"statusCheckRollup"`
+}
+
+func (r rawGHPR) toGitHubPR() GitHubPR {
+	labels := make([]string, 0, len(r.Labels))
+	for _, l := range r.Labels {
+		labels = append(labels, l.Name)
+	}
+	paths := make([]string, 0, len(r.Files))
+	for _, f := range r.Files {
+		paths = append(paths, f.Path)
+	}
+	ci, checks := parseRollupChecks(r.StatusCheckRollup)
+	return GitHubPR{
+		Number:       r.Number,
+		Title:        r.Title,
+		Body:         r.Body,
+		URL:          r.URL,
+		Branch:       r.HeadRefName,
+		HeadSHA:      r.HeadRefOid,
+		Labels:       labels,
+		FilesChanged: len(paths),
+		LinesChanged: r.Additions + r.Deletions,
+		TouchedPaths: paths,
+		CIStatus:     ci,
+		CIChecks:     checks,
+		Draft:        r.IsDraft,
+	}
+}
+
 func (c *GHCLIClient) ListOpenPRs(ctx context.Context, repo string) ([]GitHubPR, error) {
 	out, err := c.runGH(ctx, "pr", "list",
 		"--repo", repo,
@@ -433,84 +493,89 @@ func (c *GHCLIClient) ListOpenPRs(ctx context.Context, repo string) ([]GitHubPR,
 	if err != nil {
 		return nil, err
 	}
-	var raw []struct {
-		Number      int    `json:"number"`
-		Title       string `json:"title"`
-		Body        string `json:"body"`
-		URL         string `json:"url"`
-		HeadRefName string `json:"headRefName"`
-		HeadRefOid  string `json:"headRefOid"`
-		Additions   int    `json:"additions"`
-		Deletions   int    `json:"deletions"`
-		IsDraft     bool   `json:"isDraft"`
-		Labels      []struct {
-			Name string `json:"name"`
-		} `json:"labels"`
-		Files []struct {
-			Path string `json:"path"`
-		} `json:"files"`
-		StatusCheckRollup []struct {
-			Conclusion string `json:"conclusion"`
-			Status     string `json:"status"`
-			State      string `json:"state"`
-		} `json:"statusCheckRollup"`
-	}
+	var raw []rawGHPR
 	if err := json.Unmarshal(out, &raw); err != nil {
 		return nil, err
 	}
 	res := make([]GitHubPR, 0, len(raw))
 	for _, r := range raw {
-		labels := make([]string, 0, len(r.Labels))
-		for _, l := range r.Labels {
-			labels = append(labels, l.Name)
-		}
-		paths := make([]string, 0, len(r.Files))
-		for _, f := range r.Files {
-			paths = append(paths, f.Path)
-		}
-		ci := computeRollupStatus(r.StatusCheckRollup)
-		res = append(res, GitHubPR{
-			Number:       r.Number,
-			Title:        r.Title,
-			Body:         r.Body,
-			URL:          r.URL,
-			Branch:       r.HeadRefName,
-			HeadSHA:      r.HeadRefOid,
-			Labels:       labels,
-			FilesChanged: len(paths),
-			LinesChanged: r.Additions + r.Deletions,
-			TouchedPaths: paths,
-			CIStatus:     ci,
-			Draft:        r.IsDraft,
-		})
+		res = append(res, r.toGitHubPR())
 	}
 	return res, nil
 }
 
-func computeRollupStatus(checks []struct {
-	Conclusion string `json:"conclusion"`
-	Status     string `json:"status"`
-	State      string `json:"state"`
-}) string {
+func parseRollupChecks(checks []rawRollupCheck) (string, []store.PRCheckItem) {
 	if len(checks) == 0 {
-		return "passing" // repos without configured status checks report empty rollup
+		return "passing", []store.PRCheckItem{} // repos without configured status checks report empty rollup
 	}
+	items := make([]store.PRCheckItem, 0, len(checks))
+	hasFailing := false
 	hasPending := false
 	for _, chk := range checks {
 		conc := strings.ToUpper(strings.TrimSpace(chk.Conclusion))
 		st := strings.ToUpper(strings.TrimSpace(chk.Status))
 		legacy := strings.ToUpper(strings.TrimSpace(chk.State))
-		if conc == "FAILURE" || conc == "TIMED_OUT" || conc == "CANCELLED" || conc == "ACTION_REQUIRED" || legacy == "FAILURE" || legacy == "ERROR" {
-			return "failing"
+
+		name := strings.TrimSpace(chk.Name)
+		if name == "" {
+			name = strings.TrimSpace(chk.Context)
 		}
-		if (st != "" && st != "COMPLETED") || legacy == "PENDING" || (conc == "" && legacy == "") {
+		if name == "" {
+			name = "check"
+		}
+		url := strings.TrimSpace(chk.DetailsURL)
+		if url == "" {
+			url = strings.TrimSpace(chk.TargetURL)
+		}
+
+		normStatus := strings.ToLower(st)
+		normConc := strings.ToLower(conc)
+		if normStatus == "" {
+			switch legacy {
+			case "SUCCESS", "FAILURE", "ERROR":
+				normStatus = "completed"
+			case "PENDING":
+				normStatus = "in_progress"
+			default:
+				normStatus = "completed"
+			}
+		}
+		if normConc == "" {
+			switch legacy {
+			case "SUCCESS":
+				normConc = "success"
+			case "FAILURE", "ERROR":
+				normConc = "failure"
+			case "PENDING":
+				normConc = "pending"
+			default:
+				if normStatus != "completed" {
+					normConc = "pending"
+				}
+			}
+		}
+
+		items = append(items, store.PRCheckItem{
+			Name:       name,
+			Workflow:   strings.TrimSpace(chk.WorkflowName),
+			Status:     normStatus,
+			Conclusion: normConc,
+			DetailsURL: url,
+		})
+
+		if conc == "FAILURE" || conc == "TIMED_OUT" || conc == "CANCELLED" || conc == "ACTION_REQUIRED" || legacy == "FAILURE" || legacy == "ERROR" {
+			hasFailing = true
+		} else if (st != "" && st != "COMPLETED") || legacy == "PENDING" || (conc == "" && legacy == "") {
 			hasPending = true
 		}
 	}
-	if hasPending {
-		return "pending"
+	if hasFailing {
+		return "failing", items
 	}
-	return "passing"
+	if hasPending {
+		return "pending", items
+	}
+	return "passing", items
 }
 
 func (c *GHCLIClient) GetPRDiff(ctx context.Context, repo string, number int) (string, error) {
@@ -607,6 +672,12 @@ type PRStateChecker interface {
 	GetPRState(ctx context.Context, repo string, number int) (state string, merged bool, err error)
 }
 
+// PRStatusRefresher is optionally implemented by GitHubClient backends to fetch one PR's live metadata,
+// state, and statusCheckRollup without listing every PR or running an LLM review.
+type PRStatusRefresher interface {
+	GetPRSummary(ctx context.Context, repo string, number int) (pr GitHubPR, state string, merged bool, err error)
+}
+
 // ThreadCommentFetcher is optionally implemented by GitHubClient backends to fetch recent PR/issue comments
 // so Orca handoffs continue the live GitHub conversation thread.
 type ThreadCommentFetcher interface {
@@ -643,6 +714,21 @@ func (c *GHCLIClient) GetPRState(ctx context.Context, repo string, number int) (
 	st := strings.ToUpper(strings.TrimSpace(parsed.State))
 	merged := st == "MERGED" || strings.TrimSpace(parsed.MergedAt) != ""
 	return st, merged, nil
+}
+
+func (c *GHCLIClient) GetPRSummary(ctx context.Context, repo string, number int) (GitHubPR, string, bool, error) {
+	out, err := c.runGH(ctx, "pr", "view", strconv.Itoa(number), "--repo", repo,
+		"--json", "state,mergedAt,number,title,body,url,headRefName,headRefOid,labels,files,additions,deletions,statusCheckRollup,isDraft")
+	if err != nil {
+		return GitHubPR{}, "", false, err
+	}
+	var raw rawGHPR
+	if err := json.Unmarshal(out, &raw); err != nil {
+		return GitHubPR{}, "", false, err
+	}
+	st := strings.ToUpper(strings.TrimSpace(raw.State))
+	merged := st == "MERGED" || strings.TrimSpace(raw.MergedAt) != ""
+	return raw.toGitHubPR(), st, merged, nil
 }
 
 func (c *GHCLIClient) GetThreadComments(ctx context.Context, repo, kind string, number int, limit int) ([]string, error) {
@@ -878,16 +964,43 @@ func (e *Engine) Tick(ctx context.Context, repoFilter string) LoopTickReport {
 			rep.Errors = append(rep.Errors, fmt.Sprintf("%s prs: %v", repo.Name, err))
 		} else {
 			e.reconcileClosedPRs(ctx, repo, prs, &rep)
-			// Per-repo cap on fresh LLM adversarial reviews per tick so one active repo never starves others.
-			const maxFreshReviewsPerRepo = 2
-			repoFreshReviews := 0
+			// Pass 1 (fast, no LLM): immediately sync CI status, per-check breakdown, and diff stats for
+			// every existing open PR BEFORE running slow LLM reviews, so timeouts or per-tick review caps
+			// never leave any PR showing stale `Checks: failing` or outdated file counts.
+			needFreshByPR := make(map[int]bool, len(prs))
 			for _, pr := range prs {
 				if pr.Draft {
 					continue
 				}
 				existing, existingErr := e.Store.GetPRReviewByNumber(ctx, repo.Name, pr.Number)
 				needFresh := prNeedsFreshReview(existing, existingErr == nil, pr.HeadSHA)
-				if needFresh && repoFreshReviews >= maxFreshReviewsPerRepo {
+				needFreshByPR[pr.Number] = needFresh
+				if existingErr == nil && existing.State != "auto_merged" && existing.State != "approved_merged" && existing.State != "closed" {
+					existing.PRURL = pr.URL
+					existing.Title = pr.Title
+					existing.Branch = pr.Branch
+					existing.FilesChanged = pr.FilesChanged
+					existing.LinesChanged = pr.LinesChanged
+					existing.TouchedPaths = pr.TouchedPaths
+					existing.CIStatus = pr.CIStatus
+					existing.CIChecks = pr.CIChecks
+					// Preserve existing.HeadSHA if a fresh LLM review is still pending for the new SHA,
+					// so Pass 2 (or the next tick if capped) still triggers a fresh review on the new commit.
+					if !needFresh {
+						existing.HeadSHA = pr.HeadSHA
+					}
+					_, _ = e.Store.UpsertPRReview(ctx, existing)
+				}
+			}
+
+			// Pass 2: run static floor + cross-harness adversarial review (capped at 2 fresh LLM reviews/repo/tick).
+			const maxFreshReviewsPerRepo = 2
+			repoFreshReviews := 0
+			for _, pr := range prs {
+				if pr.Draft {
+					continue
+				}
+				if needFreshByPR[pr.Number] && repoFreshReviews >= maxFreshReviewsPerRepo {
 					continue
 				}
 				beforeReviewed := len(rep.PRsReviewed)
@@ -1119,6 +1232,7 @@ func (e *Engine) processOpenPR(ctx context.Context, cfg store.FactoryLoopConfig,
 		StaticRiskFloor: staticRes.Floor,
 		StaticReasons:   staticRes.Reasons,
 		CIStatus:        pr.CIStatus,
+		CIChecks:        pr.CIChecks,
 		State:           "pending_review",
 	}
 	if hasExisting == nil {
@@ -1279,6 +1393,99 @@ func (e *Engine) ReviewSinglePR(ctx context.Context, repoName string, prNumber i
 	autoToday, _ := e.Store.CountAutoMergedToday(ctx, repoName)
 	disp := DecidePRDisposition(updated, cfg, autoToday, 0)
 	return updated, disp, nil
+}
+
+// RefreshPRChecks fetches live GitHub CI check status, commit SHA, diff counts, and open/merged state
+// for a single PR review in <1s without invoking an LLM adversarial review.
+func (e *Engine) RefreshPRChecks(ctx context.Context, prReviewID string) (store.PRReview, error) {
+	existing, err := e.Store.GetPRReview(ctx, prReviewID)
+	if err != nil {
+		return store.PRReview{}, err
+	}
+	var ghPR GitHubPR
+	var ghState string
+	var merged bool
+	if refresher, ok := e.gh().(PRStatusRefresher); ok {
+		ghPR, ghState, merged, err = refresher.GetPRSummary(ctx, existing.RepoName, existing.PRNumber)
+		if err != nil {
+			return existing, err
+		}
+	} else {
+		prs, listErr := e.gh().ListOpenPRs(ctx, existing.RepoName)
+		if listErr != nil {
+			return existing, listErr
+		}
+		found := false
+		for _, p := range prs {
+			if p.Number == existing.PRNumber {
+				ghPR = p
+				ghState = "OPEN"
+				found = true
+				break
+			}
+		}
+		if !found {
+			ghState = "CLOSED"
+			if checker, ok := e.gh().(PRStateChecker); ok {
+				if st, m, cErr := checker.GetPRState(ctx, existing.RepoName, existing.PRNumber); cErr == nil {
+					ghState = st
+					merged = m
+				}
+			}
+		}
+	}
+
+	if ghState != "" && ghState != "OPEN" {
+		nextState := "closed"
+		approvalDecision := "denied"
+		if merged {
+			nextState = "approved_merged"
+			approvalDecision = "approved"
+			if existing.MergedAt == "" {
+				existing.MergedAt = store.NowUTC()
+			}
+		}
+		existing.State = nextState
+		if ghPR.CIStatus != "" {
+			existing.CIStatus = ghPR.CIStatus
+		}
+		if len(ghPR.CIChecks) > 0 {
+			existing.CIChecks = ghPR.CIChecks
+		}
+		updated, uErr := e.Store.UpsertPRReview(ctx, existing)
+		if uErr == nil {
+			if existing.ApprovalID != "" {
+				_, _ = e.Store.ResolveApproval(ctx, existing.ApprovalID, e.OwnerUID, approvalDecision, "Reconciled from GitHub PR refresh ("+nextState+")")
+			}
+			e.RecordPRDeliveredSession(ctx, updated, "github", "Reconciled from GitHub ("+nextState+")")
+		}
+		return updated, uErr
+	}
+
+	if ghPR.URL != "" {
+		existing.PRURL = ghPR.URL
+	}
+	if ghPR.Title != "" {
+		existing.Title = ghPR.Title
+	}
+	if ghPR.Branch != "" {
+		existing.Branch = ghPR.Branch
+	}
+	if ghPR.HeadSHA != "" {
+		existing.HeadSHA = ghPR.HeadSHA
+	}
+	if ghPR.FilesChanged > 0 || len(ghPR.TouchedPaths) > 0 {
+		existing.FilesChanged = ghPR.FilesChanged
+		existing.TouchedPaths = ghPR.TouchedPaths
+	}
+	if ghPR.LinesChanged > 0 {
+		existing.LinesChanged = ghPR.LinesChanged
+	}
+	if ghPR.CIStatus != "" {
+		existing.CIStatus = ghPR.CIStatus
+	}
+	existing.CIChecks = ghPR.CIChecks
+	return e.Store.UpsertPRReview(ctx, existing)
 }
 
 // ApproveIssueAIReady flips a `needs-human` GitHub issue to `ai-ready` and queues it for the next agent loop.

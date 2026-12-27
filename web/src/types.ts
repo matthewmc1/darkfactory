@@ -706,6 +706,14 @@ export interface PRReviewFinding {
   message: string;
 }
 
+export interface PRCheckItem {
+  name: string;
+  workflow?: string;
+  status: string;
+  conclusion: string;
+  details_url?: string;
+}
+
 export interface PRReview {
   id: string;
   repo_name: string;
@@ -732,6 +740,7 @@ export interface PRReview {
   findings: PRReviewFinding[];
   review_summary: string;
   ci_status: string;
+  ci_checks?: PRCheckItem[];
   ci_retry_count: number;
   state: string;
   approval_id?: string;
